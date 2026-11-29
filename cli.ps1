@@ -53,14 +53,56 @@ $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
 # ---------------- 界面：框线工具 ----------------
+function Measure-FrameGlyphs([string]$glyphs) {
+    if (-not $script:CanMeasureFrameGlyphs) { return }
+    # Windows PowerShell 的 RawUI 在 UTF-8 控制台可能连汉字也只报一格。
+    # 在输出区下方的空行用背景色量光标位移，随后还原这两格和光标。
+    try {
+        if ([Console]::CursorLeft -ne 0 -or [Console]::BufferWidth -lt 4) { return }
+        $top = [Console]::CursorTop
+        $fg = [Console]::ForegroundColor
+        try {
+            [Console]::ForegroundColor = [Console]::BackgroundColor
+            foreach ($ch in $glyphs.ToCharArray()) {
+                [Console]::SetCursorPosition(0,$top)
+                [Console]::Write($ch)
+                $n = [Console]::CursorLeft
+                if ($n -in 1,2) { $script:CellWidths[$ch] = $n }
+            }
+        } finally {
+            [Console]::ForegroundColor = $fg
+            [Console]::SetCursorPosition(0,$top)
+            [Console]::Write('  ')
+            [Console]::SetCursorPosition(0,$top)
+        }
+    } catch { $script:CanMeasureFrameGlyphs = $false }
+}
+function Initialize-FrameGlyphs {
+    $script:CellWidths = @{}
+    $script:CanMeasureFrameGlyphs = -not $script:IsRedirected -and $Host.Name -eq 'ConsoleHost'
+    Measure-FrameGlyphs '─│┌┐└┘├┤█…·↑↓●○√▸⁺⁰¹²³⁴⁵⁶⁷⁸⁹'
+    $script:AsciiFrame = @('─│┌┐└┘├┤'.ToCharArray() | Where-Object { $script:CellWidths[$_] -gt 1 }).Count -gt 0
+}
+
 function Get-TextWidth([string]$s) {
+    if ($s -notmatch '[^\x20-\x7E]') { return $s.Length }
     $w = 0
-    foreach ($ch in $s.ToCharArray()) {
+    for ($i = 0; $i -lt $s.Length; $i++) {
+        $ch = $s[$i]
         $c = [int]$ch
+        if ($c -lt 128) { $w++; continue }
+        if ($script:CellWidths -and $script:CellWidths.ContainsKey($ch)) { $w += $script:CellWidths[$ch]; continue }
+        if ([char]::IsSurrogatePair($s,$i)) { $w += 2; $i++; continue }
+        if ([char]::GetUnicodeCategory($ch) -in 'NonSpacingMark','EnclosingMark','Format') { continue }
         if (($c -ge 0x1100 -and $c -le 0x115F) -or ($c -ge 0x2E80 -and $c -le 0xA4CF) -or
             ($c -ge 0xAC00 -and $c -le 0xD7A3) -or ($c -ge 0xF900 -and $c -le 0xFAFF) -or
             ($c -ge 0xFE30 -and $c -le 0xFE6F) -or ($c -ge 0xFF00 -and $c -le 0xFF60) -or
-            ($c -ge 0xFFE0 -and $c -le 0xFFE6)) { $w += 2 } else { $w += 1 }
+            ($c -ge 0xFFE0 -and $c -le 0xFFE6)) { $w += 2; continue }
+        if ($script:CanMeasureFrameGlyphs) {
+            Measure-FrameGlyphs ([string]$ch)
+            if ($script:CellWidths[$ch] -eq 2) { $w += 2; continue }
+        }
+        $w++
     }
     return $w
 }
@@ -71,15 +113,23 @@ function Pad-Text([string]$s, [int]$w) {
     return $s + (' ' * $n)
 }
 # 按显示宽度截断（中文算两格），超长补省略号；日志/菜单里都靠它防撑爆
-function Cut-Text([string]$s, [int]$maxW) {
-    if ($maxW -le 1) { return '' }
-    if ((Get-TextWidth $s) -le $maxW) { return $s }
-    $cut = ''
-    foreach ($ch in $s.ToCharArray()) {
-        if ((Get-TextWidth ($cut + $ch)) -gt ($maxW - 1)) { break }
-        $cut = $cut + $ch
+function Cut-Text([string]$s, [int]$maxW, [switch]$KeepEnd) {
+    if ($maxW -le 0) { return '' }
+    $width = Get-TextWidth $s
+    if ($width -le $maxW) { return $s }
+    $mark = '.' * [math]::Min(3,$maxW)
+    $room = $maxW - $mark.Length
+    $elements = [Globalization.StringInfo]::GetTextElementEnumerator($s)
+    $used = 0
+    $end = 0
+    while ($elements.MoveNext()) {
+        $piece = $elements.GetTextElement()
+        $used += Get-TextWidth $piece
+        if (-not $KeepEnd -and $used -gt $room) { break }
+        $end = $elements.ElementIndex + $piece.Length
+        if ($KeepEnd -and $width - $used -le $room) { return $mark + $s.Substring($end) }
     }
-    return $cut + '…'
+    return $s.Substring(0,$end) + $mark
 }
 
 # 把一行（多段）按显示宽度截到 $w 列：超出部分整段丢弃，末段补省略号
@@ -113,35 +163,28 @@ function Get-BoxWidth([int]$contentW) {
     # 只用统一基准宽度：内容超长由 Cut-Text/Trim-Row 截断，绝不把框撑宽
     $w = $script:BoxW
     $lim = 0
-    try { $lim = [math]::Min([Console]::BufferWidth, [Console]::WindowWidth) - 6 } catch { }
-    if ($lim -gt 0) { $w = [math]::Min($w, $lim) }
+    try { $lim = [math]::Min([Console]::BufferWidth, [Console]::WindowWidth) } catch { }
+    if ($lim -gt 0) { $w = [math]::Min($w,[math]::Max(0,$lim - 6)) }
     return $w
 }
 function Get-BoxLines([string]$title, [string[]]$lines) {
-    $w = Get-BoxWidth 0
-    $title = Cut-Text $title ($w - 6)
-    $tw = Get-TextWidth (' ' + $title + ' ')
-    $out = @('┌' + '─ ' + $title + ' ' + ('─' * [math]::Max(0, ($w - 1 - $tw))) + '┐')
-    foreach ($l in $lines) { $out += ('│ ' + (Pad-Text (Cut-Text $l ($w - 2)) ($w - 1)) + '│') }
-    $out += ('└' + ('─' * $w) + '┘')
-    return $out
+    $rows = @(foreach ($line in $lines) { @{Text=$line; Color='Gray'} })
+    foreach ($line in (New-BoxDisplay $title $rows 'Gray')) { $line.Text.Substring(2) }
 }
 function Write-Box([string]$title, [string[]]$lines, [string]$color = 'Cyan') {
     foreach ($l in (Get-BoxLines $title $lines)) { Write-Host ('  ' + $l) -ForegroundColor $color }
 }
 function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
-    $w = Get-BoxWidth 0
-    $title = Cut-Text $title ($w - 6)
-    $tw = Get-TextWidth (' ' + $title + ' ')
-    Write-Host ('  ┌─ ' + $title + ' ' + ('─' * [math]::Max(0, ($w - 1 - $tw))) + '┐') -ForegroundColor $border
-    foreach ($r in $rows) { Write-Host ('  │ ' + (Pad-Text (Cut-Text ([string]$r.Text) ($w - 2)) ($w - 1)) + '│') -ForegroundColor $r.Color }
-    Write-Host ('  └' + ('─' * $w) + '┘') -ForegroundColor $border
+    foreach ($line in (New-BoxDisplay $title $rows $border)) {
+        foreach ($seg in $line.Segs) { Write-Host $seg.Text -NoNewline -ForegroundColor $seg.Color }
+        Write-Host ''
+    }
 }
 
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.13.2'
+$script:CliVersion = 'v1.14.0'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -262,24 +305,38 @@ function Get-RowsWidth($rows) {
 }
 
 # 把标题+行组装成"显示行"：每项 @{ Text = 纯文本（用于比对）; Segs = 段数组（用于着色写屏） }
-function New-BoxDisplay([string]$title, $rows, [string]$border) {
+function New-BoxDisplay([string]$title, $rows, [string]$border, [string]$tag = '', [int]$inset = 1, [string]$accent = $border) {
     $w = Get-BoxWidth 0
-    $title = Cut-Text $title ($w - 6)
-    $tw = Get-TextWidth (' ' + $title + ' ')
+    $g = if ($script:AsciiFrame) { '++++-|++' } else { '┌┐└┘─│├┤' }
+    $h = [string]$g[4]
+    $right = 3 + $w
+    $tag = Cut-Text $tag ($w - 7)
+    $suffix = if ($tag) { ' ' + $tag + ' ' + $h } else { '' }
+    $title = Cut-Text $title ($w - 3 - (Get-TextWidth $suffix))
+    $run = [math]::Max(0,$w - 3 - (Get-TextWidth $title) - (Get-TextWidth $suffix))
     $disp = New-Object System.Collections.ArrayList
-    $topLine = '  ┌─ ' + $title + ' ' + ('─' * [math]::Max(0, ($w - 1 - $tw))) + '┐'
-    [void]$disp.Add(@{ Text = $topLine; Segs = @(@{ Text = $topLine; Color = $border }) })
+    $segs = @(@{Text=('  ' + $g[0] + $h + ' '); Color=$border}, @{Text=$title; Color=$accent},
+              @{Text=(' ' + $h * $run); Color=$border}, @{Text=$suffix; Color=$border},
+              @{Text=[string]$g[1]; Color=$border; Column=$right})
+    [void]$disp.Add(@{ Text=(Join-RowText $segs); Segs=$segs })
+    $margin = ' ' * $inset
+    $room = [math]::Max(0,$w - 2 * $inset)
     foreach ($r in $rows) {
-        $padded = Pad-Row (Trim-Row $r ($w - 2)) ($w - 1)
-        $segs = New-Object System.Collections.ArrayList
-        [void]$segs.Add(@{ Text = '  │ '; Color = $border })
-        foreach ($s in $padded) { [void]$segs.Add(@{ Text = [string]$s.Text; Color = $s.Color; Bg = $s.Bg }) }
-        [void]$segs.Add(@{ Text = '│'; Color = $border })
-        $arr = @($segs.ToArray())
-        [void]$disp.Add(@{ Text = (Join-RowText $arr); Segs = $arr })
+        if (@($r)[0].Rule) {
+            $segs = @(@{Text=('  ' + $g[6] + $h * $w); Color=$border},
+                      @{Text=[string]$g[7]; Color=$border; Column=$right})
+        } else {
+            $body = Trim-Row $r $room
+            $pad = [math]::Max(0,$room - (Get-TextWidth (Join-RowText $body)))
+            $segs = @(@{Text=('  ' + $g[5] + $margin); Color=$border}) + $body +
+                    @(@{Text=(' ' * $pad); FillTo=($right-$inset); Color=$body[-1].Color; Bg=$body[-1].Bg},
+                      @{Text=($margin + $g[5]); Color=$border; Column=($right-$inset)})
+        }
+        [void]$disp.Add(@{ Text=(Join-RowText $segs); Segs=$segs })
     }
-    $botLine = '  └' + ('─' * $w) + '┘'
-    [void]$disp.Add(@{ Text = $botLine; Segs = @(@{ Text = $botLine; Color = $border }) })
+    $segs = @(@{Text=('  ' + $g[2] + $h * $w); Color=$border},
+              @{Text=[string]$g[3]; Color=$border; Column=$right})
+    [void]$disp.Add(@{ Text=(Join-RowText $segs); Segs=$segs })
     return , @($disp.ToArray())
 }
 
@@ -305,6 +362,7 @@ function Write-LiveFrame($disp) {
     $height = [math]::Max($count, $prev)
     $top = [Console]::CursorTop - $height
     $width = Get-BoxWidth 0
+    if ($width -lt 8) { throw '窗口过窄，无法显示活动框' }
     if ($prev -gt 0 -and $script:LiveBoxWidth -ne $width) { Clear-ConsoleRows $top $prev }
     $sameArea = ($script:LiveBoxWidth -eq $width -and $prev -gt 0 -and $script:LiveWidth -eq $size.Width -and $script:LiveTop -eq $top)
     $keys = @()
@@ -317,10 +375,14 @@ function Write-LiveFrame($disp) {
         $wrote = $true
         if ($prev -gt 0) { [Console]::SetCursorPosition(0, $top + $i) }
         foreach ($seg in $disp[$i].Segs) {
+            if ($null -ne $seg.Column) { [Console]::SetCursorPosition($seg.Column,[Console]::CursorTop) }
+            $text = $seg.Text
+            if ($null -ne $seg.FillTo) { $text = ' ' * [math]::Max(0,$seg.FillTo - [Console]::CursorLeft) }
+            if (-not $text) { continue }
             if ($seg.Bg) {
-                Write-Host $seg.Text -NoNewline -ForegroundColor $seg.Color -BackgroundColor $seg.Bg
+                Write-Host $text -NoNewline -ForegroundColor $seg.Color -BackgroundColor $seg.Bg
             } else {
-                Write-Host $seg.Text -NoNewline -ForegroundColor $seg.Color
+                Write-Host $text -NoNewline -ForegroundColor $seg.Color
             }
         }
         if ($prev -eq 0) { Write-Host '' }
@@ -423,16 +485,14 @@ function ConvertTo-IndexList([string]$text, [int]$max) {
 function New-MenuRows {
     param($Items, $Colors, [int]$Cur, $Marked, [bool]$Multi, [string]$Hint)
     # 框最宽只能到窗口右边界，否则整行折行会把原地重绘算乱
-    $avail = $script:BoxW - 3
-    try { if ([Console]::BufferWidth -gt 0) { $avail = [math]::Min($avail, [Console]::BufferWidth - 8) } } catch { }
-    $avail = [math]::Max(24, $avail)
+    $avail = (Get-BoxWidth 0) - 2
     $nw = ([string]$Items.Count).Length
     $rows = @()
     for ($k = 1; $k -le $Items.Count; $k++) {
         $isCur = ($k -eq $Cur)
         $isOn = ($Multi -and ($Marked -contains $k))
         $lead = '  '
-        if ($isCur) { $lead = '❯ ' }
+        if ($isCur) { $lead = '> ' }
         $mark = ''
         if ($Multi) {
             if ($isOn) { $mark = '● ' } else { $mark = '○ ' }
@@ -449,10 +509,13 @@ function New-MenuRows {
         if ($Colors -and $Colors.Count -ge $k -and $Colors[$k - 1]) { $fg = [string]$Colors[$k - 1] }
         if ($isOn) { $fg = 'White' }
         $seg = @{ Text = $text; Color = $fg; Bg = $null }
-        if ($isCur) { $seg.Color = 'Black'; $seg.Bg = 'DarkCyan' }
+        if ($isCur) { $seg.Color = 'White'; $seg.Bg = 'DarkCyan' }
         $rows += , @($seg)
     }
-    if ($Hint) { $rows += , @(@{ Text = ('  ' + $Hint); Color = 'DarkGray'; Bg = $null }) }
+    if ($Hint) {
+        $rows += , @(@{ Rule=$true })
+        $rows += , @(@{ Text=$Hint; Color='Gray' })
+    }
     return , $rows
 }
 
@@ -479,7 +542,7 @@ function Read-Menu {
     $noKeys = [bool]$script:IsRedirected
     if (-not $noKeys) { try { $noKeys = [bool][Console]::IsInputRedirected } catch { $noKeys = $false } }
     # 屏幕缓冲区装不下整个菜单时，用完整的编号列表，保留所有选项。
-    if (-not $noKeys) { $noKeys = ($n + 3 -ge [Console]::BufferHeight) }
+    if (-not $noKeys) { $noKeys = ($n + 4 -ge [Console]::BufferHeight) }
     if ($noKeys) {
         $rows = @()
         for ($k = 1; $k -le $n; $k++) {
@@ -504,9 +567,9 @@ function Read-Menu {
     $buf = ''
     $kaFail = 0
     while ($true) {
-        $hint = '↑↓ 移动   Enter 确定   数字 直选   Esc 取消'
-        if ($Multi) { $hint = '↑↓ 移动   空格 勾选   A 全部   Enter 确定   Esc 取消' }
-        if ($buf) { $hint = $hint + '   输入 ' + $buf }
+        $hint = '[上下键] 移动   [1-' + $n + '] 选序号   [Enter] 确认   [Esc] 取消'
+        if ($Multi) { $hint = '[上下] 移动  [空格] 勾选  [A] 全选  [Enter] 确认  [Esc] 取消' }
+        if ($buf) { $hint = '输入 ' + $buf + '   ' + $hint }
         $rows = New-MenuRows $Items $ItemColors $cur $marked ([bool]$Multi) $hint
         Show-LiveBox $Title $rows 'Cyan'
 
@@ -1742,6 +1805,21 @@ function Parse-DateOrNull($s) {
     try { return [datetime]::Parse([string]$s) } catch { return $null }
 }
 
+function Format-PanelParameter([string]$text) {
+    if ($text -notmatch '^([^=]+)=(.+)$') { return $text }
+    $name = $Matches[1].Trim()
+    $value = $Matches[2].Trim()
+    # 只换算日志中明确标为米的微小长度，保留其他单位与无单位参数。
+    if ($value -cmatch '^([-+\d.eE]+)\s*(?:\(m\)|\[m\]|\s+m)$') {
+        $meters = 0.0
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        if ([double]::TryParse($Matches[1],'Float',$inv,[ref]$meters) -and [math]::Abs($meters) -lt 1e-4) {
+            $value = ($meters * 1e9).ToString('G12',$inv) + ' nm'
+        }
+    }
+    return "$name = $value"
+}
+
 # 求解按日志百分比采样，导出按当前块的已取解数采样。
 function Get-ProgressInfo($job) {
     $phase = Get-JobPhase $job
@@ -1762,6 +1840,7 @@ function Get-ProgressInfo($job) {
     $detail = ''
     $stageIdx = -1
     $stageName = ''
+    $stageDetail = ''
     $solDone = -1; $solTotal = -1
     $exportDone = -1.0; $exportTotal = 0.0
     $stageOnly = $false
@@ -1789,12 +1868,18 @@ function Get-ProgressInfo($job) {
         if ($stageOnly -and $s.Stage) { $stageName = $s.Stage }
         if ($s.Running) { $detail = $stageName } elseif ($s.Opened) { $detail = '打开模型（大模型要几分钟）' } else { $detail = '启动 comsolbatch' }
         if ($s.Iteration) {
-            if (-not $s.Stage) { $detail = '特征求解' }
+            if (-not $s.Stage) { $stageName = $detail = '特征求解' }
             $detail += ' · ' + $s.Iteration
         }
         if ($s.Param) { $detail = $detail + ' · ' + $s.Param }
+        if (-not $s.Running) { $stageName = if ($s.Opened) { '打开模型' } else { '启动 comsolbatch' } }
+        $stageDetail = (@($s.Iteration, (Format-PanelParameter $s.Param)) | Where-Object { $_ }) -join '  '
         $solveError = $s.Error
-        if ($solveError) { $detail = '求解报错 · ' + $solveError }
+        if ($solveError) {
+            $stageName = '求解报错'
+            $stageDetail = $solveError
+            $detail = '求解报错 · ' + $solveError
+        }
     } else {
         $e = Get-ExportState $job
         $solDone = $e.Done; $solTotal = $e.Total
@@ -1812,7 +1897,25 @@ function Get-ProgressInfo($job) {
             $exportDone = $e.Block - 1 + $fraction; $exportTotal = $e.Blocks
             $pct = [int][math]::Floor(100.0 * $exportDone / $exportTotal)
         }
-        $stageName = '导出'
+        $stageName = '打开模型'
+        if ($e.Label -or $e.Total -gt 0 -or $e.Block -gt 0) {
+            $stageName = [string]$e.Label
+            $blockName = ''
+            $blockPos = if ($e.Block -gt 0 -and $e.Blocks -gt 0) { "$($e.Block)/$($e.Blocks)" }
+            if ($stageName -match '^(?:(.+) · )?导出块 (\d+/\d+) (.+)$') {
+                $stageName = $Matches[1]
+                if (-not $blockPos) { $blockPos = $Matches[2] }
+                $blockName = $Matches[3]
+            }
+            if (-not $stageName) { $stageName = [string]$job.recipe }
+            if (-not $stageName) { $stageName = '导出数据' }
+            $stageName = ($stageName -replace '^\d+[_ ]+','') -replace '^(波长域|特征频率)通用大表$','$1大表'
+            $stageDetail = @(if ($blockPos) { '块 ' + $blockPos }; if ($blockName) { $blockName }
+                if ($e.Done -ge 0 -and $e.Total -gt 0) {
+                    $unit = if ($e.Unit -eq 'files') { '文件' } else { '解' }
+                    "$($e.Done)/$($e.Total) $unit"
+                }) -join '  '
+        }
     }
 
     if ($stageOnly -or $solveError) { $eta = -1 }
@@ -1834,6 +1937,8 @@ function Get-ProgressInfo($job) {
         PhaseAll = $phaseAll
         Pct = $pct
         StageName = $stageName
+        StageDetail = $stageDetail
+        SampledAt = $now
         StageIdx = $stageIdx
         Detail = $detail
         Elapsed = $elapsed
@@ -1855,16 +1960,18 @@ function Format-TimeLine($info) {
     return ('求解剩 ' + (Format-Eta $info.Eta))
 }
 
-function Get-BarSeg([int]$pct, [int]$width) {
+function Get-BarSeg([int]$pct, [int]$width, [string]$accent = 'Yellow') {
     # 两段同字形（█），靠颜色区分已完成/未完成——░ 的墨迹贴顶、█ 满格，同一行看着会错位
     if ($width -lt 4) { $width = 4 }
     if ($pct -lt 0) { $pct = 0 }
     if ($pct -gt 100) { $pct = 100 }
     $fill = [int][math]::Round($width * $pct / 100.0)
-    return @(
-        @{ Text = ('█' * $fill); Color = 'Yellow' },
-        @{ Text = ('█' * ($width - $fill)); Color = 'DarkGray' }
-    )
+    if ((Get-TextWidth '█') -gt 1) {
+        return @(@{Text=(' ' * $fill); Color=$accent; Bg=$accent},
+                 @{Text=(' ' * ($width-$fill)); Color='DarkGray'; Bg='DarkGray'})
+    }
+    return @(@{Text=('█' * $fill); Color=$accent},
+             @{Text=('█' * ($width-$fill)); Color='DarkGray'})
 }
 function Get-Bar([int]$pct, [int]$width) {
     # 单色场景（样式 1 的行内条）：未完成留空格，避免半格阴影带来的高低不齐
@@ -1903,61 +2010,125 @@ function Show-ProgressLine($info, [string]$keys) {
     Show-StatusLine $text $info.Fg $info.Bg
 }
 
-# 单作业、批量和只读监视共用同一面板。每个模型保留自己的进度、时间和按键行。
+# 短时长保留秒，长时长压成一列。分钟取整只用于显示时长。
+function Format-PanelEta([double]$seconds) {
+    if ($seconds -lt 60) { return ('~{0} s' -f [math]::Floor($seconds)) }
+    $minutes = [long][math]::Round($seconds / 60, [MidpointRounding]::AwayFromZero)
+    if ($minutes -lt 60) { return "~$minutes min" }
+    if ($minutes -lt 1440) { return ('~{0}h{1:00}m' -f [math]::Floor($minutes/60),($minutes%60)) }
+    return ('~{0}d{1:00}h' -f [math]::Floor($minutes/1440),([long][math]::Floor($minutes/60)%24))
+}
+
+function New-PanelProgressRow($info, [int]$width, [string]$accent) {
+    $elapsed = if ($null -ne $info.TotalElapsed) { '+' + (Format-Elapsed $info.TotalElapsed) } else { '+--:--:--' }
+    $remaining = '--'
+    $finish = '@--:--'
+    if ($null -ne $info.Eta -and $info.Eta -ge 0 -and $info.SampledAt -and -not $info.StageOnly -and -not $info.SolveError) {
+        $at = [datetime]$info.SampledAt
+        $utc = $at.ToUniversalTime()
+        if ($info.Eta -lt ([datetime]::MaxValue - $utc).TotalSeconds) {
+            $due = $utc.AddSeconds($info.Eta).ToLocalTime()
+            $remaining = Format-PanelEta $info.Eta
+            $finish = '@' + $due.ToString('HH:mm',[Globalization.CultureInfo]::InvariantCulture)
+            $days = ($due.Date - $at.Date).Days
+            if ($days -gt 0) {
+                $finish += '⁺'
+                foreach ($digit in ([string]$days).ToCharArray()) { $finish += '⁰¹²³⁴⁵⁶⁷⁸⁹'[[int]$digit-48] }
+            }
+        }
+    }
+    # 常规框保留三格间距及上标位置。缩窗先缩条，再收紧时间间距。
+    $gap = if ($width -ge 45) { '   ' } else { ' ' }
+    $etaW = [math]::Max(8,$remaining.Length)
+    $finishW = [math]::Max((Get-TextWidth $finish),[math]::Max(9,(Get-TextWidth '@00:00⁺¹')))
+    if ($width -lt 36) { $etaW = $remaining.Length; $finishW = Get-TextWidth $finish }
+    $meterW = [math]::Max(0,$width - $elapsed.Length - $etaW - $finishW - 2*$gap.Length - 1)
+    $meter = @()
+    if ($info.StageOnly -or $info.Pct -lt 0) {
+        $label = if ($info.StageOnly) { '阶段监视' } elseif ($info.Idle) { '--' } else { '等待读数' }
+        $meter += @{Text=(Cut-Text $label $meterW); Color='Gray'}
+    } else {
+        $pct = '{0,3}%' -f $info.Pct
+        if ($meterW -ge 9) {
+            $meter = @(Get-BarSeg $info.Pct ($meterW - 5) $accent)
+            $meter += @{Text=' '; Color='Gray'}
+        }
+        $meter += @{Text=(Cut-Text $pct $meterW); Color=$accent}
+    }
+    $row = Pad-Row $meter $meterW
+    $row += @{Text=($gap + $elapsed + $gap); Color='Gray'}
+    $row += @{Text=((Pad-Text $remaining $etaW) + ' '); Color='White'}
+    $row += @{Text=$finish; Color=$accent}
+    return ,$row
+}
+
+# 单作业、批量和只读监视共用六行布局。样式 3 的求解可另加一行阶段链。
 function New-JobProgressPanel($job, [int]$ord, [int]$total, [string]$keys) {
     $name = [string]$job.displayName
-    if (-not $name) { $name = [IO.Path]::GetFileNameWithoutExtension([string]$job.model) }
-    $color = 'Gray'
-    $time = '—'
-    $progress = @()
+    if (-not $name -and $job.model) {
+        $name = Get-ResultModelName @{BaseName=[IO.Path]::GetFileNameWithoutExtension($job.model); FullName=$job.model}
+    }
+    $stamp = [regex]::Match($name,'(?<!\d)(?:19|20)\d{10}(?:\d{2})?(?!\d)')
+    if ($stamp.Success) {
+        $tail = $name.Substring($stamp.Index+$stamp.Length).TrimStart([char[]]' _-')
+        if ($tail) { $name = $tail }
+    }
+
+    $width = [math]::Max(0,(Get-BoxWidth 0) - 4)
+    $border = 'DarkGray'
+    $accent = 'Gray'
     $chain = ''
     if ($job.status -eq 'running') {
         $info = Get-ProgressInfo $job
-        $color = $info.Bg
-        if (-not $info.StageOnly) {
-            $barWidth = [math]::Min(30, (Get-BoxWidth 0) - 19)
-            $progress = @(Get-BarSeg $info.Pct $barWidth)
-        }
-        $pct = Get-PctText $info
-        if ($progress.Count) { $pct = '  ' + $pct }
-        $progress += @{ Text = $pct; Color = $color }
-        $stage = (Get-PhaseTag $info) + ' · ' + $info.Detail
-        if ($job.cancelMessage) { $stage = $job.cancelMessage + ' · ' + $stage; $color = 'Yellow' }
-        if ($info.SolveError) { $color = 'Red' }
-        $time = '已用 ' + (Format-Elapsed $info.TotalElapsed) + ' · ' + (Format-TimeLine $info)
+        $border = $info.Bg
+        $accent = if ($info.Phase -eq 'solve') { 'Yellow' } else { 'Cyan' }
+        $title = '{0} {1}/{2}' -f $info.PhaseLabel,$info.PhaseNo,$info.PhaseAll
+        $stage = $info.StageName
+        $detail = $info.StageDetail
+        if ($job.cancelMessage) { $detail = ($job.cancelMessage + '  ' + $detail).Trim(); $accent = 'Yellow' }
+        if ($info.SolveError) { $accent = $border = 'Red' }
         if ($script:PStyle -eq '3' -and $info.Phase -eq 'solve' -and -not $info.StageOnly) {
             $names = @('准备','网格','编译','求解器','组装','分解','解方程','收尾')
             $steps = for ($i = 0; $i -lt $names.Count; $i++) {
                 $mark = if ($i -lt $info.StageIdx) { '√' } elseif ($i -eq $info.StageIdx) { '▸' } else { '·' }
                 $mark + $names[$i]
             }
-            $chain = '       ' + ($steps -join '  ')
+            $chain = $steps -join '  '
         }
     } else {
+        $info = @{ Idle=$true; Pct=-1; Eta=-1; TotalElapsed=$job.duration }
+        $detail = ''
         switch ($job.status) {
-            'done'   { $stage = '已完成'; $color = 'Green' }
-            'failed' { $stage = ('失败 · ' + $job.exitcode + ' ' + $job.solveError).Trim(); $color = 'Red' }
-            'killed' { $stage = '已终止'; $color = 'Yellow' }
+            'done'   { $stage = '已完成'; $accent = 'Green'; $info.Pct = 100 }
+            'failed' { $stage = '失败'; $detail = ("$($job.exitcode) $($job.solveError)").Trim(); $accent = 'Red' }
+            'killed' { $stage = '已终止'; $accent = 'Yellow' }
             default  { $stage = '等待调度' }
         }
-        $progress = @(@{ Text = $(if ($job.status -eq 'done') { '100%' } else { '—' }); Color = $color })
-        if ($null -ne $job.duration) { $time = '已用 ' + (Format-Elapsed $job.duration) }
+        $title = '作业状态'
+        $border = $accent
     }
-    $rows = @(@{ Text = ('作业   {0}/{1}   {2}' -f $ord,$total,$name); Color = $color })
-    $rows += ,(@(@{ Text = '进度   '; Color = $color }) + $progress)
-    $rows += @{ Text = ('阶段   ' + $stage); Color = $color }
-    if ($chain) { $rows += @{ Text = $chain; Color = $color } }
-    $rows += @{ Text = ('时间   ' + $time); Color = $color }
-    $rows += @{ Text = ('按键   ' + $keys); Color = $color }
-    return ,(New-BoxDisplay 'COMSOL 计算进度' $rows $color)
+
+    $rows = @(,(New-PanelProgressRow $info $width $accent))
+    $stageRow = @(@{Text=$stage; Color=$accent})
+    if ($detail) {
+        $stageW = [math]::Min([math]::Max(10,(Get-TextWidth $stage)),[math]::Max(4,[int]($width/2)))
+        $stageRow[0].Text = Pad-Text (Cut-Text $stage $stageW) $stageW
+        $stageRow += @{Text=' | '; Color='DarkGray'}
+        $stageRow += @{Text=$detail; Color='Gray'}
+    }
+    $rows += ,$stageRow
+    if ($chain) { $rows += @{Text=$chain; Color=$accent} }
+    $rows += @{Text=(Cut-Text $name $width -KeepEnd); Color='Gray'}
+    $rows += @{Text=$keys; Color='Gray'}
+    return ,(New-BoxDisplay $title $rows $border "#$ord/$total" 2 $accent)
 }
 
 function New-ProgressPage($jobs, [int]$height, [string]$keys) {
-    $panelHeight = if ($script:PStyle -eq '3') { 8 } else { 7 }
+    $panelHeight = if ($script:PStyle -eq '3') { 7 } else { 6 }
     $perPage = [int][math]::Max(1, [math]::Floor(($height - 1) / $panelHeight))
     $pages = [int][math]::Ceiling($jobs.Count / $perPage)
     $script:BatchPage = [math]::Max(0,[math]::Min($pages - 1, $script:BatchPage))
-    if ($pages -gt 1) { $keys = ('PgUp/PgDn 翻页 {0}/{1}   ' -f ($script:BatchPage + 1),$pages) + $keys }
+    if ($pages -gt 1) { $keys = ('[PgUp/PgDn] 翻页 {0}/{1}   ' -f ($script:BatchPage + 1),$pages) + $keys }
     $first = $script:BatchPage * $perPage
     $frame = @()
     for ($i = $first; $i -lt [math]::Min($jobs.Count, $first + $perPage); $i++) {
@@ -1975,7 +2146,7 @@ function Write-JobProgressLog($job, $info) {
 }
 
 function Show-BatchProgress($jobs) {
-    $keys = if ($script:WatchOnly) { 'Q 退出只读监视' } else { 'Q 退出监视   K 终止作业' }
+    $keys = if ($script:WatchOnly) { '[Q] 退出只读监视' } else { '[Q] 退出监视   [K] 终止作业' }
     if (-not ($script:IsRedirected -or $script:BatchTextMode)) {
         try {
             if ($jobs.Count -eq 1 -and $jobs[0].status -eq 'running' -and $script:PStyle -eq '1') {
@@ -2879,6 +3050,7 @@ if ([string]::IsNullOrWhiteSpace($script:PStyle)) {
 if ($env:COMSOL_EXPORT_STYLE) { $script:PStyle = [string]$env:COMSOL_EXPORT_STYLE }
 $script:WinDebug = [bool]$WinDebug
 Write-Host ''
+Initialize-FrameGlyphs
 Write-Banner
 if (($DryRun -and ($Resume -or $KillJob -or $Diag -or $Mode -eq 'watch')) -or
     ($Resume -and ($Mode -or $KillJob -or $Diag)) -or ($KillJob -and ($Mode -or $Diag))) {

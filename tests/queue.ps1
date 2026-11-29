@@ -56,6 +56,13 @@ try {
     [IO.File]::WriteAllLines((Join-Path $jobDir 'progress.txt'),@('done=2','total=4','block=2','blocks=3','label=second'))
     Assert ((Get-ProgressInfo $job).Pct -eq 50) 'multi-block progress, halfway through block 2 of 3'
 
+    [IO.File]::WriteAllLines((Join-Path $jobDir 'progress.txt'),@('done=6','total=10','block=1','blocks=1','unit=solutions','label=01_波长域通用大表 · 导出块 1/1 bigtable'))
+    $actual = Get-ProgressInfo $job
+    Assert ($actual.StageName -eq '波长域大表' -and $actual.StageDetail -eq '块 1/1  bigtable  6/10 解' -and $actual.PhaseAll -eq 1) 'export-only job uses structured block progress and its own recipe'
+    Assert ((Format-PanelParameter 'sim_xy=4.7640000000000006E-7 (m)') -eq 'sim_xy = 476.4 nm' -and
+        (Format-PanelParameter 'ratio=4.764E-7') -eq 'ratio = 4.764E-7' -and
+        (Format-PanelParameter 'c=1E-7 (M)') -eq 'c = 1E-7 (M)') 'scan display converts explicit meters only'
+
     $clock = [datetime]'2026-01-02 10:00:00'
     $script:ProgState=@{}
     $seconds = Get-RecentEta $job 'solve' 4 100 $clock.AddMinutes(20) $clock
@@ -228,31 +235,69 @@ try {
             [IO.File]::Exists((Join-Path $legacyDir 'EXPORT_MANIFEST.md'))) 'legacy queue still publishes its recorded batch and model manifests'
 
     & {
-        function Get-BoxWidth { 76 }
+        $panelWidth = 76
+        function Get-BoxWidth { $panelWidth }
         function Get-ProgressInfo($job) { $job.info }
         $script:BatchPage = 0
         $script:PStyle = '2'
-        $a = @{model='A.mph'; status='running'; info=@{Phase='solve';PhaseLabel='求解';Pct=34;Eta=600;TotalElapsed=180;Detail='矩阵分解';Bg='DarkYellow';StageIdx=5}}
-        $b = @{model='B.mph'; status='running'; info=@{Phase='export';PhaseLabel='导出';Pct=75;Eta=120;TotalElapsed=96;Detail='已取 3/4 个解';Bg='DarkCyan'}}
-        $keys = 'Q 退出监视   K 终止作业'
+        $a = @{model='A.mph'; displayName='ITO_LN_ITO_202611292108_v3 三候选'; status='running'; info=@{
+            Phase='solve';PhaseLabel='求解';PhaseNo=1;PhaseAll=2;Pct=80;Eta=60;TotalElapsed=278
+            SampledAt=[datetime]'2026-11-30 23:55';StageName='网格与建模';StageDetail='sim_xy = 476.4 nm';Bg='DarkYellow';StageIdx=5}}
+        $b = @{model='B.mph'; status='running'; info=@{Phase='export';PhaseLabel='导出';PhaseNo=2;PhaseAll=2;Pct=60
+            Eta=120;TotalElapsed=518;SampledAt=[datetime]'2026-11-30 23:59';StageName='波长域大表';StageDetail='块 1/1  bigtable  6/10 解';Bg='DarkCyan'}}
+        $keys = '[Q] 退出监视   [K] 终止作业'
         $single = New-ProgressPage @($a) 32 $keys
         $both = New-ProgressPage @($a,$b) 32 $keys
-        Assert ($single.Count -eq 7 -and $both.Count -eq 14 -and
-            (($both[0..6].Text -join "|").Replace('1/2','1/1') -ceq ($single.Text -join "|"))) 'two full panels use the same rows as an individual job'
-        $rows = $both[7..13].Text -join '|'
-        foreach ($label in '2/2   B','进度','75%','导出','已取 3/4','00:01:36','约 2 min','按键') {
-            if (-not $rows.Contains($label)) { throw ("Missing panel detail " + $label + " in " + $rows) }
-        }
+        Assert ($single.Count -eq 6 -and $both.Count -eq 12 -and
+            (($both[0..5].Text -join '|').Replace('#1/2','#1/1') -ceq ($single.Text -join '|'))) 'six lines per job, including in a batch'
+        Assert ($both[0].Text -match '求解 1/2.+#1/2' -and $both[6].Text -match '导出 2/2.+#2/2' -and
+            $both[2].Text.Contains('网格与建模 | sim_xy = 476.4 nm') -and $both[8].Text.Contains('波长域大表 | 块 1/1  bigtable  6/10 解') -and
+            $both[3].Text -match 'v3 三候选' -and $both[3].Text -notmatch '202611' -and $both[9].Text -match 'B') 'stage precedes parameters and the model preserves its timestamp suffix'
+        Assert ($both[1].Text.Contains('80%   +00:04:38   ~1 min   @23:56') -and
+            $both[7].Text.Contains('60%   +00:08:38   ~2 min   @00:01⁺¹') -and
+            $both[1].Text.IndexOf('@') -eq $both[7].Text.IndexOf('@')) 'elapsed, phase ETA and its local clock stay aligned across midnight'
+        $b.info.SampledAt = [datetime]'2026-12-01 00:00'
+        $b.info.Eta = 60
+        $clockRow = (New-ProgressPage @($b) 32 $keys)[1].Text
+        Assert ($clockRow.Contains('@00:01') -and -not $clockRow.Contains('⁺')) 'day marker clears at midnight'
+        $b.info.SampledAt = [datetime]'2026-12-01 23:59:01'
+        $b.info.Eta = 58.8
+        $clockRow = (New-ProgressPage @($b) 32 $keys)[1].Text
+        Assert ($clockRow.Contains('@23:59') -and -not $clockRow.Contains('⁺')) 'finish time uses unrounded seconds'
+        $b.info.Eta = 10*86400
+        Assert ((New-ProgressPage @($b) 32 $keys)[1].Text.Contains('⁺¹⁰')) 'multi-day finish keeps all superscript digits'
+        $b.info.Eta = -1
+        $b.info.Pct = -1
+        $unknown = (New-ProgressPage @($b) 32 $keys)[1].Text
+        Assert ($unknown -match '等待读数' -and $unknown -match '@--:--' -and $unknown -notmatch '%|█|~0') 'a fresh export clears the previous phase estimate'
         $script:BatchPage = 1
-        $page = New-ProgressPage @($a,$b) 10 'Q 退出只读监视'
-        Assert ($page.Count -eq 7 -and $page[1].Text.Contains('2/2   B') -and
-                $page[5].Text.Contains('2/2') -and $page[5].Text.Contains('只读') -and $page[5].Text -notmatch '终止') 'short read-only console pages whole panels with the correct controls'
+        $page = New-ProgressPage @($a,$b) 10 '[Q] 退出只读监视'
+        Assert ($page.Count -eq 6 -and $page[0].Text.Contains('#2/2') -and $page[4].Text -match '翻页 2/2' -and
+            $page[4].Text.Contains('只读') -and $page[4].Text -notmatch '终止') 'short read-only console pages whole jobs with the correct controls'
+        $script:BatchPage = 0
+        $panelWidth = 44
+        $a.displayName = 'x_202611292108_' + ('长名' * 25) + '_808nm'
+        $narrow = New-ProgressPage @($a) 32 $keys
+        Assert ($narrow[1].Text -match '80%\s+\+00:04:38\s+~1 min\s+@23:56' -and $narrow[3].Text -match '\.\.\..*_808nm' -and
+            @($narrow | Where-Object { (Get-TextWidth $_.Text) -ne 48 }).Count -eq 0) 'narrow panels shrink the bar and retain model tail and three clocks'
+        $panelWidth = 76
         $script:PStyle = '3'
         $both = New-ProgressPage @($a,$b) 32 $keys
         Assert (($both.Text -join '|') -match '▸分解') 'parallel solve retains the selected stage-chain style'
         $a.info.StageOnly = $true
         $both = New-ProgressPage @($a,$b) 32 $keys
-        Assert ($both[2].Text -match '阶段监视' -and $both[2].Text -notmatch '%|█' -and $both[4].Text -match '剩余时间不可估') 'stage-only job keeps full panel without a guessed percentage'
+        Assert ($both[1].Text -match '阶段监视' -and $both[1].Text -notmatch '%|█' -and $both[1].Text -match '@--:--') 'stage-only job shows elapsed without invented ETA or percentage'
+        $script:CellWidths = @{}
+        foreach ($ch in '·↑↓●⁺¹'.ToCharArray()) { $script:CellWidths[$ch] = 2 }
+        $menu = New-MenuRows @('模式·选项','返回') $null 1 @(1) $true '[上下键] 移动'
+        $menuFrame = New-BoxDisplay '菜单' $menu 'Cyan'
+        Assert (@($menuFrame | Where-Object { (Get-TextWidth $_.Text) -ne 80 }).Count -eq 0 -and
+            $menuFrame[1].Segs[-2].Bg -eq 'DarkCyan' -and -not $menuFrame[1].Segs[-1].Bg -and
+            $menuFrame[1].Segs[-1].Column -eq 78) 'wide glyphs and selection margin end on a fixed border column'
+        $past = @{model='old.mph';status='failed';exitcode=3;solveError='矩阵奇异';duration=22}
+        $ended = New-JobProgressPanel $past 1 1 $keys
+        Assert ($ended.Count -eq 6 -and $ended[1].Text.Contains('+00:00:22') -and
+            $ended[2].Text -match '失败.*3 矩阵奇异' -and $ended[1].Text -match '@--:--') 'a finished diagnostic retains its reason and actual elapsed time'
     }
 
     $ModuleDir=Join-Path $repo 'modules'
