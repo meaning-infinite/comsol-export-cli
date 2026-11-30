@@ -80,7 +80,7 @@ function Measure-FrameGlyphs([string]$glyphs) {
 function Initialize-FrameGlyphs {
     $script:CellWidths = @{}
     $script:CanMeasureFrameGlyphs = -not $script:IsRedirected -and $Host.Name -eq 'ConsoleHost'
-    Measure-FrameGlyphs '─│┌┐└┘├┤█…·↑↓●○√▸≈⁺⁰¹²³⁴⁵⁶⁷⁸⁹'
+    Measure-FrameGlyphs '─│┌┐└┘├┤█…·↑↓●○√▸⁺⁰¹²³⁴⁵⁶⁷⁸⁹'
     $script:AsciiFrame = @('─│┌┐└┘├┤'.ToCharArray() | Where-Object { $script:CellWidths[$_] -gt 1 }).Count -gt 0
 }
 
@@ -184,7 +184,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.15.1'
+$script:CliVersion = 'v1.15.2'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -2025,13 +2025,13 @@ function Show-ProgressLine($info, [string]$keys) {
 
 # 长任务按累计小时显示。分钟取整仅用于剩余时长，完成时刻使用原始秒数。
 function Format-PanelEta([double]$seconds) {
-    if ($seconds -lt 60) { return ('≈{0} s' -f [math]::Floor($seconds)) }
+    if ($seconds -lt 60) { return ('~{0} s' -f [math]::Floor($seconds)) }
     $minutes = [long][math]::Round($seconds / 60, [MidpointRounding]::AwayFromZero)
-    if ($minutes -lt 60) { return "≈$minutes min" }
+    if ($minutes -lt 60) { return "~$minutes min" }
     $hours = [long][math]::Floor($minutes / 60)
     $remainder = $minutes % 60
-    if ($remainder -eq 0) { return ('≈{0}h' -f $hours) }
-    return ('≈{0}h{1:00}m' -f $hours,$remainder)
+    if ($remainder -eq 0) { return ('~{0}h' -f $hours) }
+    return ('~{0}h{1:00}m' -f $hours,$remainder)
 }
 
 function New-PanelProgressRow($info, [int]$width, [string]$accent) {
@@ -2052,9 +2052,9 @@ function New-PanelProgressRow($info, [int]$width, [string]$accent) {
             }
         }
     }
-    # 为三位小时和两位跨日角标留列；≈ 和上标在部分控制台各占两格。
+    # 为三位小时和两位跨日角标留列；上标在部分控制台占两格。
     $elapsedW = [math]::Max('+999:59:59'.Length,$elapsed.Length)
-    $etaW = [math]::Max((Get-TextWidth '≈999h59m'),(Get-TextWidth $remaining))
+    $etaW = [math]::Max((Get-TextWidth '~999h59m'),(Get-TextWidth $remaining))
     $finishW = [math]::Max((Get-TextWidth '@00:00⁺¹²'),(Get-TextWidth $finish))
     $space = $width - $elapsedW - $etaW - $finishW
     $label = if ($info.StageOnly) { '阶段监视' } elseif ($info.Pct -lt 0) {

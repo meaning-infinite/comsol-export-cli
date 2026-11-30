@@ -1,0 +1,10 @@
+{
+  "profiles": [
+    {
+      "guid": "{c672f477-12eb-57b8-87bc-ba44cfb57c22}",
+      "name": "COMSOL Export CLI",
+      "commandline": "cmd.exe",
+      "font": { "face": "Consolas, SimHei" }
+    }
+  ]
+}

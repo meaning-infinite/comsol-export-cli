@@ -254,8 +254,8 @@ try {
         Assert ($both[0].Text -match '求解 1/2.+#1/2' -and $both[9].Text -match '导出 2/2.+#2/2' -and
             $both[3].Text.Contains('网格与建模 | sim_xy = 476.4 nm') -and $both[12].Text.Contains('波长域大表 | 块 1/1  bigtable  6/10 解') -and
             $both[5].Text -match 'v3 三候选' -and $both[5].Text -notmatch '202611' -and $both[14].Text -match 'B') 'stage precedes parameters and the model preserves its timestamp suffix'
-        Assert ($both[1].Text -match '80% {3}\+00:04:38 +≈1 min +@23:56' -and
-            $both[10].Text -match '60% {3}\+00:08:38 +≈2 min +@00:01⁺¹' -and
+        Assert ($both[1].Text -match '80% {3}\+00:04:38 +~1 min +@23:56' -and
+            $both[10].Text -match '60% {3}\+00:08:38 +~2 min +@00:01⁺¹' -and
             $both[1].Text.IndexOf('@') -eq $both[10].Text.IndexOf('@')) 'elapsed, phase ETA and its local clock stay aligned across midnight'
         $b.info.SampledAt = [datetime]'2026-12-01 00:00'
         $b.info.Eta = 60
@@ -265,25 +265,25 @@ try {
         $b.info.Eta = 58.8
         $clockRow = (New-ProgressPage @($b) 32 $keys)[1].Text
         Assert ($clockRow.Contains('@23:59') -and -not $clockRow.Contains('⁺')) 'finish time uses unrounded seconds'
-        Assert ((Format-PanelEta 59) -ceq '≈59 s' -and (Format-PanelEta 360) -ceq '≈6 min' -and
-            (Format-PanelEta 3599) -ceq '≈1h' -and (Format-PanelEta (24*3600)) -ceq '≈24h' -and
-            (Format-PanelEta (1000*3600+60)) -ceq '≈1000h01m') 'remaining duration rounds through the hour and retains total hours beyond three digits'
+        Assert ((Format-PanelEta 59) -ceq '~59 s' -and (Format-PanelEta 360) -ceq '~6 min' -and
+            (Format-PanelEta 3599) -ceq '~1h' -and (Format-PanelEta (24*3600)) -ceq '~24h' -and
+            (Format-PanelEta (1000*3600+60)) -ceq '~1000h01m') 'remaining duration rounds through the hour and retains total hours beyond three digits'
         $b.info.SampledAt = [datetime]'2026-11-30 21:22'
         $b.info.Eta = 20*3600
         $twenty = (New-ProgressPage @($b) 32 $keys)[1].Text
         $b.info.TotalElapsed = 300*3600+190
         $b.info.Eta = 300*3600+17*60
         $threeHundred = (New-ProgressPage @($b) 32 $keys)[1].Text
-        Assert ($twenty -match '≈20h +@17:22⁺¹ ' -and $threeHundred -match '\+300:03:10 +≈300h17m +@09:39⁺¹³' -and
-            (Format-PanelEta (300*3600)) -ceq '≈300h') '20-hour and 300-hour jobs retain hours, partial minutes and the full local day offset'
-        foreach ($marker in '+','≈','@') {
+        Assert ($twenty -match '~20h +@17:22⁺¹ ' -and $threeHundred -match '\+300:03:10 +~300h17m +@09:39⁺¹³' -and
+            (Format-PanelEta (300*3600)) -ceq '~300h') '20-hour and 300-hour jobs retain hours, partial minutes and the full local day offset'
+        foreach ($marker in '+','~','@') {
             Assert ($twenty.IndexOf($marker) -eq $single[1].Text.IndexOf($marker) -and
                 $threeHundred.IndexOf($marker) -eq $twenty.IndexOf($marker)) "fixed time column $marker from one minute to 300 hours"
         }
         $b.info.Eta = -1
         $b.info.Pct = -1
         $unknown = (New-ProgressPage @($b) 32 $keys)[1].Text
-        Assert ($unknown -match '等待读数' -and $unknown -match '@--:--' -and $unknown -notmatch '%|█|≈') 'a fresh export clears the previous phase estimate'
+        Assert ($unknown -match '等待读数' -and $unknown -match '@--:--' -and $unknown -notmatch '%|█|~') 'a fresh export clears the previous phase estimate'
         $script:BatchPage = 1
         $page = New-ProgressPage @($a,$b) 10 '[Q] 退出只读监视'
         Assert ($page.Count -eq 9 -and $page[0].Text.Contains('#2/2') -and $page[7].Text -match '翻页 2/2' -and
@@ -297,15 +297,15 @@ try {
         $panelWidth = 42 # 48-column console minus the outer margins
         $a.displayName = 'x_202611292108_' + ('长名' * 25) + '_808nm'
         $narrow = New-ProgressPage @($a) 32 $keys
-        Assert ($narrow[1].Text -match '80%\s+\+00:04:38\s+≈1 min\s+@23:56' -and $narrow[5].Text -match '\.\.\..*_808nm' -and
+        Assert ($narrow[1].Text -match '80%\s+\+00:04:38\s+~1 min\s+@23:56' -and $narrow[5].Text -match '\.\.\..*_808nm' -and
             @($narrow | Where-Object { (Get-TextWidth $_.Text) -ne 46 }).Count -eq 0) 'narrow panels shrink the bar and retain model tail and three clocks'
         $script:CellWidths = @{}
-        foreach ($ch in '≈⁺⁰¹²³⁴⁵⁶⁷⁸⁹'.ToCharArray()) { $script:CellWidths[$ch] = 2 }
+        foreach ($ch in '⁺⁰¹²³⁴⁵⁶⁷⁸⁹'.ToCharArray()) { $script:CellWidths[$ch] = 2 }
         $b.info.Pct = 33
         $b.info.Eta = 300*3600+17*60
         $narrow = New-ProgressPage @($b) 32 $keys
-        Assert ($narrow[1].Text -match '33% +\+300:03:10 +≈300h17m +@09:39⁺¹³' -and
-            @($narrow | Where-Object { (Get-TextWidth $_.Text) -ne 46 }).Count -eq 0) '48 columns fit 300-hour clocks even with double-width estimate and superscripts'
+        Assert ($narrow[1].Text -match '33% +\+300:03:10 +~300h17m +@09:39⁺¹³' -and
+            @($narrow | Where-Object { (Get-TextWidth $_.Text) -ne 46 }).Count -eq 0) '48 columns fit 300-hour clocks even with an ASCII tilde and double-width superscripts'
         $panelWidth = 76
         $script:PStyle = '3'
         $both = New-ProgressPage @($a,$b) 32 $keys
