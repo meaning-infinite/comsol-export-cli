@@ -248,14 +248,15 @@ try {
         $keys = '[Q] 退出监视   [K] 终止作业'
         $single = New-ProgressPage @($a) 32 $keys
         $both = New-ProgressPage @($a,$b) 32 $keys
-        Assert ($single.Count -eq 6 -and $both.Count -eq 12 -and
-            (($both[0..5].Text -join '|').Replace('#1/2','#1/1') -ceq ($single.Text -join '|'))) 'six lines per job, including in a batch'
-        Assert ($both[0].Text -match '求解 1/2.+#1/2' -and $both[6].Text -match '导出 2/2.+#2/2' -and
-            $both[2].Text.Contains('网格与建模 | sim_xy = 476.4 nm') -and $both[8].Text.Contains('波长域大表 | 块 1/1  bigtable  6/10 解') -and
-            $both[3].Text -match 'v3 三候选' -and $both[3].Text -notmatch '202611' -and $both[9].Text -match 'B') 'stage precedes parameters and the model preserves its timestamp suffix'
-        Assert ($both[1].Text.Contains('80%   +00:04:38   ~1 min   @23:56') -and
-            $both[7].Text.Contains('60%   +00:08:38   ~2 min   @00:01⁺¹') -and
-            $both[1].Text.IndexOf('@') -eq $both[7].Text.IndexOf('@')) 'elapsed, phase ETA and its local clock stay aligned across midnight'
+        Assert ($single.Count -eq 9 -and $both.Count -eq 18 -and
+            (($both[0..8].Text -join '|').Replace('#1/2','#1/1') -ceq ($single.Text -join '|'))) 'nine lines per job, including in a batch'
+        Assert (@($both[2,4,6,11,13,15] | Where-Object { $_.Text -notmatch '^  [│|] +[│|]$' }).Count -eq 0) 'a bordered blank row separates each pair of content lines'
+        Assert ($both[0].Text -match '求解 1/2.+#1/2' -and $both[9].Text -match '导出 2/2.+#2/2' -and
+            $both[3].Text.Contains('网格与建模 | sim_xy = 476.4 nm') -and $both[12].Text.Contains('波长域大表 | 块 1/1  bigtable  6/10 解') -and
+            $both[5].Text -match 'v3 三候选' -and $both[5].Text -notmatch '202611' -and $both[14].Text -match 'B') 'stage precedes parameters and the model preserves its timestamp suffix'
+        Assert ($both[1].Text -match '80% {3}\+00:04:38 +≈1 min +@23:56' -and
+            $both[10].Text -match '60% {3}\+00:08:38 +≈2 min +@00:01⁺¹' -and
+            $both[1].Text.IndexOf('@') -eq $both[10].Text.IndexOf('@')) 'elapsed, phase ETA and its local clock stay aligned across midnight'
         $b.info.SampledAt = [datetime]'2026-12-01 00:00'
         $b.info.Eta = 60
         $clockRow = (New-ProgressPage @($b) 32 $keys)[1].Text
@@ -264,26 +265,51 @@ try {
         $b.info.Eta = 58.8
         $clockRow = (New-ProgressPage @($b) 32 $keys)[1].Text
         Assert ($clockRow.Contains('@23:59') -and -not $clockRow.Contains('⁺')) 'finish time uses unrounded seconds'
-        $b.info.Eta = 10*86400
-        Assert ((New-ProgressPage @($b) 32 $keys)[1].Text.Contains('⁺¹⁰')) 'multi-day finish keeps all superscript digits'
+        Assert ((Format-PanelEta 59) -ceq '≈59 s' -and (Format-PanelEta 360) -ceq '≈6 min' -and
+            (Format-PanelEta 3599) -ceq '≈1h' -and (Format-PanelEta (24*3600)) -ceq '≈24h' -and
+            (Format-PanelEta (1000*3600+60)) -ceq '≈1000h01m') 'remaining duration rounds through the hour and retains total hours beyond three digits'
+        $b.info.SampledAt = [datetime]'2026-11-30 21:22'
+        $b.info.Eta = 20*3600
+        $twenty = (New-ProgressPage @($b) 32 $keys)[1].Text
+        $b.info.TotalElapsed = 300*3600+190
+        $b.info.Eta = 300*3600+17*60
+        $threeHundred = (New-ProgressPage @($b) 32 $keys)[1].Text
+        Assert ($twenty -match '≈20h +@17:22⁺¹ ' -and $threeHundred -match '\+300:03:10 +≈300h17m +@09:39⁺¹³' -and
+            (Format-PanelEta (300*3600)) -ceq '≈300h') '20-hour and 300-hour jobs retain hours, partial minutes and the full local day offset'
+        foreach ($marker in '+','≈','@') {
+            Assert ($twenty.IndexOf($marker) -eq $single[1].Text.IndexOf($marker) -and
+                $threeHundred.IndexOf($marker) -eq $twenty.IndexOf($marker)) "fixed time column $marker from one minute to 300 hours"
+        }
         $b.info.Eta = -1
         $b.info.Pct = -1
         $unknown = (New-ProgressPage @($b) 32 $keys)[1].Text
-        Assert ($unknown -match '等待读数' -and $unknown -match '@--:--' -and $unknown -notmatch '%|█|~0') 'a fresh export clears the previous phase estimate'
+        Assert ($unknown -match '等待读数' -and $unknown -match '@--:--' -and $unknown -notmatch '%|█|≈') 'a fresh export clears the previous phase estimate'
         $script:BatchPage = 1
         $page = New-ProgressPage @($a,$b) 10 '[Q] 退出只读监视'
-        Assert ($page.Count -eq 6 -and $page[0].Text.Contains('#2/2') -and $page[4].Text -match '翻页 2/2' -and
-            $page[4].Text.Contains('只读') -and $page[4].Text -notmatch '终止') 'short read-only console pages whole jobs with the correct controls'
+        Assert ($page.Count -eq 9 -and $page[0].Text.Contains('#2/2') -and $page[7].Text -match '翻页 2/2' -and
+            $page[7].Text.Contains('只读') -and $page[7].Text -notmatch '终止') 'short read-only console pages whole jobs with the correct controls'
+        foreach ($height in 7..9) {
+            $page = New-ProgressPage @($a,$b) $height $keys
+            Assert ($page.Count -eq $height-1 -and $page[0].Text.Contains('#2/2') -and
+                $page[-2].Text -match '翻页 2/2' -and $page[-1].Text -match '┘$') "short viewport of $height rows gives up only blank lines"
+        }
         $script:BatchPage = 0
-        $panelWidth = 44
+        $panelWidth = 42 # 48-column console minus the outer margins
         $a.displayName = 'x_202611292108_' + ('长名' * 25) + '_808nm'
         $narrow = New-ProgressPage @($a) 32 $keys
-        Assert ($narrow[1].Text -match '80%\s+\+00:04:38\s+~1 min\s+@23:56' -and $narrow[3].Text -match '\.\.\..*_808nm' -and
-            @($narrow | Where-Object { (Get-TextWidth $_.Text) -ne 48 }).Count -eq 0) 'narrow panels shrink the bar and retain model tail and three clocks'
+        Assert ($narrow[1].Text -match '80%\s+\+00:04:38\s+≈1 min\s+@23:56' -and $narrow[5].Text -match '\.\.\..*_808nm' -and
+            @($narrow | Where-Object { (Get-TextWidth $_.Text) -ne 46 }).Count -eq 0) 'narrow panels shrink the bar and retain model tail and three clocks'
+        $script:CellWidths = @{}
+        foreach ($ch in '≈⁺⁰¹²³⁴⁵⁶⁷⁸⁹'.ToCharArray()) { $script:CellWidths[$ch] = 2 }
+        $b.info.Pct = 33
+        $b.info.Eta = 300*3600+17*60
+        $narrow = New-ProgressPage @($b) 32 $keys
+        Assert ($narrow[1].Text -match '33% +\+300:03:10 +≈300h17m +@09:39⁺¹³' -and
+            @($narrow | Where-Object { (Get-TextWidth $_.Text) -ne 46 }).Count -eq 0) '48 columns fit 300-hour clocks even with double-width estimate and superscripts'
         $panelWidth = 76
         $script:PStyle = '3'
         $both = New-ProgressPage @($a,$b) 32 $keys
-        Assert (($both.Text -join '|') -match '▸分解') 'parallel solve retains the selected stage-chain style'
+        Assert ($both.Count -eq 20 -and $both[5].Text -match '▸分解' -and $both[6].Text -match '^  [│|] +[│|]$') 'optional solver chain has its own line and spacing'
         $a.info.StageOnly = $true
         $both = New-ProgressPage @($a,$b) 32 $keys
         Assert ($both[1].Text -match '阶段监视' -and $both[1].Text -notmatch '%|█' -and $both[1].Text -match '@--:--') 'stage-only job shows elapsed without invented ETA or percentage'
@@ -296,8 +322,8 @@ try {
             $menuFrame[1].Segs[-1].Column -eq 78) 'wide glyphs and selection margin end on a fixed border column'
         $past = @{model='old.mph';status='failed';exitcode=3;solveError='矩阵奇异';duration=22}
         $ended = New-JobProgressPanel $past 1 1 $keys
-        Assert ($ended.Count -eq 6 -and $ended[1].Text.Contains('+00:00:22') -and
-            $ended[2].Text -match '失败.*3 矩阵奇异' -and $ended[1].Text -match '@--:--') 'a finished diagnostic retains its reason and actual elapsed time'
+        Assert ($ended.Count -eq 9 -and $ended[1].Text.Contains('+00:00:22') -and
+            $ended[3].Text -match '失败.*3 矩阵奇异' -and $ended[1].Text -match '@--:--') 'a finished diagnostic retains its reason and actual elapsed time'
     }
 
     $ModuleDir=Join-Path $repo 'modules'

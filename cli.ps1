@@ -80,7 +80,7 @@ function Measure-FrameGlyphs([string]$glyphs) {
 function Initialize-FrameGlyphs {
     $script:CellWidths = @{}
     $script:CanMeasureFrameGlyphs = -not $script:IsRedirected -and $Host.Name -eq 'ConsoleHost'
-    Measure-FrameGlyphs '─│┌┐└┘├┤█…·↑↓●○√▸⁺⁰¹²³⁴⁵⁶⁷⁸⁹'
+    Measure-FrameGlyphs '─│┌┐└┘├┤█…·↑↓●○√▸≈⁺⁰¹²³⁴⁵⁶⁷⁸⁹'
     $script:AsciiFrame = @('─│┌┐└┘├┤'.ToCharArray() | Where-Object { $script:CellWidths[$_] -gt 1 }).Count -gt 0
 }
 
@@ -184,7 +184,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.15.0'
+$script:CliVersion = 'v1.15.1'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -354,6 +354,19 @@ function Write-LiveFrame($disp) {
     if ($size.Height -lt 2 -or $size.Width -lt 1) { throw '控制台未提供可用缓冲区' }
     $count = [math]::Min($disp.Count, $size.Height - 1)
     $prev = [math]::Min($script:LiveCount, [Console]::CursorTop)
+    # conhost 缩小缓冲区时可能把旧框每行折成多行。先从底边确认实际发生了折行。
+    $oldRight = $script:LiveBoxWidth + 3
+    if ($prev -gt 0 -and $size.Width -lt $script:LiveWidth -and $oldRight -ge $size.Width) {
+        try {
+            $y = [Console]::CursorTop - 1
+            $x = $oldRight % $size.Width
+            $tail = $raw.GetBufferContents([Management.Automation.Host.Rectangle]::new(0,$y,$x,$y))
+            if ($tail[0,0].Character -in '─','-','┘','+' -and $tail[0,$x].Character -in '┘','+') {
+                $wraps = [int][math]::Floor($oldRight / $size.Width) + 1
+                $prev = [math]::Min($script:LiveCount * $wraps,[Console]::CursorTop)
+            }
+        } catch { } # 部分终端只允许写屏，沿用原行数。
+    }
     if ($prev -eq 0 -and [Console]::CursorLeft -ne 0) { Write-Host '' }
     # 首屏直接向下写，在远程终端也先显示菜单。只有重绘已显示的框才需要定位。
     if ($prev -gt 0) {
@@ -2010,13 +2023,15 @@ function Show-ProgressLine($info, [string]$keys) {
     Show-StatusLine $text $info.Fg $info.Bg
 }
 
-# 短时长保留秒，长时长压成一列。分钟取整只用于显示时长。
+# 长任务按累计小时显示。分钟取整仅用于剩余时长，完成时刻使用原始秒数。
 function Format-PanelEta([double]$seconds) {
-    if ($seconds -lt 60) { return ('~{0} s' -f [math]::Floor($seconds)) }
+    if ($seconds -lt 60) { return ('≈{0} s' -f [math]::Floor($seconds)) }
     $minutes = [long][math]::Round($seconds / 60, [MidpointRounding]::AwayFromZero)
-    if ($minutes -lt 60) { return "~$minutes min" }
-    if ($minutes -lt 1440) { return ('~{0}h{1:00}m' -f [math]::Floor($minutes/60),($minutes%60)) }
-    return ('~{0}d{1:00}h' -f [math]::Floor($minutes/1440),([long][math]::Floor($minutes/60)%24))
+    if ($minutes -lt 60) { return "≈$minutes min" }
+    $hours = [long][math]::Floor($minutes / 60)
+    $remainder = $minutes % 60
+    if ($remainder -eq 0) { return ('≈{0}h' -f $hours) }
+    return ('≈{0}h{1:00}m' -f $hours,$remainder)
 }
 
 function New-PanelProgressRow($info, [int]$width, [string]$accent) {
@@ -2037,15 +2052,26 @@ function New-PanelProgressRow($info, [int]$width, [string]$accent) {
             }
         }
     }
-    # 常规框保留三格间距及上标位置。缩窗先缩条，再收紧时间间距。
-    $gap = if ($width -ge 45) { '   ' } else { ' ' }
-    $etaW = [math]::Max(8,$remaining.Length)
-    $finishW = [math]::Max((Get-TextWidth $finish),[math]::Max(9,(Get-TextWidth '@00:00⁺¹')))
-    if ($width -lt 36) { $etaW = $remaining.Length; $finishW = Get-TextWidth $finish }
-    $meterW = [math]::Max(0,$width - $elapsed.Length - $etaW - $finishW - 2*$gap.Length - 1)
+    # 为三位小时和两位跨日角标留列；≈ 和上标在部分控制台各占两格。
+    $elapsedW = [math]::Max('+999:59:59'.Length,$elapsed.Length)
+    $etaW = [math]::Max((Get-TextWidth '≈999h59m'),(Get-TextWidth $remaining))
+    $finishW = [math]::Max((Get-TextWidth '@00:00⁺¹²'),(Get-TextWidth $finish))
+    $space = $width - $elapsedW - $etaW - $finishW
+    $label = if ($info.StageOnly) { '阶段监视' } elseif ($info.Pct -lt 0) {
+        if ($info.Idle) { '--' } else { '等待读数' }
+    }
+    $minMeter = if ($label) { Get-TextWidth $label } else { 4 }
+    # 九格容得下四格进度条、空格和百分比。窄窗先缩条，再收紧间距。
+    $gapW = [int][math]::Max(1,[math]::Min(3,[math]::Floor(($space - 9) / 3)))
+    $meterW = $space - 3 * $gapW
+    if ($meterW -lt $minMeter) {
+        $elapsedW = $elapsed.Length
+        $etaW = Get-TextWidth $remaining
+        $meterW = [math]::Max(0,$width - $elapsedW - $etaW - (Get-TextWidth $finish) - 3 * $gapW)
+    }
+    $gap = ' ' * $gapW
     $meter = @()
-    if ($info.StageOnly -or $info.Pct -lt 0) {
-        $label = if ($info.StageOnly) { '阶段监视' } elseif ($info.Idle) { '--' } else { '等待读数' }
+    if ($label) {
         $meter += @{Text=(Cut-Text $label $meterW); Color='Gray'}
     } else {
         $pct = '{0,3}%' -f $info.Pct
@@ -2056,14 +2082,14 @@ function New-PanelProgressRow($info, [int]$width, [string]$accent) {
         $meter += @{Text=(Cut-Text $pct $meterW); Color=$accent}
     }
     $row = Pad-Row $meter $meterW
-    $row += @{Text=($gap + $elapsed + $gap); Color='Gray'}
-    $row += @{Text=((Pad-Text $remaining $etaW) + ' '); Color='White'}
+    $row += @{Text=($gap + (Pad-Text $elapsed $elapsedW) + $gap); Color='Gray'}
+    $row += @{Text=((Pad-Text $remaining $etaW) + $gap); Color='White'}
     $row += @{Text=$finish; Color=$accent}
     return ,$row
 }
 
-# 单作业、批量和只读监视共用六行布局。样式 3 的求解可另加一行阶段链。
-function New-JobProgressPanel($job, [int]$ord, [int]$total, [string]$keys) {
+# 每两行正文之间留一行，矮窗按整框可用高度收起空行。
+function New-JobProgressPanel($job, [int]$ord, [int]$total, [string]$keys, [int]$gaps = 4) {
     $name = [string]$job.displayName
     if (-not $name -and $job.model) {
         $name = Get-ResultModelName @{BaseName=[IO.Path]::GetFileNameWithoutExtension($job.model); FullName=$job.model}
@@ -2120,11 +2146,19 @@ function New-JobProgressPanel($job, [int]$ord, [int]$total, [string]$keys) {
     if ($chain) { $rows += @{Text=$chain; Color=$accent} }
     $rows += @{Text=(Cut-Text $name $width -KeepEnd); Color='Gray'}
     $rows += @{Text=$keys; Color='Gray'}
-    return ,(New-BoxDisplay $title $rows $border "#$ord/$total" 2 $accent)
+    $spaced = @()
+    for ($i = 0; $i -lt $rows.Count; $i++) {
+        if ($i -gt 0 -and $i -le $gaps) { $spaced += @{Text=''; Color=$border} }
+        $spaced += ,$rows[$i]
+    }
+    return ,(New-BoxDisplay $title $spaced $border "#$ord/$total" 2 $accent)
 }
 
 function New-ProgressPage($jobs, [int]$height, [string]$keys) {
-    $panelHeight = if ($script:PStyle -eq '3') { 7 } else { 6 }
+    $bodyRows = if ($script:PStyle -eq '3') { 5 } else { 4 }
+    $compactHeight = $bodyRows + 2
+    $gaps = [int][math]::Max(0,[math]::Min($bodyRows - 1,$height - 1 - $compactHeight))
+    $panelHeight = $compactHeight + $gaps
     $perPage = [int][math]::Max(1, [math]::Floor(($height - 1) / $panelHeight))
     $pages = [int][math]::Ceiling($jobs.Count / $perPage)
     $script:BatchPage = [math]::Max(0,[math]::Min($pages - 1, $script:BatchPage))
@@ -2132,7 +2166,7 @@ function New-ProgressPage($jobs, [int]$height, [string]$keys) {
     $first = $script:BatchPage * $perPage
     $frame = @()
     for ($i = $first; $i -lt [math]::Min($jobs.Count, $first + $perPage); $i++) {
-        $frame += (New-JobProgressPanel $jobs[$i] ($i + 1) $jobs.Count $keys)
+        $frame += (New-JobProgressPanel $jobs[$i] ($i + 1) $jobs.Count $keys $gaps)
     }
     return ,$frame
 }

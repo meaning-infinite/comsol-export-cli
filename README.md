@@ -3,13 +3,13 @@
 <p align="center"><b>在远程或公共电脑上批量求解 COMSOL 模型、自动导出数据，只回传结果</b></p>
 
 <p align="center">
-  <a href="https://github.com/meaning-infinite/comsol-export-cli/releases"><img alt="version" src="https://img.shields.io/badge/version-v1.15.0-2AA0B0"></a>
+  <a href="https://github.com/meaning-infinite/comsol-export-cli/releases"><img alt="version" src="https://img.shields.io/badge/version-v1.15.1-2AA0B0"></a>
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows-0078D6">
   <img alt="powershell" src="https://img.shields.io/badge/PowerShell-5.1-5391FE">
   <img alt="comsol" src="https://img.shields.io/badge/COMSOL-6.1~6.4-368CCB">
 </p>
 
-<p align="center"><img src="assets/progress-compact.png" alt="求解和导出的六行进度框，取自示例日志的控制台缓冲区" width="780"></p>
+<p align="center"><img src="assets/progress-compact.png" alt="求解与导出进度框，展示剩余 20 小时与 300 小时的本机控制台示例" width="780"></p>
 
 ## 特性
 
@@ -52,7 +52,9 @@ git clone https://github.com/meaning-infinite/comsol-export-cli.git
 
 可以多次打开 `run.bat`，每个窗口选自己的模型。选好配方后直接确认。在 Windows 上，COMSOL 使用首选项指定的核数，未指定时默认使用可用物理核。导出用的 Java 堆由 JVM 管理。需要限制单个作业时，可指定 `-Cores` 或 `-Heap`。所有窗口共用队列，`-Mode watch` 查看活动作业，`-Resume` 接回后台作业。[COMSOL 多核说明](https://www.comsol.com/support/knowledgebase/1096)
 
-每个作业的默认进度框占六行。进度条后依次是作业已用 `+00:04:38`、本阶段剩余 `~1 min`、本阶段预计完成 `@23:56`。次日凌晨 00:01 显示为 `@00:01⁺¹`。求解和导出分别估时，取样不足时显示 `@--:--`。第二行列出小阶段和参数，第三行显示时间戳后的模型名。用 `PgUp` / `PgDn` 整框翻页。
+进度条后依次显示作业已用 `+00:04:38`、本阶段剩余 `≈6 min`、本阶段预计完成 `@23:56`。长任务用总小时数，如 `≈20h`、`≈300h17m`。次日凌晨 00:01 写作 `@00:01⁺¹`。求解和导出分别估时，取样不足时显示 `@--:--`。
+
+进度、小阶段与参数、时间戳后的模型名、按键之间各留一行。默认每框九行。矮窗按需收起空行，用 `PgUp` / `PgDn` 整框翻页。
 
 波长域、频域求解和导出在进度变化较快时用近期速度估时，变化慢时用当前阶段的累计完成量和耗时。重开窗口也能用已记录的阶段起点估时。特征频率求解仍显示阶段、已用时间及日志提供的迭代信息。
 
