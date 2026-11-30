@@ -1,6 +1,6 @@
 ﻿# COMSOL 导出 CLI · API 文档
 
-> 最后更新：2026-11-30 · 对应 v1.14.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
+> 最后更新：2026-11-30 · 对应 v1.15.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
 > 接口与内部约定的参考手册，随版本持续更新。使用说明见 [README.md](../README.md)，配方写法见 [recipes/README.md](../recipes/README.md)。
 
 ## 1. 分层与调用链
@@ -208,7 +208,10 @@ CLI 生成，驱动逐行 `key=value` 读（不用 `java.util.Properties`，避�
 
 ### 4.10 bigtable — 通用原始大表（2026-11）
 
-一次导出：全局参数（`<name>_val`，自动）+ 谱线 9 列 + 各吸收域 `Qrh/A` 两列 + 合计两列。
+一次导出全局参数（`<name>_val`）、16 列谱线、各吸收域的功率和百分比，以及吸收合计。
+
+- `S11_re S11_im S21_re S21_im` 为模型端口参考面上的零阶复振幅分量。`phase_S11_rad`、`phase_S21_rad` 为对应复数的辐角（rad）。
+- `phase_T_minus_R_rad` 等于 `arg(S21 × conj(S11))`（主值，−π 至 π），`abs_phase_T_minus_R_rad` 为其绝对值。系数为零时对应相位和相位差留空，功率与解编号照常导出。
 - 参数列来自 `model.param().varnames()`，模型参数变了列自动变（`Params=all|none|名单`）。
 - 吸收域：`AbsDomains=auto` 时按材料名含 ITO 收集域，按 z 中心排序并在自动列名中保留域号。Component 指定组件，Material 可取材料标签或完整名称，Selection 可取命名域选择；也可显式 `3:lower,6:upper,9:hole`。
 - 吸收百分比 = `100 × ∫AbsExpr dV / ewfd.Pin`；`T00/R00=|S21|²/|S11|²`（0 阶），`T_total/R_total=ewfd.Ttotal/Rtotal`（含衍射级）。
@@ -395,6 +398,7 @@ static void exportFoo(Job j, int i) throws Exception {
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| v1.15.0 | 2026-11-30 | 波长域大表增加零阶 S11/S21 的实部、虚部、反射相位、有符号透反相位差及其绝对值。 |
 | v1.14.0 | 2026-11-30 | 默认六行进度框，分阶段预计完成时刻带跨日上标。菜单和进度框校准控制台字符宽度，右边线固定列，窄窗先缩进度条。 |
 | v1.13.2 | 2026-11-27 | 模式菜单前直接核对安装和驱动文件，诊断预检同时限制进程与管道的等待时间。求解成功后归档批处理状态和恢复指针。 |
 | v1.13.1 | 2026-11-27 | 修复外部参数扫描导出的解号越界及首末参数点重复计数。导出失败时 CLI 显示已保存模型的补导路径。 |

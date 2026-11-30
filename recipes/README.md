@@ -124,6 +124,8 @@ Export = @( @{ Type='spectrum'; Name='spectrum'; Plot='true' } )
 一次给全（表头全英文，无中文）：
 - `<参数名>_val`：模型全局参数表全量，自动成列（参数改了不用改配方）
 - `lambda_nm freq_THz T00 R00 T_total R_total phase_S21_rad A_1-T-R Pin_W`
+- `S11_re S11_im S21_re S21_im` 为零阶端口反射、透射系数的实部和虚部。`phase_S11_rad`、`phase_S21_rad` 分别为两者在模型端口参考面上的相位。
+- `phase_T_minus_R_rad` 为透射减反射的最短有符号相位差（−π 至 π）。画绝对相位差谱时，横轴用 `lambda_nm`，纵轴用 `abs_phase_T_minus_R_rad`（0 至 π），角度制乘 180/π。任一系数为零时，对应相位和两列相位差留空。
 - `Qrh_ITO_<layer>_W` / `A_ITO_<layer>_pct`：每个吸收域一组；`<layer>` 由 `AbsDomains` 决定
 - `Qrh_ITO_total_W` / `A_ITO_total_pct`
 

@@ -3,7 +3,7 @@
 <p align="center"><b>在远程或公共电脑上批量求解 COMSOL 模型、自动导出数据，只回传结果</b></p>
 
 <p align="center">
-  <a href="https://github.com/meaning-infinite/comsol-export-cli/releases"><img alt="version" src="https://img.shields.io/badge/version-v1.14.0-2AA0B0"></a>
+  <a href="https://github.com/meaning-infinite/comsol-export-cli/releases"><img alt="version" src="https://img.shields.io/badge/version-v1.15.0-2AA0B0"></a>
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows-0078D6">
   <img alt="powershell" src="https://img.shields.io/badge/PowerShell-5.1-5391FE">
   <img alt="comsol" src="https://img.shields.io/badge/COMSOL-6.1~6.4-368CCB">
@@ -85,7 +85,7 @@ git clone https://github.com/meaning-infinite/comsol-export-cli.git
 | `image` | 单点场图总表，三维加三切面拼成一张 |
 | `modes` | 特征频率等模态数据 |
 | `integral` | 线、面积分 |
-| `bigtable` | 全局参数、谱线、分域吸收合成一张大表 |
+| `bigtable` | 全局参数、零阶复数 S11/S21 与透反相位差、总透反射、分域吸收 |
 | `solverlog` | 研究耗时、模型保留的求解器与扫描日志 |
 
 模块位于 `script/modules/`，新增能力只需在 `driver/ExportDriver.java` 的 `HANDLERS` 中注册。

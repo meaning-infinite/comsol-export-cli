@@ -115,7 +115,7 @@ public class ExportDriver {
     }
 
     // 驱动版本：远程日志里没有这行就说明跑的是旧 class（更新没覆盖到 driver 目录）
-    static final String DRIVER_VERSION = "v1.13.1";
+    static final String DRIVER_VERSION = "v1.15.0";
 
     static int progressBlock, progressBlocks, progressTotal, progressDone;
     static boolean progressFiles;
@@ -1875,9 +1875,10 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
             throw new IllegalArgumentException("未知 Params 参数 " + requested);
 
         String[] specExpr = { "(c_const/ewfd.freq)/1[nm]", "ewfd.freq/1[THz]", "abs(ewfd.S21)^2", "abs(ewfd.S11)^2",
-                "ewfd.Ttotal", "ewfd.Rtotal", "arg(ewfd.S21)", "1-ewfd.Ttotal-ewfd.Rtotal", "ewfd.Pin" };
+                "ewfd.Ttotal", "ewfd.Rtotal", "if(abs(ewfd.S21)>0,arg(ewfd.S21),0)", "1-ewfd.Ttotal-ewfd.Rtotal", "ewfd.Pin",
+                "if(abs(ewfd.S11)>0,arg(ewfd.S11),0)", "real(ewfd.S11)", "imag(ewfd.S11)", "real(ewfd.S21)", "imag(ewfd.S21)" };
         String[] specCols = { "lambda_nm", "freq_THz", "T00", "R00", "T_total", "R_total",
-                "phase_S21_rad", "A_1-T-R", "Pin_W" };
+                "phase_S21_rad", "A_1-T-R", "Pin_W", "phase_S11_rad", "S11_re", "S11_im", "S21_re", "S21_im" };
 
         // 2) 吸收域：编号 + 英文名（auto = 材料名含 ITO 的域，按 z 中心自动排序）
         int[] domIds;
@@ -1955,7 +1956,6 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
         }
 
         // 4) 逐解取数（按块显式指定解编号，逐块校验列数；逐行流式写盘）
-        int nP = pExps.size();
         int nDom = domIds.length;
         String[] nodes = new String[1 + nDom];
         nodes[0] = gNode;
@@ -1964,12 +1964,19 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
         // 5) 列名（全 ASCII）
         List<String> cols = new ArrayList<>(pNames);
         java.util.Collections.addAll(cols, specCols);
+        int pinCol = cols.indexOf("Pin_W");
+        int phaseT = cols.indexOf("phase_S21_rad"), phaseR = cols.indexOf("phase_S11_rad");
+        int reT = cols.indexOf("S21_re"), imT = cols.indexOf("S21_im");
+        int reR = cols.indexOf("S11_re"), imR = cols.indexOf("S11_im");
+        int delta = cols.size();
+        cols.add("phase_T_minus_R_rad");
+        cols.add("abs_phase_T_minus_R_rad");
+        int base = cols.size();
         for (String nm : domNames) { cols.add("Qrh_" + species + "_" + nm + "_W"); cols.add("A_" + species + "_" + nm + "_pct"); }
         cols.add("Qrh_" + species + "_total_W"); cols.add("A_" + species + "_total_pct");
 
         Path target = csvTarget(j, i, name);
         int[] st = new int[3]; // rows, non-finite source values, zero Pin
-        int base = nP + specExpr.length;
         try (CsvStream out = new CsvStream(j, target, cols.toArray(new String[0]))) {
             LinkedHashMap<String, int[]> stat = walkSols(j, nodes, (tag, from, nCols, v) -> {
                 double[][] a = v[0];
@@ -1982,7 +1989,12 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
                         row[q] = val;
                     }
                     if (!ok) { st[1]++; continue; }
-                    double pin = row[nP + 8];
+                    // 零振幅时相位无定义，保留其余原始量及解号。
+                    if (row[reT] == 0 && row[imT] == 0) row[phaseT] = Double.NaN;
+                    if (row[reR] == 0 && row[imR] == 0) row[phaseR] = Double.NaN;
+                    row[delta] = Math.IEEEremainder(row[phaseT] - row[phaseR], 2 * Math.PI);
+                    row[delta + 1] = Math.abs(row[delta]);
+                    double pin = row[pinCol];
                     if (pin == 0) st[2]++;
                     double sumQ = 0;
                     for (int z = 0; z < nDom; z++) {
