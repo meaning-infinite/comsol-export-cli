@@ -3,7 +3,7 @@
 <p align="center"><b>在远程或公共电脑上批量求解 COMSOL 模型、自动导出数据，只回传结果</b></p>
 
 <p align="center">
-  <a href="https://github.com/meaning-infinite/comsol-export-cli/releases"><img alt="version" src="https://img.shields.io/badge/version-v1.15.2-2AA0B0"></a>
+  <a href="https://github.com/meaning-infinite/comsol-export-cli/releases"><img alt="version" src="https://img.shields.io/badge/version-v1.15.3-2AA0B0"></a>
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows-0078D6">
   <img alt="powershell" src="https://img.shields.io/badge/PowerShell-5.1-5391FE">
   <img alt="comsol" src="https://img.shields.io/badge/COMSOL-6.1~6.4-368CCB">
@@ -54,7 +54,7 @@ git clone https://github.com/meaning-infinite/comsol-export-cli.git
 
 进度条后依次显示作业已用 `+00:04:38`、本阶段剩余 `~6 min`、本阶段预计完成 `@23:56`。长任务用总小时数，如 `~20h`、`~300h17m`。次日凌晨 00:01 写作 `@00:01⁺¹`。求解和导出分别估时，取样不足时显示 `@--:--`。
 
-交互运行 `run.bat` 时，Windows Terminal 1.21 及以上使用 COMSOL 专用字体配置。英文、数字和半角 `~` 使用 Consolas，中文字使用黑体（SimHei），两款字体取自本机。经典控制台临时使用 Consolas，中文字体由系统回退决定。SSH 和重定向沿用调用方终端。
+交互运行 `run.bat` 时，Windows Terminal 1.21 及以上使用 COMSOL 专用字体配置。英文、数字和半角 `~` 使用 Consolas，中文字使用黑体（SimHei），两款字体取自本机。经典控制台沿用窗口原有字体和字符比例，避免中文 Windows 启动 PowerShell 时切到扁平的点阵字体。SSH 和重定向沿用调用方终端。
 
 进度、小阶段与参数、时间戳后的模型名、按键之间各留一行。默认每框九行。矮窗按需收起空行，用 `PgUp` / `PgDn` 整框翻页。
 

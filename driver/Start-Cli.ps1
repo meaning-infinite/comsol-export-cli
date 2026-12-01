@@ -18,46 +18,15 @@ function Start-CliProgram([string]$exe, [string[]]$arguments) {
     return [Diagnostics.Process]::Start($start)
 }
 
-function Set-ClassicCliFont {
-    try {
-        if (-not ('ComsolCli.ClassicFont' -as [type])) {
-            Add-Type -Namespace ComsolCli -Name ClassicFont -MemberDefinition @'
-[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
-public struct FontInfo {
-    public uint Size, Index;
-    public short Width, Height;
-    public int Family, Weight;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string Face;
-}
-[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int id);
-[DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
-public static extern bool GetCurrentConsoleFontEx(IntPtr handle, bool max, ref FontInfo font);
-[DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
-public static extern bool SetCurrentConsoleFontEx(IntPtr handle, bool max, ref FontInfo font);
-'@
-        }
-        $handle = [ComsolCli.ClassicFont]::GetStdHandle(-11)
-        $old = New-Object 'ComsolCli.ClassicFont+FontInfo'
-        $old.Size = [Runtime.InteropServices.Marshal]::SizeOf($old)
-        if (-not [ComsolCli.ClassicFont]::GetCurrentConsoleFontEx($handle,$false,[ref]$old) -or $old.Face -eq 'Consolas') { return }
-        $font = $old
-        $font.Face = 'Consolas'; $font.Width = 0; $font.Family = 54
-        if ([ComsolCli.ClassicFont]::SetCurrentConsoleFontEx($handle,$false,[ref]$font)) { return $old }
-    } catch { }
-}
-
 function Invoke-CliHere([string[]]$arguments) {
-    $old = if ($script:Interactive -and -not $env:WT_SESSION -and -not $env:TERM_PROGRAM) { Set-ClassicCliFont }
-    try {
-        $child = Start-CliProgram $script:PowerShellExe (@('-NoProfile','-ExecutionPolicy','Bypass','-File',$script:CliFile) + $arguments)
-        try { $child.WaitForExit(); $code = $child.ExitCode } finally { $child.Dispose() }
-        [Console]::WriteLine()
-        $pause = Start-CliProgram $env:ComSpec @('/d','/c','pause')
-        try { $pause.WaitForExit() } finally { $pause.Dispose() }
-        return $code
-    } finally {
-        if ($old) { [void][ComsolCli.ClassicFont]::SetCurrentConsoleFontEx([ComsolCli.ClassicFont]::GetStdHandle(-11),$false,[ref]$old) }
-    }
+    # 中文经典控制台在启动子 PowerShell 时可能把强制设置的西文字体退为低矮点阵。
+    # 仅 Windows Terminal 配置指定字体，原窗口直接沿用宿主字体与字符格。
+    $child = Start-CliProgram $script:PowerShellExe (@('-NoProfile','-ExecutionPolicy','Bypass','-File',$script:CliFile) + $arguments)
+    try { $child.WaitForExit(); $code = $child.ExitCode } finally { $child.Dispose() }
+    [Console]::WriteLine()
+    $pause = Start-CliProgram $env:ComSpec @('/d','/c','pause')
+    try { $pause.WaitForExit() } finally { $pause.Dispose() }
+    return $code
 }
 
 function Get-FontTerminal {
