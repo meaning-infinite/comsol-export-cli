@@ -51,6 +51,38 @@ try {
     Assert ($LASTEXITCODE -ne 0 -and (Get-FileHash $QueueFile).Hash -eq $hash) 'DryRun with Resume rejected'
     $noop = & powershell -NoProfile -ExecutionPolicy Bypass -File $cli -KillJob stable_id
     Assert ($LASTEXITCODE -eq 0 -and -not [IO.File]::Exists((Join-Path $jobDir 'killed'))) 'pending job cannot kill a process'
+    & {
+        $script:IsRedirected = $true
+        $jobs = @(foreach ($name in 'A','B','C','D','E') {
+            $dir = [IO.Directory]::CreateDirectory((Join-Path $JobsDir $name))
+            [pscustomobject]@{jobDir=$dir.FullName; status='running'; pid=1}
+        })
+        $jobs[4].status = 'pending'
+        function Get-Queue { $jobs }
+        function Test-JobAlive { $true }
+        $answers = [Collections.Generic.Queue[string]]::new()
+        function Read-Host {
+            $answer = $answers.Dequeue()
+            if ($answers.Count -eq 0 -and $answer -eq '1') { $jobs[3].status = 'done' }
+            return $answer
+        }
+        function Get-MarkedJobs {
+            $jobs | Where-Object { [IO.File]::Exists((Join-Path $_.jobDir 'killed')) } |
+                ForEach-Object { Split-Path -Leaf $_.jobDir }
+        }
+        $answers.Enqueue('a')
+        $answers.Enqueue('')
+        Invoke-KillMenu
+        Assert (@(Get-MarkedJobs).Count -eq 0) 'default confirmation declines the entire selection'
+        $answers.Enqueue('1,3,3,4')
+        $answers.Enqueue('1')
+        Invoke-KillMenu
+        Assert (((Get-MarkedJobs) -join ',') -eq 'A,C') 'multi-select marks only chosen jobs still running after confirmation'
+        $answers.Enqueue('a')
+        $answers.Enqueue('1')
+        Invoke-KillMenu
+        Assert (((Get-MarkedJobs) -join ',') -eq 'A,B,C') 'select all targets every running job and excludes pending and completed jobs'
+    }
     Assert ((Format-Elapsed 2100) -eq '00:35:00' -and (Format-Elapsed 90061) -eq '25:01:01') '35-minute and multi-day elapsed time'
     $script:ProgState=@{}
     [IO.File]::WriteAllLines((Join-Path $jobDir 'progress.txt'),@('done=2','total=4','block=2','blocks=3','label=second'))

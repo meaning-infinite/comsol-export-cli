@@ -184,7 +184,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.15.3'
+$script:CliVersion = 'v1.16.0'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -2669,12 +2669,34 @@ function Invoke-KillMenu {
     for ($j = 0; $j -lt $run.Count; $j++) {
         $items += ((Split-Path -Leaf $run[$j].jobDir) + '   PID ' + $run[$j].pid)
     }
-    $n = Read-Menu '终止哪个作业（Esc=取消）' $items 1
-    if ($n -le 0) { Write-Host '  已取消。'; return }
-    $job = $run[$n - 1]
-    if (-not (Read-Confirm ('终止 ' + (Split-Path -Leaf $job.jobDir) + '？只终止这一个') -NoDefault)) { Write-Host '  已取消。' -ForegroundColor Yellow; return }
-    [IO.File]::WriteAllText((Join-Path $job.jobDir 'killed'), (Get-Date).ToString('o'))
-    Write-Host '  已请求终止所选作业。' -ForegroundColor Yellow
+    $picks = @(Read-Menu '选择要终止的作业' $items 1 -Multi -Quiet | Select-Object -Unique)
+    if (-not $picks.Count) { Write-Host '  已取消。'; return }
+    $selectedDirs = @(foreach ($index in $picks) {
+        Write-Host ('  · ' + $items[$index - 1]) -ForegroundColor Yellow
+        $run[$index - 1].jobDir
+    })
+    if (-not (Read-Confirm ('终止以上 ' + $picks.Count + ' 个作业？') -NoDefault)) {
+        Write-Host '  已取消。' -ForegroundColor Yellow
+        return
+    }
+
+    $transaction = Enter-StateWrite
+    try {
+        $activeDirs = @(Get-Queue | Where-Object { $_.status -eq 'running' } | ForEach-Object { $_.jobDir })
+        foreach ($dir in $selectedDirs) {
+            $name = Split-Path -Leaf $dir
+            if ($activeDirs -notcontains $dir -or [IO.File]::Exists((Join-Path $dir 'exported'))) {
+                Write-Host ('  已跳过 ' + $name + '（作业已结束）')
+                continue
+            }
+            try {
+                [IO.File]::WriteAllText((Join-Path $dir 'killed'), (Get-Date).ToString('o'))
+                Write-Host ('  已请求终止 ' + $name) -ForegroundColor Yellow
+            } catch {
+                Write-Warning ('未能请求终止 ' + $name + '：' + $_.Exception.Message)
+            }
+        }
+    } finally { $transaction.Dispose() }
 }
 
 function Get-JobProp($job, $name) {
