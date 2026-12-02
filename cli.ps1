@@ -80,7 +80,9 @@ function Measure-FrameGlyphs([string]$glyphs) {
 function Initialize-FrameGlyphs {
     $script:CellWidths = @{}
     $script:CanMeasureFrameGlyphs = -not $script:IsRedirected -and $Host.Name -eq 'ConsoleHost'
-    Measure-FrameGlyphs '─│┌┐└┘├┤█…·↑↓●○√▸⁺⁰¹²³⁴⁵⁶⁷⁸⁹'
+    # 新宋体的半角波浪号贴近数字上沿，全角波浪号位于数字中部。
+    $script:WideEtaMarker = $script:CanMeasureFrameGlyphs -and -not ($env:WT_SESSION -or $env:WT_PROFILE_ID -or $env:TERM_PROGRAM -or $env:SSH_CONNECTION -or $env:SSH_TTY)
+    Measure-FrameGlyphs '～─│┌┐└┘├┤█…·↑↓●○√▸⁺⁰¹²³⁴⁵⁶⁷⁸⁹'
     $script:AsciiFrame = @('─│┌┐└┘├┤'.ToCharArray() | Where-Object { $script:CellWidths[$_] -gt 1 }).Count -gt 0
 }
 
@@ -184,7 +186,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.16.0'
+$script:CliVersion = 'v1.16.1'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -2024,18 +2026,19 @@ function Show-ProgressLine($info, [string]$keys) {
 }
 
 # 长任务按累计小时显示。分钟取整仅用于剩余时长，完成时刻使用原始秒数。
-function Format-PanelEta([double]$seconds) {
-    if ($seconds -lt 60) { return ('~{0} s' -f [math]::Floor($seconds)) }
+function Format-PanelEta([double]$seconds, [string]$marker = '~') {
+    if ($seconds -lt 60) { return ("$marker{0} s" -f [math]::Floor($seconds)) }
     $minutes = [long][math]::Round($seconds / 60, [MidpointRounding]::AwayFromZero)
-    if ($minutes -lt 60) { return "~$minutes min" }
+    if ($minutes -lt 60) { return "$marker$minutes min" }
     $hours = [long][math]::Floor($minutes / 60)
     $remainder = $minutes % 60
-    if ($remainder -eq 0) { return ('~{0}h' -f $hours) }
-    return ('~{0}h{1:00}m' -f $hours,$remainder)
+    if ($remainder -eq 0) { return ("$marker{0}h" -f $hours) }
+    return ("$marker{0}h{1:00}m" -f $hours,$remainder)
 }
 
 function New-PanelProgressRow($info, [int]$width, [string]$accent) {
     $elapsed = if ($null -ne $info.TotalElapsed) { '+' + (Format-Elapsed $info.TotalElapsed) } else { '+--:--:--' }
+    $etaMarker = if ($script:WideEtaMarker) { '～' } else { '~' }
     $remaining = '--'
     $finish = '@--:--'
     if ($null -ne $info.Eta -and $info.Eta -ge 0 -and $info.SampledAt -and -not $info.StageOnly -and -not $info.SolveError) {
@@ -2043,7 +2046,7 @@ function New-PanelProgressRow($info, [int]$width, [string]$accent) {
         $utc = $at.ToUniversalTime()
         if ($info.Eta -lt ([datetime]::MaxValue - $utc).TotalSeconds) {
             $due = $utc.AddSeconds($info.Eta).ToLocalTime()
-            $remaining = Format-PanelEta $info.Eta
+            $remaining = Format-PanelEta $info.Eta $etaMarker
             $finish = '@' + $due.ToString('HH:mm',[Globalization.CultureInfo]::InvariantCulture)
             $days = ($due.Date - $at.Date).Days
             if ($days -gt 0) {
@@ -2054,7 +2057,7 @@ function New-PanelProgressRow($info, [int]$width, [string]$accent) {
     }
     # 为三位小时和两位跨日角标留列；上标在部分控制台占两格。
     $elapsedW = [math]::Max('+999:59:59'.Length,$elapsed.Length)
-    $etaW = [math]::Max((Get-TextWidth '~999h59m'),(Get-TextWidth $remaining))
+    $etaW = [math]::Max((Get-TextWidth ($etaMarker + '999h59m')),(Get-TextWidth $remaining))
     $finishW = [math]::Max((Get-TextWidth '@00:00⁺¹²'),(Get-TextWidth $finish))
     $space = $width - $elapsedW - $etaW - $finishW
     $label = if ($info.StageOnly) { '阶段监视' } elseif ($info.Pct -lt 0) {

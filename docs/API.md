@@ -1,6 +1,6 @@
 ﻿# COMSOL 导出 CLI · API 文档
 
-> 最后更新：2026-12-02 · 对应 v1.16.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
+> 最后更新：2026-12-02 · 对应 v1.16.1 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
 > 接口与内部约定的参考手册，随版本持续更新。使用说明见 [README.md](../README.md)，配方写法见 [recipes/README.md](../recipes/README.md)。
 
 ## 1. 分层与调用链
@@ -360,7 +360,7 @@ static void exportFoo(Job j, int i) throws Exception {
 | 含特征频率或特征值步骤的求解 | 当前阶段、已用时间，日志可选的 Iter、Nconv | 显示最近一次迭代及该次已收敛的特征值数。研究类型无法确认时也只显示阶段，不推算求解百分比或 ETA |
 | 导出 | `jobDir\progress.txt`（驱动写 done / total / block / blocks / unit / label） | 当前块按解或图片计数，显示导出总进度 |
 
-- 默认进度行依次显示百分比、作业累计用时（+）、本阶段剩余（半角 `~`）和预计完成时刻（@）。剩余不足一分钟显示秒，其余四舍五入到分钟，满一小时显示总小时数，如 `~20h`、`~300h17m`。时间栏按终端显示宽度为三位小时、两位跨日角标留位。完成时刻用采样时刻加未经取整的剩余秒数，按本地 24 小时制显示到分钟。跨日天数用右上角标表示，例如 `@00:01⁺¹`。暂无估时显示 `--` 和 `@--:--`。
+- 默认进度行依次显示百分比、作业累计用时（+）、本阶段剩余（经典控制台用全角 `～`，Windows Terminal 用半角 `~`）和预计完成时刻（@）。剩余不足一分钟显示秒，其余四舍五入到分钟，满一小时显示总小时数，如 `~20h`、`~300h17m`。时间栏按终端显示宽度为三位小时、两位跨日角标留位。完成时刻用采样时刻加未经取整的剩余秒数，按本地 24 小时制显示到分钟。跨日天数用右上角标表示，例如 `@00:01⁺¹`。暂无估时显示 `--` 和 `@--:--`。
 - `run.bat` 在 Windows Terminal 1.21 及以上为交互会话选用 `COMSOL Export CLI` 配置。字体顺序为 `Consolas, SimHei`，英文、数字及 U+007E 波浪号由 Consolas 绘制，中文回退至黑体。字体配置保存在当前账户的 `%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\ComsolExportCli`。经典控制台沿用窗口原有字体和字符格。强制切换到 Consolas 后，在中文 Windows 上启动子 PowerShell 可能触发 Terminal 点阵回退，使整个窗口的字符和字标变扁。SSH 和重定向继续使用原宿主。[Windows Terminal 字体回退](https://devblogs.microsoft.com/commandline/windows-terminal-preview-1-21-release/) · [应用专用配置](https://learn.microsoft.com/en-us/windows/terminal/json-fragment-extensions)
 - 每个作业独立估时。最近 120 秒内有至少 3 个不同进度样本时优先按近期速度估算，增长样本至少相隔 5 秒。进度稀疏或重开窗口时，按本阶段累计完成量与耗时估算。两种口径均需至少 10 秒和正增量。例如阶段已用 20 分钟、完成 4%，累计速度对应约 8 小时剩余。阶段切换、计数回退或总量变化后重新取基线。导出保留块内小数进度，各块等权。
 - 阶段名由日志里的短语归类：准备 / 网格与建模 / 编译 / 建立求解器 / 组装矩阵 / 矩阵分解 / 解方程 / 收尾。
@@ -401,6 +401,7 @@ static void exportFoo(Job j, int i) throws Exception {
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| v1.16.1 | 2026-12-02 | 经典控制台的剩余时长使用全角波浪号，按实际列宽排版。Windows Terminal 使用半角波浪号。 |
 | v1.16.0 | 2026-12-02 | 调度窗口按 K 可多选作业，核对清单后一次确认终止。 |
 | v1.15.3 | 2026-12-01 | 修复经典控制台中文字、数字和 COMSOL 字标一起变扁的问题。经典窗口使用宿主原有字体，Windows Terminal 使用黑体与 Consolas。 |
 | v1.15.2 | 2026-11-30 | 剩余时间恢复半角 `~`。交互启动使用 COMSOL 专用终端配置，英文和数字用 Consolas，中文用黑体。 |

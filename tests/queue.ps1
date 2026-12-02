@@ -338,6 +338,13 @@ try {
         $narrow = New-ProgressPage @($b) 32 $keys
         Assert ($narrow[1].Text -match '33% +\+300:03:10 +~300h17m +@09:39⁺¹³' -and
             @($narrow | Where-Object { (Get-TextWidth $_.Text) -ne 46 }).Count -eq 0) '48 columns fit 300-hour clocks even with an ASCII tilde and double-width superscripts'
+        $script:WideEtaMarker = $true
+        $classic = New-ProgressPage @($b) 32 $keys
+        Assert ($classic[1].Text -match '33% +\+300:03:10 +～300h17m +@09:39⁺¹³' -and
+            @($classic | Where-Object { (Get-TextWidth $_.Text) -ne 46 }).Count -eq 0) 'classic fullwidth tilde fits the 48-column panel with 300 hours and a two-digit day offset'
+        Assert ((Format-PanelEta 25 '～') -ceq '～25 s' -and (Format-PanelEta 360 '～') -ceq '～6 min' -and
+            (Format-PanelEta 72000 '～') -ceq '～20h') 'classic seconds, minutes and whole hours use a centered wave'
+        $script:WideEtaMarker = $false
         $panelWidth = 76
         $script:PStyle = '3'
         $both = New-ProgressPage @($a,$b) 32 $keys
