@@ -11,6 +11,7 @@
 - `.ps1`、`.psd1` 用 UTF-8 BOM，`.bat` 用 ASCII、CRLF。
 - 修改 `driver/ExportDriver.java` 后用 COMSOL 自带 JDK 编译为 Java 11，编译参数见 `update.ps1` 的 `Repair-Driver`。主类和内部类随源码提交。
 - 新增运行文件时核对 `release.psd1` 清单、`pack.ps1` 打包和 `update.ps1` 安装。
+- 离线发布包放在工具目录的 `dist/`，保留版本号。用 `update-offline.bat` 验证最高版本选择、校验失败退出和原包保留。
 
 ## 验证
 

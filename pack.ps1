@@ -2,11 +2,15 @@
 [CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $layout = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'release.psd1')
-$dist = Join-Path $PSScriptRoot '_dist'
+$cli = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'cli.ps1'))
+if ($cli -notmatch '(?m)^\s*\$script:CliVersion\s*=\s*''(v\d+\.\d+\.\d+)''') { throw '无法读取 CLI 版本' }
+$version = $Matches[1]
+$dist = Join-Path $PSScriptRoot 'dist'
 [IO.Directory]::CreateDirectory($dist) | Out-Null
 $key = (Get-Date -Format 'yyyyMMddHHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
-$zip = Join-Path $dist ("comsol-export-$key.zip")
+$zip = Join-Path $dist ("comsol-export-$version-$key.zip")
 $stage = Join-Path ([IO.Path]::GetTempPath()) ("TEMP_comsol_pack_$key")
 $root = Join-Path $stage 'comsol-export-cli'
 try {

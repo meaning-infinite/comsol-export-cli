@@ -5,10 +5,15 @@ param(
     [string]$Branch = 'master',
     [string]$Offline = '',        # 离线包：本地 zip 路径（U 盘/微信传过来的）
     [string]$Source = '',         # 指定一个 zip 直链（内网镜像）
-    [string]$InstallDir = ''      # 从新包更新旧安装时使用
+    [string]$InstallDir = '',     # 从新包更新旧安装时使用
+    [switch]$AutoOffline,         # 从工具目录的 dist 自动选包
+    [version]$ExpectedVersion     # 自动选包后，在安装前核对包内版本
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+if ($ExpectedVersion) {
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
+}
 function Fail([string]$msg, [int]$code) {
     Write-Host ''
     Write-Host ('[错误] ' + $msg) -ForegroundColor Red
@@ -20,7 +25,62 @@ if ($InstallDir) {
     if (-not $Offline) { Fail 'InstallDir 仅适用于离线安装' 2 }
     $ScriptDir = (Resolve-Path -LiteralPath $InstallDir).Path
 }
-Set-Location $ScriptDir
+Set-Location -LiteralPath $ScriptDir
+
+function Get-CliVersion([string]$text) {
+    if ($text -notmatch '(?m)^\s*\$script:CliVersion\s*=\s*''v(\d+\.\d+\.\d+)''') { throw '无法识别 cli.ps1 的版本号' }
+    return [version]$Matches[1]
+}
+
+function Find-OfflinePackage([string]$dist) {
+    if (-not [IO.Directory]::Exists($dist)) { throw "请将离线发布包放入 $dist 后重试。" }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $packages = foreach ($file in Get-ChildItem -LiteralPath $dist -Filter '*.zip' -File) {
+        if ($file.Name -match '^(?:comsol-export-v|COMSOL导出CLI_v)(\d+\.\d+\.\d+)(?:-[\w-]+)?\.zip$') {
+            $version = [version]$Matches[1]
+        } elseif ($file.Name -match '^comsol-export-\d{12,14}(?:-[0-9a-f]{8})?\.zip$') {
+            # 旧 pack.ps1 只在文件名写时间戳。从包中读版本，无需展开。
+            $archive = [IO.Compression.ZipFile]::OpenRead($file.FullName)
+            try {
+                $entry = $archive.Entries | Where-Object { $_.FullName -match '^[^\\/]+[\\/]cli\.ps1$' } | Select-Object -First 1
+                if (-not $entry) { throw "安装包缺少 cli.ps1：$($file.Name)" }
+                $reader = [IO.StreamReader]::new($entry.Open())
+                try { $version = Get-CliVersion $reader.ReadToEnd() } finally { $reader.Dispose() }
+            } finally { $archive.Dispose() }
+        } else { continue }
+        [pscustomobject]@{ Version=$version; File=$file; Modified=$file.LastWriteTimeUtc; Name=$file.Name }
+    }
+    $latest = $packages | Sort-Object Version,Modified,Name -Descending | Select-Object -First 1
+    if (-not $latest) { throw "在 $dist 中找不到 COMSOL 导出 CLI 离线发布包。" }
+    return $latest
+}
+
+if ($AutoOffline) {
+    try {
+        if ($Offline -or $Source -or $InstallDir) { throw '自动离线更新只使用工具目录的 dist。' }
+        $package = Find-OfflinePackage (Join-Path $ScriptDir 'dist')
+        Write-Host ("离线包：{0}" -f $package.Name)
+        $worker = [powershell]::Create()
+        $interactive = -not [Console]::IsOutputRedirected
+        try {
+            $null = $worker.AddCommand($PSCommandPath).AddParameter('Offline',$package.File.FullName).AddParameter('ExpectedVersion',$package.Version)
+            $pending = $worker.BeginInvoke()
+            $frame = 0
+            if (-not $interactive) { Write-Host '更新中...' }
+            do {
+                if ($interactive) {
+                    Write-Host ("`r更新中 " + '|/-\'[$frame % 4]) -NoNewline
+                    $frame++
+                }
+            } until ($pending.AsyncWaitHandle.WaitOne(150))
+            if ($interactive) { Write-Host "`r            `r" -NoNewline }
+            $null = $worker.EndInvoke($pending)
+            if ($worker.HadErrors) { throw $worker.Streams.Error[0] }
+            foreach ($info in $worker.Streams.Information) { Write-Host $info.MessageData }
+        } finally { $worker.Dispose() }
+    } catch { Fail $_.Exception.GetBaseException().Message 11 }
+    exit 0
+}
 
 # 脚本文件必须是 UTF-8 带 BOM：PowerShell 5.1 会把无 BOM 的 UTF-8 当 GBK 解码，
 # 中文串被引号/括号吃坏，整份脚本直接解析失败（Missing closing '}'）。
@@ -185,17 +245,18 @@ $key = (Get-Date -Format 'yyyyMMddHHmmss') + '-' + [guid]::NewGuid().ToString('N
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("TEMP_comsol_update_$key")
 $bak = Join-Path $ScriptDir ("_backup\$key")
 $applied = [Collections.Generic.List[string]]::new()
+$installLock = $null
 try {
     Expand-Archive -LiteralPath $zip -DestinationPath $tmp
     $roots = @(Get-ChildItem -LiteralPath $tmp -Directory)
     if ($roots.Count -ne 1) { throw '离线包需要一个顶层目录' }
     $pkg = $roots[0].FullName
     $layoutFile = Join-Path $PSScriptRoot 'release.psd1'
-    if (-not [IO.File]::Exists($layoutFile)) { $layoutFile = Join-Path $pkg 'release.psd1' }
+    if ($ExpectedVersion -or -not [IO.File]::Exists($layoutFile)) { $layoutFile = Join-Path $pkg 'release.psd1' }
     $layout = Import-PowerShellDataFile -LiteralPath $layoutFile
     $files = @($layout.Files)
     foreach ($rel in @($layout.Files) + @($layout.Directories) + @($layout.Required)) {
-        if ([IO.Path]::IsPathRooted($rel) -or $rel -match '(^|[\\/])\.\.([\\/]|$)' -or [string]::IsNullOrWhiteSpace($rel)) {
+        if ([IO.Path]::IsPathRooted($rel) -or $rel -match '[:*?"<>|]|(?:^|[\\/])\.|[. ](?:[\\/]|$)|^(?:logs|output|models|dist|_dist|_backup)(?:[\\/]|$)' -or [string]::IsNullOrWhiteSpace($rel)) {
             throw "发布清单路径无效 $rel"
         }
     }
@@ -220,18 +281,30 @@ try {
         }
     } elseif ($Offline) { throw '离线包缺少 PACKAGE_FILES.json，请使用当前 pack.ps1 重新打包' }
 
+    if ($ExpectedVersion -and (Get-CliVersion ([IO.File]::ReadAllText((Join-Path $pkg 'cli.ps1')))) -ne $ExpectedVersion) {
+        throw 'ZIP 文件名与包内 CLI 版本不符。'
+    }
+    $backupRoot = [IO.Directory]::CreateDirectory((Join-Path $ScriptDir '_backup'))
+    try {
+        $installLock = [IO.FileStream]::new((Join-Path $backupRoot.FullName 'install.lock'), 'OpenOrCreate', 'ReadWrite', 'None', 1, 'DeleteOnClose')
+    } catch [IO.IOException] { throw "无法锁定安装目录，请确认其他更新已结束。$($_.Exception.Message)" }
+    $installedCli = Join-Path $ScriptDir 'cli.ps1'
+    if ($ExpectedVersion -and [IO.File]::Exists($installedCli)) {
+        $installedVersion = Get-CliVersion ([IO.File]::ReadAllText($installedCli))
+        if ($installedVersion -gt $ExpectedVersion) { throw "已安装 v$installedVersion，跳过旧包 v$ExpectedVersion。" }
+    }
     Write-Host '[3/3] 备份并安装 ...' -ForegroundColor Cyan
     foreach ($rel in $files) {
         $src = Join-Path $pkg $rel
         $dst = Join-Path $ScriptDir $rel
         if ([IO.File]::Exists($dst) -and (Get-FileHash -LiteralPath $dst).Hash -eq (Get-FileHash -LiteralPath $src).Hash) { continue }
-        if ($rel -eq 'update.bat' -and [IO.File]::Exists($dst)) { $rel = 'update.bat.new'; $dst = Join-Path $ScriptDir $rel }
+        if (-not $ExpectedVersion -and $rel -eq 'update.bat' -and [IO.File]::Exists($dst)) { $rel = 'update.bat.new'; $dst = Join-Path $ScriptDir $rel }
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst)) | Out-Null
         if ([IO.File]::Exists($dst)) {
             $save = Join-Path $bak $rel
             [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($save)) | Out-Null
             [IO.File]::Copy($dst,$save)
         }
-        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst)) | Out-Null
         $applied.Add($rel)
         [IO.File]::Copy($src,$dst,$true)
     }
@@ -242,11 +315,16 @@ try {
     for ($k=$applied.Count-1; $k -ge 0; $k--) {
         $dst=Join-Path $ScriptDir $applied[$k]
         $save=Join-Path $bak $applied[$k]
-        if ([IO.File]::Exists($save)) { [IO.File]::Copy($save,$dst,$true) }
-        elseif ([IO.File]::Exists($dst)) { [IO.File]::Delete($dst) }
+        try {
+            if ([IO.File]::Exists($save)) {
+                if ([IO.File]::Exists($dst) -and (Get-FileHash -LiteralPath $dst).Hash -eq (Get-FileHash -LiteralPath $save).Hash) { continue }
+                [IO.File]::Copy($save,$dst,$true)
+            } elseif ([IO.File]::Exists($dst)) { [IO.File]::Delete($dst) }
+        } catch { Write-Warning "请从 $bak 核对并恢复 $dst。$($_.Exception.Message)" }
     }
     throw
 } finally {
+    if ($installLock) { $installLock.Dispose() }
     if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($tmp)) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
         [IO.Path]::GetFileName($tmp) -eq "TEMP_comsol_update_$key" -and [IO.Directory]::Exists($tmp)) {
         Remove-Item -LiteralPath $tmp -Recurse -Force
