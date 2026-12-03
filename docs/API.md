@@ -1,6 +1,6 @@
 ﻿# COMSOL 导出 CLI · API 文档
 
-> 最后更新：2026-12-02 · 对应 v1.16.1 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
+> 最后更新：2026-12-03 · 对应 v1.17.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
 > 接口与内部约定的参考手册，随版本持续更新。使用说明见 [README.md](../README.md)，配方写法见 [recipes/README.md](../recipes/README.md)。
 
 ## 1. 分层与调用链
@@ -208,8 +208,9 @@ CLI 生成，驱动逐行 `key=value` 读（不用 `java.util.Properties`，避�
 
 ### 4.10 bigtable — 通用原始大表（2026-11）
 
-一次导出全局参数（`<name>_val`）、16 列谱线、各吸收域的功率和百分比，以及吸收合计。
+一次导出全局参数（`<name>_val`）、16 列谱线、各吸收域的功率和百分比，以及吸收合计。`Expr`、`Cols` 可成对追加全局求值列，可用 `Units` 指定单位。附加列的非有限值留空，对应解行保留，清单逐列记录空值行数。
 
+- 配方 01 追加端口 1 的面内波矢模长比 `port1_kpar_over_k0` 及有符号分量实部 `port1_kx_over_k0`、`port1_ky_over_k0`。三个量均以真空波数归一化，从各解的端口模求值。
 - `S11_re S11_im S21_re S21_im` 为模型端口参考面上的零阶复振幅分量。`phase_S11_rad`、`phase_S21_rad` 为对应复数的辐角（rad）。
 - `phase_T_minus_R_rad` 等于 `arg(S21 × conj(S11))`（主值，−π 至 π），`abs_phase_T_minus_R_rad` 为其绝对值。系数为零时对应相位和相位差留空，功率与解编号照常导出。
 - 参数列来自 `model.param().varnames()`，模型参数变了列自动变（`Params=all|none|名单`）。
@@ -401,6 +402,7 @@ static void exportFoo(Job j, int i) throws Exception {
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| v1.17.0 | 2026-12-03 | 波长域通用大表在同一 CSV 记录端口 1 的面内波矢与真空波数之比及 x、y 分量。缺少端口变量时对应列留空。 |
 | v1.16.1 | 2026-12-02 | 经典控制台的剩余时长使用全角波浪号，按实际列宽排版。Windows Terminal 使用半角波浪号。 |
 | v1.16.0 | 2026-12-02 | 调度窗口按 K 可多选作业，核对清单后一次确认终止。 |
 | v1.15.3 | 2026-12-01 | 修复经典控制台中文字、数字和 COMSOL 字标一起变扁的问题。经典窗口使用宿主原有字体，Windows Terminal 使用黑体与 Consolas。 |

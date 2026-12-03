@@ -129,6 +129,10 @@ Export = @( @{ Type='spectrum'; Name='spectrum'; Plot='true' } )
 - `Qrh_ITO_<layer>_W` / `A_ITO_<layer>_pct`：每个吸收域一组；`<layer>` 由 `AbsDomains` 决定
 - `Qrh_ITO_total_W` / `A_ITO_total_pct`
 
+配方 01 在每个解的同一行追加端口 1 的实际波矢。对于端口平行于 xy 平面的模型，`port1_kpar_over_k0` 是面内波矢模长与真空波数之比。空气侧正入射时应为 0，10° 时约为 0.17365。`port1_kx_over_k0`、`port1_ky_over_k0` 是归一化模波矢 x、y 分量的实部，可用于核对入射面。缺少相应端口变量时，该项留空。
+
+在 `bigtable` 块中用 `Expr`、`Cols` 成对追加全局量，`Units` 可指定各项单位。附加列按列顺序写在吸收合计之后。非有限值留空，清单记录各列空值行数。配方 01 用 `try_catch(表达式,NaN)` 兼容缺少这些变量的模型。
+
 `AbsDomains` 三种写法：
 | 写法 | 效果 |
 |---|---|

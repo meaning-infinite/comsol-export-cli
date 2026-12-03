@@ -115,7 +115,7 @@ public class ExportDriver {
     }
 
     // 驱动版本：远程日志里没有这行就说明跑的是旧 class（更新没覆盖到 driver 目录）
-    static final String DRIVER_VERSION = "v1.15.0";
+    static final String DRIVER_VERSION = "v1.17.0";
 
     static int progressBlock, progressBlocks, progressTotal, progressDone;
     static boolean progressFiles;
@@ -1940,7 +1940,12 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
             j.model.result().numerical().create(gNode, "EvalGlobal");
         j.model.result().numerical(gNode).set("data", j.dataset);
         List<String> allExps = new ArrayList<>(pExps);
-        java.util.Collections.addAll(allExps, specExpr);
+        Collections.addAll(allExps, specExpr);
+        int coreGlobals = allExps.size();
+        String[] extraExpr = j.blockArr(i, "expr");
+        String[] extraCols = j.blockArr(i, "cols");
+        if (extraExpr.length != extraCols.length) throw new IllegalArgumentException("bigtable 的 Expr 与 Cols 数量须相同");
+        Collections.addAll(allExps, columnExpressions(j, i, extraExpr, extraCols));
         j.model.result().numerical(gNode).set("expr", allExps.toArray(new String[0]));
 
         List<String> intNodes = new ArrayList<>();
@@ -1974,6 +1979,9 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
         int base = cols.size();
         for (String nm : domNames) { cols.add("Qrh_" + species + "_" + nm + "_W"); cols.add("A_" + species + "_" + nm + "_pct"); }
         cols.add("Qrh_" + species + "_total_W"); cols.add("A_" + species + "_total_pct");
+        int extraStart = cols.size();
+        Collections.addAll(cols, extraCols);
+        int[] missingExtras = new int[extraCols.length];
 
         Path target = csvTarget(j, i, name);
         int[] st = new int[3]; // rows, non-finite source values, zero Pin
@@ -1983,7 +1991,7 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
                 for (int c = 0; c < nCols; c++) {
                     double[] row = new double[cols.size()];
                     boolean ok = true;
-                    for (int q = 0; q < a.length; q++) {
+                    for (int q = 0; q < coreGlobals; q++) {
                         double val = a[q][c];
                         if (Double.isNaN(val) || Double.isInfinite(val)) { ok = false; break; }
                         row[q] = val;
@@ -2007,6 +2015,11 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
                     if (!ok) { st[1]++; continue; }
                     row[base + nDom * 2] = nDom == 0 ? Double.NaN : sumQ;
                     row[base + nDom * 2 + 1] = nDom == 0 ? Double.NaN : normalizedAbsorption(sumQ, pin);
+                    for (int q = 0; q < extraCols.length; q++) {
+                        double value = a[coreGlobals + q][c];
+                        row[extraStart + q] = value;
+                        if (!Double.isFinite(value)) missingExtras[q]++;
+                    }
                     out.row(row, tag, from+c, new double[0], c);
                     st[0]++;
                 }
@@ -2018,6 +2031,9 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
         }
         if (st[2] > 0) j.details.add("Pin_W 为零 " + st[2] + " 行，归一化吸收列留空");
         if (nDom == 0) j.details.add("未计算分域吸收，分域合计列留空");
+        for (int q = 0; q < extraCols.length; q++) {
+            if (missingExtras[q] > 0) j.details.add("附加列 " + extraCols[q] + " 有 " + missingExtras[q] + " 行无可用值，已留空");
+        }
     }
 
     static double normalizedAbsorption(double watts, double inputWatts) {
