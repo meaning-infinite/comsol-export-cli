@@ -1,6 +1,6 @@
 ﻿# COMSOL 导出 CLI · API 文档
 
-> 最后更新：2026-12-03 · 对应 v1.17.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
+> 最后更新：2026-12-03 · 对应 v1.18.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
 > 接口与内部约定的参考手册，随版本持续更新。使用说明见 [README.md](../README.md)，配方写法见 [recipes/README.md](../recipes/README.md)。
 
 ## 1. 分层与调用链
@@ -35,10 +35,13 @@ run.bat  →  cli.ps1  →  job.properties  →  ExportDriver.java  →  handler
 | `-Mode` | string | `solve` 求解并导出（默认）/ `export` 只导出已有解的模型 / `watch` 只监视在跑的任务；空 = 交互询问 |
 | `-KillJob <ID>` | string | 按稳定作业目录名终止。纯数字沿用队列历史序号。 |
 | `-ProgressStyle <1\|2\|3>` | string | 进度显示样式，默认 `2`；环境变量 `COMSOL_EXPORT_STYLE` 覆盖；配置 `ProgressStyle` 次之 |
+| `-CpuCheck` | switch | 读取各组 1 秒平均空闲算力，优先验证自动选中的组，再逐组验证求解子进程及直接导出进程。PASS 表示实测组号、掩码和运行位置均匹配。无需 COMSOL 或模型。 |
 | `-Cores <n>` | int | 默认使用 COMSOL 和 JVM 的核数设置。指定正整数时，求解传 `-np`，导出传 `-XX:ActiveProcessorCount`。 |
 | `-Heap <6g>` | string | 指定导出 JVM 的最大堆，可用环境变量 `COMSOL_EXPORT_XMX`。两者均未设置时采用 JVM 默认值。 |
 | `-WinWidth <n>` | int | 控制台宽度（列），默认 `88`；高度自动按屏幕工作区占满。环境变量 `COMSOL_EXPORT_COLS` 覆盖；`COMSOL_EXPORT_NORESIZE=1` 关掉自动设尺寸 |
 | `-Help` | switch | 帮助 |
+
+多处理器组电脑在求解及导出启动前，选择能容纳请求核数、空闲逻辑处理器折算数最高的组。新启动 10 秒内的同队列作业按已申请额度估计占用，默认额度按整组计算。空闲算力相同时优先较大组，再取较小组号。进度框前的 CPU 行和启动日志记录本次结果。单组维持系统分配；超出单组容量或 Windows 拒绝绑定时显示系统调度。已启动的进程保持原分配。
 
 ### 2.2 退出码
 
@@ -402,6 +405,7 @@ static void exportFoo(Job j, int i) throws Exception {
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| v1.18.0 | 2026-12-03 | 按各组可用算力绑定求解和导出进程，进度框上方显示选组，新增无模型自检。 |
 | v1.17.0 | 2026-12-03 | 波长域通用大表在同一 CSV 记录端口 1 的面内波矢与真空波数之比及 x、y 分量。缺少端口变量时对应列留空。 |
 | v1.16.1 | 2026-12-02 | 经典控制台的剩余时长使用全角波浪号，按实际列宽排版。Windows Terminal 使用半角波浪号。 |
 | v1.16.0 | 2026-12-02 | 调度窗口按 K 可多选作业，核对清单后一次确认终止。 |

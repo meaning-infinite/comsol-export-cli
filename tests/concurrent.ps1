@@ -114,6 +114,10 @@ class Worker {
     $controllers += $b
     $ja = Wait-State 'A' 'running' $a
     $jb = Wait-State 'B' 'running' $b
+    if (-not $ja.cpuPlacement -or -not $jb.cpuPlacement -or
+        -not ([IO.File]::ReadAllText((Join-Path $ja.jobDir 'launch-solve.txt')).Contains('cpu=' + $ja.cpuPlacement))) {
+        throw 'Missing solve placement in queue or launch log'
+    }
     if ($ja.pid -eq $jb.pid -or $ja.cores+$jb.cores -gt [Environment]::ProcessorCount -or
         $ja.heapMB+$jb.heapMB -gt $ja.memoryPoolMB) { throw 'Concurrent workers exceed their pool or share a PID' }
 
@@ -187,7 +191,9 @@ class Worker {
     }
     Wait-ExitCode $plain 0
     foreach ($j in $je,$jf) {
-        if ([IO.File]::ReadAllText((Join-Path $j.jobDir 'launch.txt')) -match '-Xmx|-XX:ActiveProcessorCount' -or
+        $launchText = [IO.File]::ReadAllText((Join-Path $j.jobDir 'launch.txt'))
+        if (-not $launchText.Contains('cpu=')) { throw 'Missing export placement in launch log' }
+        if ($launchText -match '-Xmx|-XX:ActiveProcessorCount' -or
             -not [IO.File]::Exists((Join-Path $j.resultDir 'EXPORT_MANIFEST.md'))) { throw 'Default export limits or handoff incorrect' }
     }
     Write-Output 'PASS two default solve/export workers overlap, keep plain names and inherit CPU/heap defaults'

@@ -23,6 +23,7 @@ param(
     [switch]$DryRun,
     [switch]$Resume,
     [switch]$Diag,
+    [switch]$CpuCheck,
     [string]$Models,
     [string[]]$Recipe,
     [string]$ModelIndex = '',
@@ -186,7 +187,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.17.0'
+$script:CliVersion = 'v1.18.0'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -846,6 +847,7 @@ function Show-Help {
     Write-Host '    -WinDebug        打印窗口实际尺寸（排查“窗口没铺满”）'
     Write-Host '    -Resume          接管未完成作业，启动资源足够的待办'
     Write-Host '    -KillJob <ID>    终止指定活动作业，也接受队列历史序号'
+    Write-Host '    -CpuCheck        无模型自检，验证各处理器组的选组和实际绑定'
     Write-Host '    -Help            显示本帮助'
     Write-Host ''
     Write-Host '  配方字段: Task / Study / NameTemplate / Export'
@@ -2159,7 +2161,8 @@ function New-JobProgressPanel($job, [int]$ord, [int]$total, [string]$keys, [int]
 
 function New-ProgressPage($jobs, [int]$height, [string]$keys) {
     $bodyRows = if ($script:PStyle -eq '3') { 5 } else { 4 }
-    $compactHeight = $bodyRows + 2
+    $hasPlacement = @($jobs | Where-Object cpuPlacement).Count -gt 0
+    $compactHeight = $bodyRows + 2 + [int]$hasPlacement
     $gaps = [int][math]::Max(0,[math]::Min($bodyRows - 1,$height - 1 - $compactHeight))
     $panelHeight = $compactHeight + $gaps
     $perPage = [int][math]::Max(1, [math]::Floor(($height - 1) / $panelHeight))
@@ -2169,12 +2172,28 @@ function New-ProgressPage($jobs, [int]$height, [string]$keys) {
     $first = $script:BatchPage * $perPage
     $frame = @()
     for ($i = $first; $i -lt [math]::Min($jobs.Count, $first + $perPage); $i++) {
+        if ($jobs[$i].cpuPlacement) {
+            $w = Get-BoxWidth 0
+            $line = '  ' + (Pad-Text (Cut-Text ('CPU ' + $jobs[$i].cpuPlacement) $w) $w) + '  '
+            $frame += @{ Text=$line; Segs=@(@{Text=$line; Color='DarkCyan'}) }
+        }
         $frame += (New-JobProgressPanel $jobs[$i] ($i + 1) $jobs.Count $keys $gaps)
     }
     return ,$frame
 }
 
+function Write-CpuPlacementLine($job) {
+    if (-not $job.cpuPlacement) { return }
+    if (-not $script:CpuLineSeen) { $script:CpuLineSeen = @{} }
+    $signature = ([string]$job.phase) + '|' + $job.cpuPlacement
+    if ($script:CpuLineSeen[$job.jobDir] -eq $signature) { return }
+    $script:CpuLineSeen[$job.jobDir] = $signature
+    if (-not $script:IsRedirected -and [Console]::CursorLeft -gt 0) { Write-Host '' }
+    Write-Host ('  CPU ' + $job.cpuPlacement) -ForegroundColor DarkCyan
+}
+
 function Write-JobProgressLog($job, $info) {
+    Write-CpuPlacementLine $job
     $sig = $info.Phase + '|' + [math]::Floor($info.Pct / 10)
     if ($info.StageOnly -or $info.SolveError) { $sig = $info.PhaseLabel + '|' + $info.Detail }
     if ($script:JobLogSig[$job.jobDir] -eq $sig) { return }
@@ -2187,6 +2206,7 @@ function Show-BatchProgress($jobs) {
     if (-not ($script:IsRedirected -or $script:BatchTextMode)) {
         try {
             if ($jobs.Count -eq 1 -and $jobs[0].status -eq 'running' -and $script:PStyle -eq '1') {
+                Write-CpuPlacementLine $jobs[0]
                 Show-ProgressLine (Get-ProgressInfo $jobs[0]) $keys
             } else {
                 $height = [math]::Min([Console]::WindowHeight, [Console]::BufferHeight)
@@ -2378,7 +2398,8 @@ function Start-SolvePhase($job) {
         $runner = Join-Path $ScriptDir 'driver\Invoke-BatchSolve.ps1'
         $shell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $options = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"' + $runner + '"'),'-LaunchFile',('"' + $launchFile + '"'))
-        $proc = Start-Process -FilePath $shell -ArgumentList $options -WindowStyle Hidden -WorkingDirectory $job.jobDir -PassThru
+        $start = @{ FilePath=$shell; ArgumentList=$options; WindowStyle='Hidden'; WorkingDirectory=$job.jobDir; PassThru=$true }
+        $proc = Start-CpuWorker $job $start $launchFile $q
         Set-JobProp $job 'solveExitExpected' $true
     } catch {
         try { Add-Content -LiteralPath (Join-Path $job.jobDir 'launch-solve.txt') -Value ('start-error=' + $_.Exception.Message) -Encoding UTF8 } catch { }
@@ -2434,6 +2455,8 @@ function Start-JobDriver($dir) {
 
 
 if ($Help) { Show-Help; exit 0 }
+. (Join-Path $ScriptDir 'driver\CpuPlacement.ps1')
+if ($CpuCheck) { Test-CpuPlacement; exit 0 }
 
 if ($Modules) { Show-Modules; exit 0 }
 if ($Setup) { Start-Setup; exit 0 }
@@ -2597,9 +2620,9 @@ function Start-ExportPhase($job) {
         return
     }
     try {
-        $proc = Start-Process -FilePath $javaExe -ArgumentList $argStr `
-                              -RedirectStandardOutput $logFile -RedirectStandardError $errFile `
-                              -WindowStyle Hidden -WorkingDirectory $job.jobDir -PassThru
+        $start = @{ FilePath=$javaExe; ArgumentList=$argStr; RedirectStandardOutput=$logFile; RedirectStandardError=$errFile
+                    WindowStyle='Hidden'; WorkingDirectory=$job.jobDir; PassThru=$true }
+        $proc = Start-CpuWorker $job $start (Join-Path $job.jobDir 'launch.txt') $q
     } catch {
         try { Add-Content -LiteralPath (Join-Path $job.jobDir 'launch.txt') -Value ('start-error=' + $_.Exception.Message) -Encoding UTF8 } catch { }
         Set-JobProp $job 'exitcode' 'launch-error'
@@ -2836,7 +2859,7 @@ function Invoke-Scheduler($submitted) {
                     [IO.File]::Exists((Join-Path $_.jobDir 'phase')) })
         }
         if (-not $submitted) { Initialize-HandoffStates $initial -Recover }
-        $cpu = [Environment]::ProcessorCount
+        $cpu = Get-CpuBudget
         $pool = 0
         if (@($active | Where-Object { $_.heapMB -gt 0 }).Count) { $pool = Get-AvailableHeapPool }
         foreach ($job in $active) { Restore-JobWorker $job }
@@ -3292,7 +3315,7 @@ if (-not ($Resume -or $KillJob -or $Diag)) {
         throw ('同一求解作业只能运行一个研究。所选配方指定了 ' + ($studies -join '、') + '。请按研究分别提交，已有解可在「只导出」中一起选择。')
     }
     $study = if ($studies.Count) { $studies[0] } else { '' }
-    if ($Cores -lt 0 -or $Cores -gt [Environment]::ProcessorCount) { throw '核数超出本机范围' }
+    if ($Cores -lt 0 -or $Cores -gt (Get-CpuBudget)) { throw '核数超出本机范围' }
     $heapMB = Get-RequestedHeapMB
     $plans = @(foreach ($m in $ModelList) {
         $modelName = Get-ResultModelName $m
