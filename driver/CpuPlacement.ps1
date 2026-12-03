@@ -74,9 +74,10 @@ function Test-CpuPlacement {
     $selected = Select-CpuGroup $groups 0 @{}
     $maxIdle = ($groups | Measure-Object -Property Idle -Maximum).Maximum
     if ($null -eq $selected -or $selected.Idle -lt $maxIdle) { throw '选中组与实测最大空闲算力不符' }
-    $example = @([pscustomobject]@{Id=0;Count=64;Idle=4.0}, [pscustomobject]@{Id=1;Count=64;Idle=60.8},
-                 [pscustomobject]@{Id=2;Count=24;Idle=1.0})
-    if ((Select-CpuGroup $example 0 @{}).Id -ne 1) { throw '64+64+24 忙闲样例选组失败' }
+    $example = @([pscustomobject]@{Id=0;Count=64;Idle=0.0}, [pscustomobject]@{Id=1;Count=24;Idle=0.0},
+                 [pscustomobject]@{Id=2;Count=64;Idle=63.9})
+    if ((Select-CpuGroup $example 0 @{}).Id -ne 2) { throw '64+24+64 忙闲样例选组失败' }
+    Write-Host ('  CPU 自检 ' + $script:CliVersion)
     Write-Host ('  启动前  ' + (($groups | ForEach-Object {
         'G{0}  {1} × 空闲 {2:P1} ≈ {3:N1}' -f $_.Id,$_.Count,($_.Idle/$_.Count),$_.Idle
     }) -join '   |   '))
@@ -91,7 +92,8 @@ function Test-CpuPlacement {
             '$ErrorActionPreference = ''Stop'''
             '[Console]::OutputEncoding = [Text.Encoding]::UTF8'
             'Add-Type -Path $Source'
-            '[ComsolCli.CpuGroups]::Verify($Group,[uint64]::Parse($Mask))'
+            'try { [ComsolCli.CpuGroups]::Verify($Group,[uint64]::Parse($Mask)) }'
+            'catch { [Console]::Error.WriteLine($_.Exception.GetBaseException().Message); exit 1 }'
         )
         [IO.File]::WriteAllLines($probe,$probeCode)
         $source = Join-Path $PSScriptRoot 'CpuGroups.cs'

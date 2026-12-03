@@ -19,8 +19,10 @@ namespace ComsolCli
 
     public static class CpuGroups
     {
+        const int JobGroupInformation = 11;
+        const int JobGroupInformationEx = 14;
         [StructLayout(LayoutKind.Sequential)]
-        struct Affinity
+        internal struct Affinity
         {
             public UIntPtr Mask;
             public ushort Group, Reserved1, Reserved2, Reserved3;
@@ -48,9 +50,11 @@ namespace ComsolCli
         [DllImport("kernel32", SetLastError=true)] static extern bool SetThreadGroupAffinity(IntPtr thread, ref Affinity value, IntPtr previous);
         [DllImport("kernel32", SetLastError=true)] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
         [DllImport("kernel32")] static extern void GetCurrentProcessorNumberEx(out CpuNumber number);
-        [DllImport("kernel32", SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, out Affinity data, int size, out int written);
+        [DllImport("kernel32", SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, [Out] Affinity[] data, int size, out int written);
         [DllImport("kernel32", SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr security, string name);
         [DllImport("kernel32", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int kind, ref Affinity data, int size);
+        [DllImport("kernel32", EntryPoint="SetInformationJobObject", SetLastError=true)]
+        static extern bool SetJobGroups(IntPtr job, int kind, ref ushort group, int size);
         [DllImport("kernel32", SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
         [DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool CreateProcess(string exe, StringBuilder command, IntPtr ps, IntPtr ts, bool inherit, uint flags, IntPtr env, string dir, ref StartupEx startup, out ProcessInfo pi);
         [DllImport("kernel32", SetLastError=true)] static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
@@ -131,7 +135,9 @@ namespace ComsolCli
             SafeFileHandle stdin = null;
             Process worker = null;
             try {
-                if (!SetInformationJobObject(job, 14, ref affinity, Marshal.SizeOf(typeof(Affinity)))) throw new Win32Exception();
+                ushort selected = group.Id;
+                if (!SetJobGroups(job, JobGroupInformation, ref selected, sizeof(ushort))) throw new Win32Exception();
+                if (!SetInformationJobObject(job, JobGroupInformationEx, ref affinity, Marshal.SizeOf(typeof(Affinity)))) throw new Win32Exception();
                 bool redirect = !String.IsNullOrEmpty(output);
                 uint flags = 0x08000004; // CREATE_NO_WINDOW | CREATE_SUSPENDED
                 if (redirect) {
@@ -159,6 +165,7 @@ namespace ComsolCli
                 var command = new StringBuilder("\"" + exe + "\" " + args);
                 if (!CreateProcess(exe, command, IntPtr.Zero, IntPtr.Zero, redirect, flags, IntPtr.Zero, dir, ref startup, out pi)) throw new Win32Exception();
                 if (!AssignProcessToJobObject(job, pi.Process)) throw new Win32Exception();
+                VerifyJobAffinity(job, group.Id, group.Mask);
                 worker = Process.GetProcessById(pi.Pid);
                 GC.KeepAlive(worker.Handle); // Own a handle even if a short-lived worker exits immediately.
                 if (ResumeThread(pi.Thread) == UInt32.MaxValue) throw new Win32Exception();
@@ -192,14 +199,55 @@ namespace ComsolCli
             return file;
         }
 
+        // Windows returns a GROUP_AFFINITY array, including on machines where only one group is requested.
+        static void VerifyJobAffinity(IntPtr job, ushort expectedGroup, ulong expectedMask)
+        {
+            int stride = Marshal.SizeOf(typeof(Affinity));
+            int capacity = 0;
+            while (capacity <= UInt16.MaxValue) {
+                // Ask Windows for the byte count first, then retry if it changes between calls.
+                var entries = capacity == 0 ? null : new Affinity[capacity];
+                int written;
+                if (QueryInformationJobObject(job, JobGroupInformationEx, entries, capacity * stride, out written)) {
+                    if (entries == null) throw new InvalidDataException("Missing job affinity data");
+                    ValidateAffinity(entries, written, expectedGroup, expectedMask);
+                    return;
+                }
+                int error = Marshal.GetLastWin32Error();
+                if (error != 122 && error != 234 && !(capacity == 0 && error == 87)) throw new Win32Exception(error);
+                if (written > capacity * stride) capacity = (written - 1) / stride + 1;
+                else if (capacity == 0) capacity = Math.Max(1, (int)GetActiveProcessorGroupCount());
+                else capacity *= 2;
+            }
+            throw new InvalidDataException("Job affinity size exceeds the Windows group limit");
+        }
+
+        internal static void ValidateAffinity(Affinity[] entries, int written, ushort expectedGroup, ulong expectedMask)
+        {
+            int stride = Marshal.SizeOf(typeof(Affinity));
+            if (written <= 0 || written % stride != 0 || written / stride > entries.Length)
+                throw new InvalidDataException("Invalid job affinity length: " + written);
+
+            int activeEntries = 0;
+            bool matched = false;
+            var observed = new StringBuilder();
+            for (int i = 0; i < written / stride; i++) {
+                ulong mask = entries[i].Mask.ToUInt64();
+                if (mask == 0) continue;
+                if (observed.Length > 0) observed.Append(", ");
+                observed.AppendFormat("G{0}=0x{1:X}", entries[i].Group, mask);
+                activeEntries++;
+                if (entries[i].Group == expectedGroup && mask == expectedMask) matched = true;
+            }
+            if (!matched || activeEntries != 1)
+                throw new InvalidDataException(String.Format("Expected G{0}=0x{1:X}; observed [{2}]",
+                    expectedGroup, expectedMask, observed));
+        }
+
         // Called inside the independent probe, including the child of the real batch recorder.
         public static string Verify(ushort expectedGroup, ulong expectedMask)
         {
-            Affinity actual;
-            int written;
-            if (!QueryInformationJobObject(IntPtr.Zero, 14, out actual, Marshal.SizeOf(typeof(Affinity)), out written)) throw new Win32Exception();
-            if (actual.Group != expectedGroup || actual.Mask.ToUInt64() != expectedMask)
-                throw new InvalidDataException("Unexpected effective job affinity: G" + actual.Group);
+            VerifyJobAffinity(IntPtr.Zero, expectedGroup, expectedMask);
             for (int i=0; i<16; i++) {
                 CpuNumber cpu;
                 GetCurrentProcessorNumberEx(out cpu);
@@ -207,7 +255,7 @@ namespace ComsolCli
                     throw new InvalidDataException("Observed execution outside expected group: G" + cpu.Group);
                 Thread.Sleep(8);
             }
-            return "G" + actual.Group;
+            return "G" + expectedGroup;
         }
     }
 }
