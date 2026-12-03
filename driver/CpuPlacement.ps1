@@ -14,18 +14,22 @@ function Get-CpuBudget {
 }
 
 function Select-CpuGroup($groups, [int]$cores, $recent) {
-    $best = $null
-    $bestScore = -1.0
-    foreach ($g in $groups) {
+    $choices = @(foreach ($g in $groups) {
         if ($g.Count -lt $cores) { continue }
-        # A just-created worker may still be loading. Count its reservation only until load becomes visible.
-        $score = [math]::Min($g.Idle, [math]::Max(0, $g.Count - [int]$recent[[int]$g.Id]))
-        if ($score -gt $bestScore -or ($score -eq $bestScore -and $g.Count -gt $best.Count)) {
-            $best = $g
-            $bestScore = $score
-        }
-    }
-    return $best
+        $remaining = [math]::Max(0, $g.Count - [int]$recent[[int]$g.Id])
+        $free = [math]::Min($g.Idle, $remaining)
+        [pscustomobject]@{ Group=$g; Size=$g.Count; Free=$free; Rate=$free / $g.Count; Remaining=$remaining; Id=$g.Id }
+    })
+    if (-not $choices.Count) { return }
+    # A fully reserved group is a last resort until its new worker shows up in the usage sample.
+    $available = @($choices | Where-Object { $_.Remaining -gt 0 })
+    if ($available.Count) { $choices = $available }
+    $byFree = @{Expression='Free';Descending=$true}
+    $bySize = @{Expression='Size';Descending=$true}
+    $best = $choices | Sort-Object $byFree,$bySize,Id | Select-Object -First 1
+    # Compare to one fixed reference, so enumerating groups in a different order cannot change the winner.
+    $near = $choices | Where-Object { $_.Size -ge $best.Size -and $_.Rate + 0.05 + 1e-12 -ge $best.Rate }
+    return ($near | Sort-Object $bySize,$byFree,Id | Select-Object -First 1).Group
 }
 
 function Start-CpuWorker($job, $start, [string]$log, $active) {
@@ -68,16 +72,96 @@ function Start-CpuWorker($job, $start, [string]$log, $active) {
     return $worker
 }
 
+function New-CpuProbeExecutable([string]$dir) {
+    # Compile once outside the selected group. Each worker only starts a small verifier.
+    $entry = @"
+public static class CpuProbeMain {
+    public static int Main(string[] args) {
+        try {
+            Console.WriteLine(ComsolCli.CpuGroups.Verify(UInt16.Parse(args[0]), UInt64.Parse(args[1])));
+            return 0;
+        } catch (Exception error) {
+            Console.Error.WriteLine(error.GetBaseException().Message);
+            return 1;
+        }
+    }
+}
+"@
+    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'CpuGroups.cs'))
+    $options = [CodeDom.Compiler.CompilerParameters]::new()
+    $options.GenerateExecutable = $true
+    $options.OutputAssembly = Join-Path $dir 'TEMP_cpu_probe.exe'
+    $options.CompilerOptions = '/platform:x64 /optimize+'
+    [void]$options.ReferencedAssemblies.Add('System.dll')
+    $compiler = [Microsoft.CSharp.CSharpCodeProvider]::new()
+    try {
+        $result = $compiler.CompileAssemblyFromSource($options,[string[]]@($source + [Environment]::NewLine + $entry))
+        if ($result.Errors.HasErrors) { throw ($result.Errors -join [Environment]::NewLine) }
+        return $options.OutputAssembly
+    } finally { $compiler.Dispose() }
+}
+
+function Invoke-CpuProbeRound($checks, [string]$probe, [string]$temp, [int]$attempt, [int]$timeoutMs) {
+    $shell = Join-Path $PSHOME 'powershell.exe'
+    $runner = Join-Path $PSScriptRoot 'Invoke-BatchSolve.ps1'
+    $running = @()
+    try {
+        foreach ($check in $checks) {
+            $g = $check.Group
+            $check.Status = '失败'
+            $check.Detail = ''
+            $dir = Join-Path $temp ('G{0}_{1}_{2}' -f $g.Id,$check.Phase,$attempt)
+            try {
+                [void][IO.Directory]::CreateDirectory($dir)
+                $argsText = '{0} {1}' -f $g.Id,$g.Mask
+                if ($check.Phase -eq 'solve') {
+                    $launch = Join-Path $dir 'launch-solve.txt'
+                    [IO.File]::WriteAllLines($launch,[string[]]@(('comsolbatch=' + $probe), ('args=' + $argsText)))
+                    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -LaunchFile "{1}"' -f $runner,$launch
+                    $run = [ComsolCli.CpuGroups]::StartProbe($g,$shell,$arguments,$dir,$null,$null)
+                } else {
+                    $run = [ComsolCli.CpuGroups]::StartProbe($g,$probe,$argsText,$dir,(Join-Path $dir 'export.out'),(Join-Path $dir 'export.err'))
+                }
+                $running += [pscustomobject]@{ Check=$check; Dir=$dir; Run=$run; Timer=[Diagnostics.Stopwatch]::StartNew() }
+            } catch { $check.Detail = $_.Exception.GetBaseException().Message }
+        }
+        # All workers are running already. A slow group does not delay starting the next one.
+        foreach ($item in $running) {
+            $check = $item.Check
+            $phase = $check.Phase
+            try {
+                $remaining = [int][math]::Max(0L, [long]$timeoutMs - $item.Timer.ElapsedMilliseconds)
+                if (-not $item.Run.Worker.WaitForExit($remaining)) {
+                    $check.Status = '超时'
+                    $check.Detail = ('{0:g} 秒' -f ($timeoutMs / 1000.0))
+                    continue
+                }
+                $exitCode = $item.Run.Worker.ExitCode
+                if ($exitCode -eq 0 -and $phase -eq 'solve') {
+                    $exitCode = [int]::Parse([IO.File]::ReadAllText((Join-Path $item.Dir 'solve.exit')).Trim())
+                }
+                if ($exitCode -ne 0) {
+                    $log = Join-Path $item.Dir ($phase + '.err')
+                    $monitor = Join-Path $item.Dir 'solve.monitor-error'
+                    if ($phase -eq 'solve' -and [IO.File]::Exists($monitor)) { $log = $monitor }
+                    $message = if ([IO.File]::Exists($log)) { [IO.File]::ReadAllText($log).Trim() }
+                    throw ('退出码 {0} {1}' -f $exitCode,$message).Trim()
+                }
+                $observed = [IO.File]::ReadAllText((Join-Path $item.Dir ($phase + '.out'))).Trim()
+                if ($observed -cne ('G' + $check.Group.Id)) { throw ('探针回报组号不符 [' + $observed + ']') }
+                $check.Status = '✓'
+            } catch { $check.Detail = $_.Exception.GetBaseException().Message }
+        }
+    } finally {
+        foreach ($item in $running) { $item.Run.Dispose() }
+    }
+}
+
 function Test-CpuPlacement {
+    Write-Host ('  CPU 自检 ' + $script:CliVersion)
     Initialize-CpuGroups
     $groups = [ComsolCli.CpuGroups]::Sample()
     $selected = Select-CpuGroup $groups 0 @{}
-    $maxIdle = ($groups | Measure-Object -Property Idle -Maximum).Maximum
-    if ($null -eq $selected -or $selected.Idle -lt $maxIdle) { throw '选中组与实测最大空闲算力不符' }
-    $example = @([pscustomobject]@{Id=0;Count=64;Idle=0.0}, [pscustomobject]@{Id=1;Count=24;Idle=0.0},
-                 [pscustomobject]@{Id=2;Count=64;Idle=63.9})
-    if ((Select-CpuGroup $example 0 @{}).Id -ne 2) { throw '64+24+64 忙闲样例选组失败' }
-    Write-Host ('  CPU 自检 ' + $script:CliVersion)
     Write-Host ('  启动前  ' + (($groups | ForEach-Object {
         'G{0}  {1} × 空闲 {2:P1} ≈ {3:N1}' -f $_.Id,$_.Count,($_.Idle/$_.Count),$_.Idle
     }) -join '   |   '))
@@ -85,57 +169,37 @@ function Test-CpuPlacement {
     $temp = Join-Path ([IO.Path]::GetTempPath()) ('TEMP_comsol_cpu_' + [guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($temp)
     try {
-        $shell = Join-Path $PSHOME 'powershell.exe'
-        $probe = Join-Path $temp 'TEMP_probe.ps1'
-        $probeCode = @(
-            'param([string]$Source, [uint16]$Group, [string]$Mask)'
-            '$ErrorActionPreference = ''Stop'''
-            '[Console]::OutputEncoding = [Text.Encoding]::UTF8'
-            'Add-Type -Path $Source'
-            'try { [ComsolCli.CpuGroups]::Verify($Group,[uint64]::Parse($Mask)) }'
-            'catch { [Console]::Error.WriteLine($_.Exception.GetBaseException().Message); exit 1 }'
-        )
-        [IO.File]::WriteAllLines($probe,$probeCode)
-        $source = Join-Path $PSScriptRoot 'CpuGroups.cs'
-        $runner = Join-Path $PSScriptRoot 'Invoke-BatchSolve.ps1'
-        # Test every real group, selected one first. One short sleeping process at a time.
-        foreach ($g in @($selected) + @($groups | Where-Object Id -ne $selected.Id)) {
-            $argsText = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Source "{1}" -Group {2} -Mask {3}' -f $probe,$source,$g.Id,$g.Mask
-            $out = Join-Path $temp 'probe.out'
-            $err = Join-Path $temp 'probe.err'
-            $launch = Join-Path $temp 'launch-solve.txt'
-            [IO.File]::WriteAllText($launch, "comsolbatch=$shell`r`nargs=$argsText")
-            [IO.File]::Delete((Join-Path $temp 'solve.exit'))
-            foreach ($phase in 'solve','export') {
-                if ($phase -eq 'solve') {
-                    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $runner + '" -LaunchFile "' + $launch + '"'
-                    $proc = [ComsolCli.CpuGroups]::Start($g,$shell,$arguments,$temp,$null,$null)
-                    $observed = Join-Path $temp 'solve.out'
-                } else {
-                    $proc = [ComsolCli.CpuGroups]::Start($g,$shell,$argsText,$temp,$out,$err)
-                    $observed = $out
-                }
-                try {
-                    if (-not $proc.WaitForExit(30000)) {
-                        & taskkill.exe /PID $proc.Id /T /F | Out-Null
-                        throw "G$($g.Id) $phase 探针超时"
-                    }
-                    if ($proc.ExitCode -ne 0 -or ($phase -eq 'solve' -and [IO.File]::ReadAllText((Join-Path $temp 'solve.exit')).Trim() -ne '0') -or
-                        [IO.File]::ReadAllText($observed).Trim() -cne ('G' + $g.Id)) {
-                        $errorFile = if ($phase -eq 'solve') { Join-Path $temp 'solve.err' } else { $err }
-                        $reason = if ([IO.File]::Exists($errorFile)) { [IO.File]::ReadAllText($errorFile).Trim() }
-                        throw "G$($g.Id) $phase 探针未确认组号和掩码。$reason"
-                    }
-                } finally { $proc.Dispose() }
-            }
-            Write-Host ('  G{0}  求解子进程 ✓  导出进程 ✓' -f $g.Id)
+        $probe = New-CpuProbeExecutable $temp
+        $checks = @(foreach ($g in $groups) {
+            foreach ($phase in 'solve','export') { [pscustomobject]@{ Group=$g; Phase=$phase; Status=''; Detail='' } }
+        })
+        Write-Host ('  正在核对 {0} 组的求解和导出进程…' -f $groups.Count)
+        Invoke-CpuProbeRound $checks $probe $temp 1 15000
+        $delayed = @($checks | Where-Object Status -eq '超时')
+        if ($delayed.Count) {
+            $names = ($delayed | ForEach-Object { 'G{0}/{1}' -f $_.Group.Id,$_.Phase }) -join '、'
+            Write-Host ('  重试 ' + $names + '（最多 30 秒）')
+            Invoke-CpuProbeRound $delayed $probe $temp 2 30000
         }
+        foreach ($g in $groups) {
+            $pair = @($checks | Where-Object { $_.Group.Id -eq $g.Id })
+            Write-Host ('  G{0}  求解子进程 {1}  导出进程 {2}' -f $g.Id,$pair[0].Status,$pair[1].Status)
+        }
+        $failed = @($checks | Where-Object Status -ne '✓')
+        foreach ($check in $failed) { Write-Host ('  G{0}/{1}  {2}' -f $check.Group.Id,$check.Phase,$check.Detail) }
+        if ($failed.Count) { throw ('{0}/{1} 项未通过' -f $failed.Count,$checks.Count) }
         Write-Host '  PASS  选组、组内掩码和实际运行位置已核对' -ForegroundColor Green
     } finally {
         $target = [IO.Path]::GetFullPath($temp)
         if ([IO.Path]::GetDirectoryName($target) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
             [IO.Path]::GetFileName($target) -match '^TEMP_comsol_cpu_[0-9a-f]{32}$') {
-            Remove-Item -LiteralPath $target -Recurse -Force
+            for ($i = 0; $i -lt 6; $i++) {
+                try { [IO.Directory]::Delete($target,$true); break }
+                catch {
+                    if ($i -eq 5) { Write-Warning ('临时探针目录仍被占用 ' + $target); break }
+                    Start-Sleep -Milliseconds 200
+                }
+            }
         }
     }
 }

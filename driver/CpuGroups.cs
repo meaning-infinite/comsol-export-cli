@@ -51,7 +51,7 @@ namespace ComsolCli
         [DllImport("kernel32", SetLastError=true)] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
         [DllImport("kernel32")] static extern void GetCurrentProcessorNumberEx(out CpuNumber number);
         [DllImport("kernel32", SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, [Out] Affinity[] data, int size, out int written);
-        [DllImport("kernel32", SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr security, string name);
+        [DllImport("kernel32", SetLastError=true)] static extern SafeFileHandle CreateJobObject(IntPtr security, string name);
         [DllImport("kernel32", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int kind, ref Affinity data, int size);
         [DllImport("kernel32", EntryPoint="SetInformationJobObject", SetLastError=true)]
         static extern bool SetJobGroups(IntPtr job, int kind, ref ushort group, int size);
@@ -105,7 +105,7 @@ namespace ComsolCli
             var sampler = new Thread(delegate() {
                 try {
                     var first = Array.ConvertAll(groups, ReadTimes);
-                    Thread.Sleep(1000);
+                    Thread.Sleep(2000);
                     for (int i = 0; i < groups.Length; i++) {
                         var t = ReadTimes(groups[i]);
                         long total = t.Kernel-first[i].Kernel + t.User-first[i].User;
@@ -124,12 +124,66 @@ namespace ComsolCli
         // Without KILL_ON_JOB_CLOSE the worker tree survives closing the CLI.
         public static Process Start(CpuGroup group, string exe, string args, string dir, string output, string error)
         {
+            using (var job = NewJob())
+                return StartWorker(job, group, exe, args, dir, output, error);
+        }
+
+        // Self-checks own a separate job per attempt. Closing its last handle also
+        // releases the recorder's descendants if a probe stalls or the console closes.
+        [StructLayout(LayoutKind.Sequential)]
+        struct BasicLimits {
+            public long ProcessTime, JobTime;
+            public uint Flags;
+            public UIntPtr MinWorkingSet, MaxWorkingSet;
+            public uint ActiveProcesses;
+            public UIntPtr Affinity;
+            public uint Priority, Scheduling;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct ExtendedLimits {
+            public BasicLimits Basic;
+            public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+            public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
+        }
+        [DllImport("kernel32", EntryPoint="SetInformationJobObject", SetLastError=true)]
+        static extern bool SetJobLimits(SafeFileHandle job, int kind, ref ExtendedLimits limits, int size);
+
+        public sealed class ProbeRun : IDisposable
+        {
+            readonly SafeFileHandle job;
+            public Process Worker { get; private set; }
+            internal ProbeRun(SafeFileHandle job, Process worker) { this.job = job; Worker = worker; }
+            public void Dispose() { job.Dispose(); Worker.Dispose(); }
+        }
+
+        static SafeFileHandle NewJob()
+        {
+            var job = CreateJobObject(IntPtr.Zero, null);
+            if (job.IsInvalid) throw new Win32Exception();
+            return job;
+        }
+
+        public static ProbeRun StartProbe(CpuGroup group, string exe, string args, string dir, string output, string error)
+        {
+            var job = NewJob();
+            try {
+                var limits = new ExtendedLimits();
+                limits.Basic.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if (!SetJobLimits(job, 9, ref limits, Marshal.SizeOf(typeof(ExtendedLimits)))) throw new Win32Exception();
+                return new ProbeRun(job, StartWorker(job, group, exe, args, dir, output, error));
+            } catch {
+                job.Dispose();
+                throw;
+            }
+        }
+
+        static Process StartWorker(SafeFileHandle owner, CpuGroup group, string exe, string args, string dir, string output, string error)
+        {
             var startup = new StartupEx();
             startup.Basic.Size = Marshal.SizeOf(typeof(Startup));
             IntPtr list = IntPtr.Zero, handles = IntPtr.Zero;
             var affinity = new Affinity { Group=group.Id, Mask=new UIntPtr(group.Mask) };
-            IntPtr job = CreateJobObject(IntPtr.Zero, null);
-            if (job == IntPtr.Zero) throw new Win32Exception();
+            IntPtr job = owner.DangerousGetHandle();
             ProcessInfo pi = new ProcessInfo();
             FileStream stdout = null, stderr = null;
             SafeFileHandle stdin = null;
@@ -177,7 +231,7 @@ namespace ComsolCli
             } finally {
                 if (pi.Process != IntPtr.Zero) CloseHandle(pi.Process);
                 if (pi.Thread != IntPtr.Zero) CloseHandle(pi.Thread);
-                CloseHandle(job);
+                GC.KeepAlive(owner);
                 if (startup.Attributes != IntPtr.Zero) DeleteProcThreadAttributeList(startup.Attributes);
                 Marshal.FreeHGlobal(handles);
                 Marshal.FreeHGlobal(list);
