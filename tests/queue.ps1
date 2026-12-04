@@ -280,8 +280,9 @@ try {
         $keys = '[Q] 退出监视   [K] 终止作业'
         $a.cpuPlacement = 'G1 · 64 逻辑处理器 · 启动前空闲 95%'
         $placed = New-ProgressPage @($a,$b) 32 $keys
-        Assert ($placed[0].Text -match 'CPU G1' -and $placed[1].Text -match '#1/2' -and
-                @($placed | Where-Object { $_.Text -match 'CPU G1' }).Count -eq 1) 'placement appears once above the matching job frame'
+        Assert ($placed[0].Text -match '^  ✓ CPU G1' -and $placed[1].Text -match '^ +$' -and
+                $placed[2].Text -match '#1/2' -and
+                @($placed | Where-Object { $_.Text -match 'CPU G1' }).Count -eq 1) 'placement has a checkmark and one blank line before the matching job frame'
         $a.Remove('cpuPlacement')
         $single = New-ProgressPage @($a) 32 $keys
         $both = New-ProgressPage @($a,$b) 32 $keys

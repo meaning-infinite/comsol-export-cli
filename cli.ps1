@@ -187,7 +187,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.19.0'
+$script:CliVersion = 'v1.19.1'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -2162,7 +2162,7 @@ function New-JobProgressPanel($job, [int]$ord, [int]$total, [string]$keys, [int]
 function New-ProgressPage($jobs, [int]$height, [string]$keys) {
     $bodyRows = if ($script:PStyle -eq '3') { 5 } else { 4 }
     $hasPlacement = @($jobs | Where-Object cpuPlacement).Count -gt 0
-    $compactHeight = $bodyRows + 2 + [int]$hasPlacement
+    $compactHeight = $bodyRows + 2 + 2 * [int]$hasPlacement
     $gaps = [int][math]::Max(0,[math]::Min($bodyRows - 1,$height - 1 - $compactHeight))
     $panelHeight = $compactHeight + $gaps
     $perPage = [int][math]::Max(1, [math]::Floor(($height - 1) / $panelHeight))
@@ -2174,8 +2174,10 @@ function New-ProgressPage($jobs, [int]$height, [string]$keys) {
     for ($i = $first; $i -lt [math]::Min($jobs.Count, $first + $perPage); $i++) {
         if ($jobs[$i].cpuPlacement) {
             $w = Get-BoxWidth 0
-            $line = '  ' + (Pad-Text (Cut-Text ('CPU ' + $jobs[$i].cpuPlacement) $w) $w) + '  '
+            $line = '  ' + (Pad-Text (Cut-Text ('✓ CPU ' + $jobs[$i].cpuPlacement) $w) $w) + '  '
             $frame += @{ Text=$line; Segs=@(@{Text=$line; Color='DarkCyan'}) }
+            $blank = ' ' * ($w + 4)
+            $frame += @{ Text=$blank; Segs=@(@{Text=$blank; Color='DarkCyan'}) }
         }
         $frame += (New-JobProgressPanel $jobs[$i] ($i + 1) $jobs.Count $keys $gaps)
     }
@@ -2189,7 +2191,8 @@ function Write-CpuPlacementLine($job) {
     if ($script:CpuLineSeen[$job.jobDir] -eq $signature) { return }
     $script:CpuLineSeen[$job.jobDir] = $signature
     if (-not $script:IsRedirected -and [Console]::CursorLeft -gt 0) { Write-Host '' }
-    Write-Host ('  CPU ' + $job.cpuPlacement) -ForegroundColor DarkCyan
+    Write-Host ('  ✓ CPU ' + $job.cpuPlacement) -ForegroundColor DarkCyan
+    Write-Host ''
 }
 
 function Write-JobProgressLog($job, $info) {
@@ -3544,7 +3547,6 @@ try {
     }
     throw
 } finally { $transaction.Dispose() }
-Write-Host ''
 Invoke-Scheduler @($jobs | ForEach-Object { $_.jobDir })
 
 } finally { if ($guard) { $guard.Dispose() } }
