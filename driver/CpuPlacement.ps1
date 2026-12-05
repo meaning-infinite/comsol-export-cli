@@ -32,13 +32,37 @@ function Select-CpuGroup($groups, [int]$cores, $recent) {
     return ($near | Sort-Object $bySize,$byFree,Id | Select-Object -First 1).Group
 }
 
+function Read-RequestedCpuGroup([int]$cores) {
+    Initialize-CpuGroups
+    $hasLoad = $true
+    try { $topology = [ComsolCli.CpuGroups]::Sample() }
+    catch { $hasLoad = $false; $topology = [ComsolCli.CpuGroups]::Topology() }
+    $groups = @($topology | Where-Object { $_.Count -ge $cores })
+    if (-not $groups.Count) {
+        Write-Host ('  没有处理器组能容纳请求的 {0} 核。' -f $cores) -ForegroundColor Yellow
+        return
+    }
+    $items = @($groups | ForEach-Object {
+        $label = 'G{0} · {1} 逻辑处理器' -f $_.Id,$_.Count
+        if ($hasLoad) { $label += ' · 空闲 {0:P0}' -f ($_.Idle / $_.Count) }
+        $label
+    }) + '取消本次作业'
+    $pick = Read-Menu '选择本批作业的处理器组（选定即启动）' $items $items.Count -Quiet
+    if ($pick -gt 0 -and $pick -le $groups.Count) { return [int]$groups[$pick - 1].Id }
+}
+
 function Start-CpuWorker($job, $start, [string]$log, $active) {
     $group = $null
     $worker = $null
     $detail = ''
     try {
         Initialize-CpuGroups
-        if ([ComsolCli.CpuGroups]::GetActiveProcessorGroupCount() -eq 1) {
+        if ($null -ne $job.requestedCpuGroup) {
+            $group = [ComsolCli.CpuGroups]::Topology() | Where-Object { $_.Id -eq $job.requestedCpuGroup }
+            if ($null -eq $group) { throw '该组在当前电脑上不可用' }
+            if ($group.Count -lt $job.cores) { throw ('该组不足 {0} 核' -f $job.cores) }
+            $label = 'G{0} · 手动指定 · {1} 逻辑处理器' -f $group.Id,$group.Count
+        } elseif ([ComsolCli.CpuGroups]::GetActiveProcessorGroupCount() -eq 1) {
             $label = 'G0 · 单组'
         } else {
             $groups = [ComsolCli.CpuGroups]::Sample()
@@ -53,13 +77,22 @@ function Start-CpuWorker($job, $start, [string]$log, $active) {
             $group = Select-CpuGroup $groups $job.cores $recent
             if ($null -eq $group) { $label = '系统调度 · 请求核数超过单组容量' }
             else {
-                $worker = [ComsolCli.CpuGroups]::Start($group, $start.FilePath, ($start.ArgumentList -join ' '),
-                    $start.WorkingDirectory, $start.RedirectStandardOutput, $start.RedirectStandardError)
                 $label = 'G{0} · {1} 逻辑处理器 · 启动前空闲 {2:P0}' -f $group.Id,$group.Count,($group.Idle/$group.Count)
             }
         }
+        if ($null -ne $group) {
+            $worker = [ComsolCli.CpuGroups]::Start($group, $start.FilePath, ($start.ArgumentList -join ' '),
+                $start.WorkingDirectory, $start.RedirectStandardOutput, $start.RedirectStandardError)
+        }
     } catch {
         $detail = $_.Exception.GetBaseException().Message
+        if ($null -ne $job.requestedCpuGroup) {
+            Set-JobProp $job 'cpuPlacement' $null
+            Set-JobProp $job 'cpuGroup' $null
+            $message = '无法在指定的 G{0} 启动：{1}' -f $job.requestedCpuGroup,$detail
+            Set-JobProp $job 'cpuPlacementError' $message
+            throw $message
+        }
         $label = '系统调度 · 自动选组失败'
     }
     if (-not $worker) { $worker = Start-Process @start }

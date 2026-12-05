@@ -96,6 +96,11 @@ public class Probe {
     $cancel=('1','2' | & $launcher -Mode export -ModelIndex 1) -join [Environment]::NewLine
     if ($LASTEXITCODE -ne 0 -or $cancel -notmatch '开始导出' -or $cancel -notmatch '已取消' -or $cancel -match '资源预算' -or
         [IO.File]::Exists((Join-Path $state 'cli.lock'))) { throw "Unexpected confirmation path: $cancel" }
+    # Leaving the group menu with its default cancellation must not submit any work.
+    $manualCancel = ('1','3','' | & $launcher -Mode export -ModelIndex 1) -join [Environment]::NewLine
+    if ($LASTEXITCODE -ne 0 -or $manualCancel -notmatch '3\. 手动指定处理器组' -or
+        $manualCancel -notmatch 'G0 · \d+ 逻辑处理器' -or $manualCancel -notmatch '已取消' -or
+        [IO.File]::Exists((Join-Path $state 'cli.lock'))) { throw "Unexpected manual cancel: $manualCancel" }
     [IO.File]::Delete($queueFile)
     Write-Output 'PASS selecting a recipe reaches confirmation without reading the queue or acquiring a job lock'
 

@@ -18,7 +18,7 @@ function Read-Jobs {
     $r = [IO.StreamReader]::new($f)
     try { $r.ReadToEnd() | ConvertFrom-Json | ForEach-Object { $_ } } finally { $r.Dispose() }
 }
-function Start-Controller([string]$options, [switch]$Direct) {
+function Start-Controller([string]$options, [switch]$Direct, [string[]]$answers = @('1')) {
     $si = [Diagnostics.ProcessStartInfo]::new()
     $si.WorkingDirectory = $scriptDir
     if ($Direct) {
@@ -36,7 +36,7 @@ function Start-Controller([string]$options, [switch]$Direct) {
     $proc = [Diagnostics.Process]::Start($si)
     $stdout = $proc.StandardOutput.ReadToEndAsync()
     $stderr = $proc.StandardError.ReadToEndAsync()
-    $proc.StandardInput.WriteLine('1')
+    foreach ($answer in $answers) { $proc.StandardInput.WriteLine($answer) }
     $proc.StandardInput.Close()
     return @{Proc=$proc; Out=$stdout; Err=$stderr}
 }
@@ -76,9 +76,16 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 class Worker {
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct CpuNumber { public ushort Group; public byte Number, Reserved; }
+    [System.Runtime.InteropServices.DllImport("kernel32")]
+    static extern void GetCurrentProcessorNumberEx(out CpuNumber cpu);
     static int Main(string[] a) {
         if (a.Contains("--check-runtime")) { Console.WriteLine("$version ready"); return 0; }
         bool solve = a.Contains("-inputfile");
+        CpuNumber cpu;
+        GetCurrentProcessorNumberEx(out cpu);
+        File.WriteAllText(solve ? "TEMP_solve_group" : "TEMP_export_group", cpu.Group.ToString());
         File.AppendAllText(solve ? "TEMP_solve_count" : "TEMP_export_count", "1");
         if (solve) {
             string dest = a[Array.IndexOf(a,"-outputfile")+1];
@@ -108,7 +115,7 @@ class Worker {
     $common = '-ComsolPath "'+$batch+'" -Models "..\models" -Recipe test -Mode solve -ModelIndex '
     $share = ' -Cores 1 -Heap 64m'
 
-    $a = Start-Controller ($common + '1' + $share) -Direct
+    $a = Start-Controller ($common + '1' + $share) -answers @('3','1')
     $controllers += $a
     $b = Start-Controller ($common + '2' + $share)
     $controllers += $b
@@ -149,6 +156,17 @@ class Worker {
         if ([IO.File]::ReadAllText((Join-Path $j.jobDir 'TEMP_solve_count')) -ne '1') { throw 'Solve launched more than once' }
         if ($j.status -eq 'done' -and [IO.File]::ReadAllText((Join-Path $j.jobDir 'TEMP_export_count')) -ne '1') { throw 'Export launched more than once' }
     }
+    $manual = $jobs[0]
+    if ($null -eq $manual.requestedCpuGroup -or $manual.requestedCpuGroup -ne 0 -or
+        $null -ne $jobs[1].requestedCpuGroup) { throw 'Wrong manual/automatic group persisted in queue' }
+    foreach ($phase in 'solve','export') {
+        $log = if ($phase -eq 'solve') { 'launch-solve.txt' } else { 'launch.txt' }
+        if ([IO.File]::ReadAllText((Join-Path $manual.jobDir ("TEMP_" + $phase + "_group"))) -ne '0' -or
+            -not [IO.File]::ReadAllText((Join-Path $manual.jobDir $log)).Contains('G0 · 手动指定')) {
+            throw "Manual group did not reach the $phase worker"
+        }
+    }
+    Write-Output 'PASS manual G0 via run.bat persists through resume and binds both worker processes'
     $stats = [IO.File]::ReadAllText((Join-Path $local 'comsol-export/state/stats.json')) | ConvertFrom-Json
     if ($stats.exported -ne 2) { throw 'Concurrent completions miscounted' }
     Write-Output 'PASS closing one window, overlapping resume, targeted cancel, once-only exports and persistent final states'

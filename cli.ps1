@@ -187,7 +187,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.19.1'
+$script:CliVersion = 'v1.20.0'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -3071,6 +3071,8 @@ function Invoke-Scheduler($submitted) {
                     Write-Host ('  [失败] ' + $leaf + '  退出码 0 但没有 exported 标记，导出未完成') -ForegroundColor Red
                 } elseif ($code -eq 'no-java') {
                     Write-Host ('  [失败] ' + $leaf + '  找不到 Java：' + $javaExe) -ForegroundColor Red
+                } elseif ($code -eq 'launch-error' -and $job.cpuPlacementError) {
+                    Write-Host ('  [失败] ' + $leaf + '  ' + $job.cpuPlacementError) -ForegroundColor Red
                 } elseif ($code -eq 'launch-error') {
                     Write-Host ('  [失败] ' + $leaf + '  启动进程失败（见 launch.txt / launch-solve.txt 的 start-error）') -ForegroundColor Red
                 } elseif ($code -eq 'solve-error') {
@@ -3341,9 +3343,11 @@ if (-not ($Resume -or $KillJob -or $Diag)) {
 
     Write-Host ''
     if ($selection.Count -gt 1) { Write-Host ('  所选配方（每个模型） ' + $recipeLabel) }
+    $requestedCpuGroup = $null
     if (-not $DryRun) {
-        $ans = Read-Confirm ('开始导出？共 ' + $plans.Count + ' 个作业')
-        if (-not $ans) { Write-Host '  已取消。' -ForegroundColor Yellow; exit 0 }
+        $choice = Read-Menu ('开始导出？共 ' + $plans.Count + ' 个作业') @('是（自动选组）','否','手动指定处理器组') 1 -Quiet
+        if ($choice -eq 3) { $requestedCpuGroup = Read-RequestedCpuGroup $Cores }
+        if ($choice -ne 1 -and $null -eq $requestedCpuGroup) { Write-Host '  已取消。' -ForegroundColor Yellow; exit 0 }
     }
     $moduleDefs = @{}
     $blockCount = 0
@@ -3529,7 +3533,7 @@ try {
         [pscustomobject]@{
             id = $n; model = $m.FullName; displayName = $plan.modelName; recipe = $recipeLabel; comsolBatch = $comsolBatch; driverDir = $driverDir
             pid = 0; jobDir = $jobDir; outDir = $outDir; resultDir = $resultDir; solvedFile = $solvedFile
-            cores = $Cores; heapMB = $heapMB
+            cores = $Cores; heapMB = $heapMB; requestedCpuGroup = $requestedCpuGroup
             created = (Get-Date).ToString('o'); started = ''
             status = 'pending'; mode = $(if ($doSolve) { 'solve' } else { 'export' })
         }
