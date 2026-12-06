@@ -201,8 +201,10 @@ class Worker {
         foreach ($line in 'recipes=2','blocks=2','recipe.1.name=test','recipe.2.name=second','recipe.2.solscope=all','recipe.2.chunk=7','block.2.type=global') {
             if ($spec -notcontains $line) { throw ('Missing recipe setting ' + $line) }
         }
-        if ($j.resultDir -ne (Join-Path $output $j.id) -or $j.solvedFile -ne (Join-Path $models ('solved\'+$j.id+'.mph'))) {
-            throw 'Unexpected result or solved model name'
+        if ($j.resultDir -ne (Join-Path $output $j.id) -or
+            $j.jobDir -ne (Join-Path (Join-Path $box 'results') $j.id) -or
+            $j.solvedFile -ne (Join-Path $models ('solved\'+$j.id+'.mph'))) {
+            throw 'Unexpected result, log, or solved model name'
         }
         if ([IO.File]::ReadAllText((Join-Path $j.jobDir 'launch-solve.txt')) -match '(?:^|\s)-np\s') { throw 'Default solver cores overridden' }
         [IO.File]::WriteAllText((Join-Path $j.jobDir 'TEMP_finish_solve'),'ok')
@@ -245,8 +247,10 @@ class Worker {
     if ($exports.Count -ne 2) { throw 'Expected two saved models' }
     foreach ($folder in $friendly,($friendly+' (2)')) {
         $dest=Join-Path $output $folder
+        $logs=Join-Path (Join-Path $box 'results') $folder
         if (-not [IO.File]::Exists((Join-Path $dest ($friendly+'.csv'))) -or
-            @(Get-ChildItem -LiteralPath $dest -Directory).Count) { throw 'Legacy IDs or nesting in new output' }
+            -not [IO.File]::Exists((Join-Path $logs 'job.properties')) -or
+            @(Get-ChildItem -LiteralPath $dest -Directory).Count) { throw 'Legacy IDs or mismatched result and log folders' }
     }
     Write-Output 'PASS two legacy solved inputs with the same readable name export without IDs or overwriting each other'
     $success = $true

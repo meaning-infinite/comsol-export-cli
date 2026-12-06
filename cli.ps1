@@ -187,7 +187,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.20.0'
+$script:CliVersion = 'v1.20.1'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -822,7 +822,7 @@ $ScriptDir = $PSScriptRoot
 $Root      = Split-Path -Parent $ScriptDir
 $StoreDir  = Join-Path $env:LOCALAPPDATA 'comsol-export'
 $StateDir  = Join-Path $StoreDir 'state'
-$JobsDir = Join-Path $ScriptDir 'logs'
+$JobsDir = Join-Path $Root 'results'
 $RecipeDir = Join-Path $ScriptDir 'recipes'
 $QueueFile = Join-Path $StateDir 'queue.json'
 $ConfigFile = Join-Path $StateDir 'config.psd1'
@@ -1113,7 +1113,7 @@ function Read-Choice {
 function Write-ScanLog([string]$msg) {
     if (-not $script:ScanLog) {
         try {
-            $d = Join-Path $ScriptDir 'logs'
+            $d = $JobsDir
             if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
             $script:ScanLog = Join-Path $d ('setup_scan_' + (Get-Date -Format 'yyyyMMdd') + '.log')
         } catch { return }
@@ -1340,7 +1340,7 @@ function Resolve-Comsol {
     if ($all.Count -eq 0) {
         Write-Host ''
         Write-Host '  没找到 comsolbatch.exe。' -ForegroundColor Yellow
-        Write-Host ('  扫描日志: ' + (Join-Path $ScriptDir ('logs\setup_scan_' + (Get-Date -Format 'yyyyMMdd') + '.log')))
+        Write-Host ('  扫描日志: ' + (Join-Path $JobsDir ('setup_scan_' + (Get-Date -Format 'yyyyMMdd') + '.log')))
         Write-Host '  常见原因: COMSOL 装在非常规目录、或桌面快捷方式指向的不是 COMSOL。'
         $p = Read-Host '  粘贴 comsolbatch.exe 完整路径（留空=退出）'
         if ([string]::IsNullOrWhiteSpace($p)) { throw '没找到 comsolbatch.exe' }
@@ -3481,10 +3481,16 @@ try {
     $jobs = @(foreach ($plan in $plans) {
         $m = $plan.model
         $n = $plan.outName
-        $logName = $plan.modelName
-        if ($logName -match '^\d+$') { $logName = 'job-' + $logName }
-        $jobDir = Get-UnusedJobPath $JobsDir $logName '' $reserved
-        $resultDir = Get-UnusedJobPath $outDir $plan.modelName '' $reserved -ReuseEmpty
+        # 日志目录与输出目录使用同一个模型文件夹名；任一侧占用时两侧一起顺延。
+        while ($true) {
+            $resultDir = Get-UnusedJobPath $outDir $plan.modelName '' $reserved -ReuseEmpty
+            $logName = Split-Path -Leaf $resultDir
+            if ($logName -match '^\d+$') { $logName = 'job-' + $logName }
+            $expectedJobDir = Join-Path $JobsDir $logName
+            $jobDir = Get-UnusedJobPath $JobsDir $logName '' $reserved
+            if ($jobDir -eq $expectedJobDir) { break }
+            [void]$reserved.Remove($jobDir)
+        }
         $solvedFile = if ($doSolve) { Get-UnusedJobPath $solvedRoot $n '.mph' $reserved }
         $spec = New-Object System.Collections.Generic.List[string]
         $spec.Add('model='    + $m.FullName)
