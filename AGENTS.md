@@ -22,4 +22,5 @@
 
 - README 只写用途、入门步骤和文档入口。接口细节写入 `docs/API.md`，配方字段写入 `recipes/README.md`。
 - 用户可见的改动同步 `CliVersion`、README 徽章和 `docs/API.md` 版本记录。
-- 核对差异，只提交本次文件。默认推送 GitHub `origin/master`（公共电脑通过 `update.bat` 获取），回读远端提交号，交付版本、提交链接和实测范围。
+- 核对差异，只提交本次文件。默认推送 GitHub `origin/master`，回读远端提交号，交付版本、提交链接和实测范围。
+- 每次更新都需形成离线更新包

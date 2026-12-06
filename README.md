@@ -4,7 +4,7 @@
 
 在远程或公共电脑上批量运行 COMSOL 模型，自动导出数据表、光谱和场图。已有求解结果的模型可以直接导出。关闭窗口后，后台求解仍会继续，重新打开即可查看进度。
 
-[![版本](https://img.shields.io/badge/version-v1.20.1-2AA0B0)](https://github.com/meaning-infinite/comsol-export-cli/releases) · 运行环境：Windows PowerShell 5.1，面向 COMSOL 6.1–6.4（6.2、6.4 已实测导出）。
+[![版本](https://img.shields.io/badge/version-v1.20.2-2AA0B0)](https://github.com/meaning-infinite/comsol-export-cli/releases) · 运行环境：Windows PowerShell 5.1，面向 COMSOL 6.1–6.4（6.2、6.4 已实测导出）。
 
 ## 快速开始
 

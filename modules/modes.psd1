@@ -1,6 +1,6 @@
 ﻿@{
     # 模块：特征频率后处理（每个模态一行数值）
-    # Expr 里可直接写特征频率相关的量，例如 ewfd.freq、abs(ewfd.S11)^2
+    # Expr 里可直接写特征频率相关的量，例如 real(freq)、imag(freq)
     Id       = 'modes'
     Kind     = 'modes'
     Title    = '特征频率数值'

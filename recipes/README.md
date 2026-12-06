@@ -73,7 +73,7 @@ Export = @( @{ Type='spectrum'; Name='spectrum'; Plot='true' } )
 
 ```powershell
 @{ Type='global'; Name='TR'
-   Expr = @('c_const/ewfd.freq','abs(ewfd.S21)^2','abs(ewfd.S11)^2')
+   Expr = @('(c_const/ewfd.freq)/1[nm]','abs(ewfd.S21)^2','abs(ewfd.S11)^2')
    Cols = @('lambda_nm','T','R') }
 ```
 
@@ -110,7 +110,7 @@ Export = @( @{ Type='spectrum'; Name='spectrum'; Plot='true' } )
 ### modes — 特征频率数值
 
 ```powershell
-@{ Type='modes'; Name='modes'; Expr=@('ewfd.freq'); Cols=@('freq'); MaxModes='20' }
+@{ Type='modes'; Name='modes'; Expr=@('ewfd.freq'); Cols=@('freq') }
 ```
 
 `MaxModes` 默认 50，限制整个 modes 块的解数。`mode` 与 `solution_index` 对应，完全相同的简并模保留独立行。
@@ -178,9 +178,19 @@ Use = @( @{ Module='image'; Name='res739'; SolNum='88' } )
 对每个节点的前 MaxModes 个解导出各请求平面，文件名含块名、模态号、平面，多节点时额外含节点序号。缺少任一请求切片时，EXPORT_MANIFEST.md 列出缺件；模型里有多个解节点时文件名带 `_s<j>` 以免互相覆盖。
 要求模型里的特征频率研究已经求解过（驱动跑的是配方的 `Study`，特征频率那一步必须在同一个研究里）。
 
+## 常用配方
+
+| 配方 | 适用解 | CSV 内容 |
+|---|---|---|
+| 01_波长域通用大表 | 受激波长域 | 参数、零阶与总透反射、相位、吸收 |
+| 02_特征频率通用大表 | 复特征频率 | 研究扫描参数、实频率 THz、带符号虚频率 GHz、波长 nm、Q |
+| 03_波长域反向零阶端口 | 端口 2 激励的波长域 | 波长、几何参数、入射角、输入功率、S12 与 S22 的实部和虚部 |
+
+02 默认研究标签 std1，已有特征解选择「只导出」。用 Study 选择目标研究。波长取 c/Re(f)，Q 取 Re(f)/(2|Im(f)|)。虚部为零会产生非有限 Q，默认导出报错。参数列沿用驱动的求值单位。global 块保留简并模及其原始解编号。该表用于频率与 Q 对照，场型需单独导出。
+
 ## 例子
 
-- `ITO-LN-ITO.psd1`：只导透射/反射谱。
+- `01_波长域通用大表.psd1`：导出波长域参数、透反射、相位和吸收。
 - `示例-全导出.psd1`：四种类型各一个块，抄字段用。
 - `示例-模块.psd1`：只用模块调用的写法（推荐从这里抄）。
 - `20261119_候选共振细扫_共振场图导出.psd1`：7 个共振点各调用一次 `image` 模块，一次出 7 组场图（`SolNum` 就是各点在解序列里的序号）。
