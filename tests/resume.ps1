@@ -67,7 +67,7 @@ try {
     $resumed=Start-Controller '-Resume'
     $controllers += $resumed
     $second=Wait-JobState 1 'running' $resumed
-    $message=& powershell -NoProfile -ExecutionPolicy Bypass -File $cli -KillJob (Split-Path -Leaf $second.jobDir)
+    $message=& powershell -NoProfile -ExecutionPolicy Bypass -File $cli -KillJob (Split-Path -Leaf $second.resultDir)
     if ($LASTEXITCODE -ne 0) { throw ('cancel failed '+($message -join ' ')) }
     if (-not $resumed.WaitForExit(180000)) { throw 'resume timeout' }
     $trace=$resumed.StandardOutput.ReadToEnd()
@@ -76,7 +76,7 @@ try {
     if ((Get-FileHash -LiteralPath $launch).Hash -ne $launchHash) { throw 'resumed worker launched twice' }
     foreach ($j in $q) { if (-not [IO.File]::Exists((Join-Path $j.resultDir 'EXPORT_MANIFEST.md'))) { throw 'job manifest missing' } }
     foreach ($j in $q) {
-        if ($j.resultDir -ne (Join-Path (Join-Path $box 'output') $j.id)) { throw 'Unexpected nested model directory' }
+        if ($j.resultDir -ne (Join-Path (Join-Path $box 'output') $j.id) -or $j.jobDir -ne (Join-Path $j.resultDir 'log')) { throw 'Unexpected result or log directory' }
     }
     $success=$true
     Write-Output 'PASS explicit limits queue 3 jobs, resume reattaches, only B is cancelled, each model has its flat handoff'
@@ -85,7 +85,7 @@ try {
     # On a failed assertion keep the evidence and terminate only workers owned by this test queue.
     if ($queuePath -and [IO.File]::Exists($queuePath)) {
         foreach ($j in @(Read-Jobs)) {
-            if ($j.status -eq 'running') { & powershell -NoProfile -ExecutionPolicy Bypass -File $cli -KillJob (Split-Path -Leaf $j.jobDir) | Out-Null }
+            if ($j.status -eq 'running') { & powershell -NoProfile -ExecutionPolicy Bypass -File $cli -KillJob (Split-Path -Leaf $j.resultDir) | Out-Null }
         }
     }
     $env:LOCALAPPDATA=$oldLocal

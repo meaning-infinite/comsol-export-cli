@@ -1,6 +1,6 @@
 ﻿# COMSOL 导出 CLI · API 文档
 
-> 最后更新：2026-12-06 · 对应 v1.20.2 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
+> 最后更新：2026-12-08 · 对应 v1.20.3 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
 > 接口与内部约定的参考手册，随版本持续更新。使用说明见 [README.md](../README.md)，配方写法见 [recipes/README.md](../recipes/README.md)。
 
 ## 1. 分层与调用链
@@ -8,7 +8,7 @@
 ```
 run.bat  →  cli.ps1  →  job.properties  →  ExportDriver.java  →  handler  →  output/<模型名>/
              │                                    │
-             └── queue.json（调度/状态）           └── results/<对应结果文件夹>/{solved,exporting,exported}
+             └── queue.json（调度/状态）           └── output/<模型名>/log/{solved,exporting,exported}
 ```
 
 | 层 | 文件 | 职责 | 不做什么 |
@@ -320,7 +320,7 @@ static void exportFoo(Job j, int i) throws Exception {
 | `model` | 模型绝对路径 |
 | `recipe` | 配方名 |
 | `pid` | 驱动进程号，0 = 未启动 |
-| `jobDir` | 作业目录 `results\<对应结果文件夹>`，与 `output\<对应结果文件夹>` 同名顺延。纯数字模型名在日志目录前加 `job-`，供 `-KillJob` 区分历史序号。旧队列沿用已存路径。安装扫描日志在 `results\setup_scan_<日期>.log`。 |
+| `jobDir` | 作业目录 `output\<对应结果文件夹>\log`。结果文件夹同名顺延；纯数字模型名在作业显示 ID 前加 `job-`，供 `-KillJob` 区分历史序号。旧队列沿用已存路径。安装扫描日志在 `output\log\setup_scan_<日期>.log`。 |
 | `outDir` | 输出目录 |
 | `created` / `started` | ISO 时间 |
 | `status` | `pending` `running` `done` `failed` `killed` `disconnected` |
@@ -411,6 +411,7 @@ static void exportFoo(Job j, int i) throws Exception {
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| v1.20.3 | 2026-12-08 | 修正作业日志目录为 `output/<对应结果文件夹>/log/`；显示与终止仍按模型结果文件夹识别作业。 |
 | v1.20.2 | 2026-12-06 | 发布包纳入特征频率通用大表与反向零阶端口配方，移除旧配方示例；更新配方与模块说明。 |
 | v1.20.1 | 2026-12-06 | 作业日志和状态文件移至 `results/<对应结果文件夹>/`，与输出目录同名；安装扫描日志移至 `results/`。旧队列沿用原路径。 |
 | v1.20.0 | 2026-12-05 | 导出确认新增手动处理器组选项，按实际组号绑定求解及导出，续跑保留选择。 |

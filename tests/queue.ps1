@@ -23,9 +23,23 @@ try {
     $jobDir = Join-Path $JobsDir 'stable_id'
     [IO.Directory]::CreateDirectory($jobDir) | Out-Null
     $job = [pscustomobject]@{id='model';status='pending';jobDir=$jobDir;pid=0;mode='export';phase='export';started=''}
+    $nestedResult = Join-Path $sandbox 'output\A'
+    $nestedJob = [pscustomobject]@{resultDir=$nestedResult; jobDir=(Join-Path $nestedResult 'log')}
+    Assert ((Get-JobName $nestedJob) -eq 'A' -and (Get-JobName $job) -eq 'stable_id') 'nested logs retain model job ID; old queue paths stay readable'
+    $numericResult = Join-Path $sandbox 'output\123'
+    Assert ((Get-JobName ([pscustomobject]@{resultDir=$numericResult; jobDir=(Join-Path $numericResult 'log')})) -eq 'job-123') 'numeric model ID stays distinct from queue index'
     $script:HandoffStates = @{}
     Save-Queue @()
     Assert (@(Get-Queue).Count -eq 0) 'empty queue round-trip'
+    $Root = $sandbox
+    $ScriptDir = $repo
+    $JobsDir = Join-Path $sandbox 'output'
+    $orphanLog = Join-Path (Join-Path $JobsDir 'orphan') 'log'
+    [IO.Directory]::CreateDirectory($orphanLog) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $orphanLog 'job.properties'),'fixture')
+    [IO.File]::WriteAllText((Join-Path $orphanLog 'exported'),'fixture')
+    Assert ((@(Get-JobStates | Where-Object { $_.Name -eq 'orphan' -and $_.State -eq '已导出' })).Count -eq 1) 'nested orphan log remains discoverable'
+    $JobsDir = Join-Path $sandbox 'jobs'
     $ConfigFile = Join-Path $StateDir 'config.psd1'
     [IO.File]::WriteAllText($ConfigFile,"@{ ProgressStyle='3' }",[Text.Encoding]::UTF8)
     Save-Config 'Models' "D:\User's Models"

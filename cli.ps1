@@ -187,7 +187,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.20.2'
+$script:CliVersion = 'v1.20.3'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -822,7 +822,7 @@ $ScriptDir = $PSScriptRoot
 $Root      = Split-Path -Parent $ScriptDir
 $StoreDir  = Join-Path $env:LOCALAPPDATA 'comsol-export'
 $StateDir  = Join-Path $StoreDir 'state'
-$JobsDir = Join-Path $Root 'results'
+$JobsDir = Join-Path $Root 'output'
 $RecipeDir = Join-Path $ScriptDir 'recipes'
 $QueueFile = Join-Path $StateDir 'queue.json'
 $ConfigFile = Join-Path $StateDir 'config.psd1'
@@ -1113,7 +1113,7 @@ function Read-Choice {
 function Write-ScanLog([string]$msg) {
     if (-not $script:ScanLog) {
         try {
-            $d = $JobsDir
+            $d = Join-Path $JobsDir 'log'
             if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
             $script:ScanLog = Join-Path $d ('setup_scan_' + (Get-Date -Format 'yyyyMMdd') + '.log')
         } catch { return }
@@ -1340,7 +1340,7 @@ function Resolve-Comsol {
     if ($all.Count -eq 0) {
         Write-Host ''
         Write-Host '  没找到 comsolbatch.exe。' -ForegroundColor Yellow
-        Write-Host ('  扫描日志: ' + (Join-Path $JobsDir ('setup_scan_' + (Get-Date -Format 'yyyyMMdd') + '.log')))
+        Write-Host ('  扫描日志: ' + (Join-Path (Join-Path $JobsDir 'log') ('setup_scan_' + (Get-Date -Format 'yyyyMMdd') + '.log')))
         Write-Host '  常见原因: COMSOL 装在非常规目录、或桌面快捷方式指向的不是 COMSOL。'
         $p = Read-Host '  粘贴 comsolbatch.exe 完整路径（留空=退出）'
         if ([string]::IsNullOrWhiteSpace($p)) { throw '没找到 comsolbatch.exe' }
@@ -1425,12 +1425,42 @@ function Test-JobAlive($procId, $jobDir, $expectedStart) {
     return (Test-JobCommand $p $jobDir)
 }
 
+function Get-JobName($job) {
+    $dir = [string]$job.jobDir
+    if ($job.resultDir -and $dir -eq (Join-Path ([string]$job.resultDir) 'log')) {
+        $name = Split-Path -Leaf ([string]$job.resultDir)
+        if ($name -match '^\d+$') { return ('job-' + $name) }
+        return $name
+    }
+    return (Split-Path -Leaf $dir)
+}
+
+function Get-JobDirectories($queue) {
+    $dirs = @{}
+    foreach ($job in $queue) {
+        if ($job.jobDir -and [IO.Directory]::Exists([string]$job.jobDir)) {
+            $dirs[[IO.Path]::GetFullPath([string]$job.jobDir)] = $true
+        }
+    }
+    if ([IO.Directory]::Exists($JobsDir)) {
+        foreach ($result in (Get-ChildItem -LiteralPath $JobsDir -Directory)) {
+            $dir = Join-Path $result.FullName 'log'
+            if ([IO.File]::Exists((Join-Path $dir 'job.properties'))) { $dirs[$dir] = $true }
+        }
+    }
+    foreach ($oldRoot in @((Join-Path $Root 'results'), (Join-Path $ScriptDir 'logs'))) {
+        if (-not [IO.Directory]::Exists($oldRoot)) { continue }
+        foreach ($old in (Get-ChildItem -LiteralPath $oldRoot -Directory)) {
+            if ([IO.File]::Exists((Join-Path $old.FullName 'job.properties'))) { $dirs[$old.FullName] = $true }
+        }
+    }
+    return @($dirs.Keys)
+}
+
 function Get-JobStates {
     $res = @()
-    if (-not (Test-Path -LiteralPath $JobsDir)) { return $res }
     $q = @(Get-Queue)
-    foreach ($d in (Get-ChildItem -LiteralPath $JobsDir | Where-Object { $_.PSIsContainer })) {
-        $dir = $d.FullName
+    foreach ($dir in (Get-JobDirectories $q)) {
         $mExported  = Test-Path -LiteralPath (Join-Path $dir 'exported')
         $mSolved    = Test-Path -LiteralPath (Join-Path $dir 'solved')
         $mExporting = Test-Path -LiteralPath (Join-Path $dir 'exporting')
@@ -1446,7 +1476,8 @@ function Get-JobStates {
             if ($mExporting -or $isExportMode) { $state = '导出中'; $color = 'Cyan' } else { $state = '求解中'; $color = 'Yellow' }
         }
         else                 { $state = '断开';   $color = 'Red' }
-        $res += [pscustomobject]@{ Name = $d.Name; Dir = $dir; State = $state; Color = $color; Exported = $mExported; Entry = $entry }
+        $name = if ($entry) { Get-JobName $entry } elseif ((Split-Path -Leaf $dir) -eq 'log' -and (Split-Path -Parent $dir) -ne $JobsDir) { Split-Path -Leaf (Split-Path -Parent $dir) } else { Split-Path -Leaf $dir }
+        $res += [pscustomobject]@{ Name = $name; Dir = $dir; State = $state; Color = $color; Exported = $mExported; Entry = $entry }
     }
     return $res
 }
@@ -2201,7 +2232,7 @@ function Write-JobProgressLog($job, $info) {
     if ($info.StageOnly -or $info.SolveError) { $sig = $info.PhaseLabel + '|' + $info.Detail }
     if ($script:JobLogSig[$job.jobDir] -eq $sig) { return }
     $script:JobLogSig[$job.jobDir] = $sig
-    Write-Host ('  [' + (Split-Path -Leaf $job.jobDir) + '] ' + (Get-PhaseTag $info) + ' ' + (Get-PctText $info) + ' · ' + $info.Detail + ' · 已用 ' + (Format-Elapsed $info.TotalElapsed) + ' · ' + (Format-TimeLine $info))
+    Write-Host ('  [' + (Get-JobName $job) + '] ' + (Get-PhaseTag $info) + ' ' + (Get-PctText $info) + ' · ' + $info.Detail + ' · 已用 ' + (Format-Elapsed $info.TotalElapsed) + ' · ' + (Format-TimeLine $info))
 }
 
 function Show-BatchProgress($jobs) {
@@ -2226,7 +2257,7 @@ function Show-BatchProgress($jobs) {
         if ($job.status -eq 'running') { Write-JobProgressLog $job (Get-ProgressInfo $job) }
         elseif ($script:WatchOnly -and $job.status -ne 'pending' -and $script:JobLogSig[$job.jobDir] -ne $job.status) {
             $label = @{done='已完成'; failed='失败'; killed='已终止'}[[string]$job.status]
-            Write-Host ('  [' + (Split-Path -Leaf $job.jobDir) + '] ' + $label + ' ' + $job.exitcode + ' ' + $job.solveError)
+            Write-Host ('  [' + (Get-JobName $job) + '] ' + $label + ' ' + $job.exitcode + ' ' + $job.solveError)
             $script:JobLogSig[$job.jobDir] = $job.status
         }
     }
@@ -2490,7 +2521,11 @@ function Write-Handoff($q) {
         if ($job.status -in @('failed','killed','done')) {
             $jobPath = [IO.Path]::GetFullPath([string]$job.jobDir)
             $render = [IO.Path]::GetFullPath((Join-Path $jobPath 'render-work'))
-            if ([IO.Path]::GetDirectoryName($jobPath) -eq [IO.Path]::GetFullPath($JobsDir) -and
+            $jobParent = [IO.Path]::GetDirectoryName($jobPath)
+            $safeJob = $job.resultDir -and $jobPath -eq [IO.Path]::GetFullPath((Join-Path ([string]$job.resultDir) 'log'))
+            if (-not $safeJob -and $Root) { $safeJob = $jobParent -eq [IO.Path]::GetFullPath((Join-Path $Root 'results')) }
+            if (-not $safeJob -and $ScriptDir) { $safeJob = $jobParent -eq [IO.Path]::GetFullPath((Join-Path $ScriptDir 'logs')) }
+            if ($safeJob -and
                 [IO.Path]::GetDirectoryName($render) -eq $jobPath -and [IO.Directory]::Exists($render)) {
                 try { Remove-Item -LiteralPath $render -Recurse -Force } catch { Write-Warning ('渲染临时目录待清理 ' + $render) }
             }
@@ -2504,7 +2539,7 @@ function Write-Handoff($q) {
         }
         if ($job.status -in @('failed','killed') -and -not [IO.File]::Exists($manifest)) {
             [IO.Directory]::CreateDirectory($dir) | Out-Null
-            $lines = @('# Export manifest', '', ('- 状态 ' + $job.status), ('- 作业 ' + (Split-Path -Leaf $job.jobDir)),
+            $lines = @('# Export manifest', '', ('- 状态 ' + $job.status), ('- 作业 ' + (Get-JobName $job)),
                        ('- 模型 ' + $job.model), ('- 配方 ' + $job.recipe), ('- 阶段 ' + $job.phase),
                        ('- 退出原因 ' + $job.exitcode), ('- 诊断目录 ' + $job.jobDir))
             if ($null -ne $job.solveExitCode) { $lines += '- comsolbatch 退出码 ' + $job.solveExitCode }
@@ -2696,7 +2731,7 @@ function Invoke-KillMenu {
     }
     $items = @()
     for ($j = 0; $j -lt $run.Count; $j++) {
-        $items += ((Split-Path -Leaf $run[$j].jobDir) + '   PID ' + $run[$j].pid)
+        $items += ((Get-JobName $run[$j]) + '   PID ' + $run[$j].pid)
     }
     $picks = @(Read-Menu '选择要终止的作业' $items 1 -Multi -Quiet | Select-Object -Unique)
     if (-not $picks.Count) { Write-Host '  已取消。'; return }
@@ -2713,7 +2748,7 @@ function Invoke-KillMenu {
     try {
         $activeDirs = @(Get-Queue | Where-Object { $_.status -eq 'running' } | ForEach-Object { $_.jobDir })
         foreach ($dir in $selectedDirs) {
-            $name = Split-Path -Leaf $dir
+            $name = Get-JobName ($run | Where-Object { $_.jobDir -eq $dir } | Select-Object -First 1)
             if ($activeDirs -notcontains $dir -or [IO.File]::Exists((Join-Path $dir 'exported'))) {
                 Write-Host ('  已跳过 ' + $name + '（作业已结束）')
                 continue
@@ -2789,7 +2824,7 @@ function Watch-Queue {
     try {
         $initial = @(Get-Queue | Where-Object { $_.status -in @('running','pending') })
         if (-not $initial.Count) { Write-Host '  没有运行或待办作业。'; return }
-        $dirs = @($initial | ForEach-Object { Write-Host ('  ' + (Split-Path -Leaf $_.jobDir) + '  ' + $_.status); $_.jobDir })
+        $dirs = @($initial | ForEach-Object { Write-Host ('  ' + (Get-JobName $_) + '  ' + $_.status); $_.jobDir })
         while ($true) {
             $jobs = @(Get-Queue | Where-Object { $dirs -contains $_.jobDir })
             if (-not $jobs.Count) { break }
@@ -2893,7 +2928,7 @@ function Invoke-Scheduler($submitted) {
                             if ($job.status -ne 'killed' -and $job.cancelMessage -ne $message) {
                                 if (-not $panels -and $sessionIds -contains $job.jobDir) {
                                     Clear-LiveBox
-                                    Write-Host ('  ' + (Split-Path -Leaf $job.jobDir) + '  ' + $message) -ForegroundColor Yellow
+                                    Write-Host ('  ' + (Get-JobName $job) + '  ' + $message) -ForegroundColor Yellow
                                 }
                                 Set-JobProp $job 'cancelMessage' $message
                             }
@@ -2932,7 +2967,7 @@ function Invoke-Scheduler($submitted) {
                                         $durTxt = ''
                                         $ss = Parse-DateOrNull (Get-JobProp $job 'solveStarted')
                                         if ($ss) { $durTxt = '  用时 ' + (Format-Elapsed ((Get-Date) - $ss).TotalSeconds) }
-                                        Write-Host ('  [求解完成] ' + (Split-Path -Leaf $job.jobDir) + $durTxt + '，开始导出…') -ForegroundColor Green
+                                        Write-Host ('  [求解完成] ' + (Get-JobName $job) + $durTxt + '，开始导出…') -ForegroundColor Green
                                     }
                                     Start-ExportPhase $job
                                     Save-Queue $q
@@ -3003,7 +3038,7 @@ function Invoke-Scheduler($submitted) {
                 if (-not $panels -and -not $reported.ContainsKey($finished.jobDir)) {
                     Clear-LiveBox
                     $label = @{ done='导出完成'; failed='失败'; killed='已终止' }[[string]$finished.status]
-                    Write-Host ('  [' + $label + '] ' + (Split-Path -Leaf $finished.jobDir))
+                    Write-Host ('  [' + $label + '] ' + (Get-JobName $finished))
                     $reported[$finished.jobDir] = $true
                 }
             }
@@ -3022,7 +3057,7 @@ function Invoke-Scheduler($submitted) {
                         $Host.UI.RawUI.WindowTitle = ('COMSOL · 运行 ' + $cur.Count + ' · 已结束 ' + $fin.Count + '/' + $total)
                     } elseif ($cur.Count -gt 0) {
                         $dT = Get-JobDisplay $cur[0]
-                        $Host.UI.RawUI.WindowTitle = ('【' + (Get-PhaseTag $dT) + ' ' + (Get-PctText $dT).Trim() + '】' + (Split-Path -Leaf $cur[0].jobDir) + ' - COMSOL 导出')
+                        $Host.UI.RawUI.WindowTitle = ('【' + (Get-PhaseTag $dT) + ' ' + (Get-PctText $dT).Trim() + '】' + (Get-JobName $cur[0]) + ' - COMSOL 导出')
                     } else {
                         $Host.UI.RawUI.WindowTitle = ('【调度中 ' + $fin.Count + '/' + [math]::Max(1, $total) + '】COMSOL 导出')
                     }
@@ -3046,7 +3081,7 @@ function Invoke-Scheduler($submitted) {
         $q = @(Get-Queue)
         $mine = @($q | Where-Object { $sessionIds -contains $_.jobDir })
         foreach ($job in $mine) {
-            $leaf = Split-Path -Leaf $job.jobDir
+            $leaf = Get-JobName $job
             if ($job.status -eq 'done') {
                 $dur = ''
                 if ($job.duration) { $dur = '  用时 ' + (Format-Elapsed $job.duration) }
@@ -3400,11 +3435,11 @@ if ($KillJob) {
             if ($index -lt 1 -or $index -gt $q.Count) { throw '队列历史序号超出范围' }
             $target = $q[$index-1]
         } else {
-            $matchesById = @($q | Where-Object { (Split-Path -Leaf $_.jobDir) -eq $KillJob })
+            $matchesById = @($q | Where-Object { (Get-JobName $_) -eq $KillJob })
             if ($matchesById.Count -ne 1) { throw ('作业 ID 不存在或不唯一：' + $KillJob) }
             $target = $matchesById[0]
         }
-        Write-Host ('  目标: ' + (Split-Path -Leaf $target.jobDir) + '   PID ' + $target.pid) -ForegroundColor Yellow
+        Write-Host ('  目标: ' + (Get-JobName $target) + '   PID ' + $target.pid) -ForegroundColor Yellow
         if ($target.status -ne 'running' -or (Test-Path -LiteralPath (Join-Path $target.jobDir 'exported'))) {
             Write-Host '  目标当前没有可终止的计算。'; exit 0
         }
@@ -3427,12 +3462,11 @@ if ($KillJob) {
 }
 
 if ($Diag) {
-    $cands = @(Get-ChildItem -LiteralPath $JobsDir -ErrorAction SilentlyContinue |
-               Where-Object { $_.PSIsContainer -and (Test-Path -LiteralPath (Join-Path $_.FullName 'job.properties')) } |
+    $cands = @(Get-JobDirectories @(Get-Queue) | ForEach-Object { Get-Item -LiteralPath $_ } |
                Sort-Object LastWriteTime -Descending)
     if ($cands.Count -eq 0) { Write-Host ('  没有可调试的作业: ' + $JobsDir) -ForegroundColor Yellow; exit 1 }
     $jd = $cands[0].FullName
-    Write-Host ('  调试运行: ' + (Split-Path $jd -Leaf)) -ForegroundColor Cyan
+    Write-Host ('  调试运行: ' + $(if ((Split-Path -Leaf $jd) -eq 'log') { Split-Path -Leaf (Split-Path -Parent $jd) } else { Split-Path -Leaf $jd })) -ForegroundColor Cyan
     Write-Host ('  java   : ' + $javaExe)
     Write-Host ('  直接输出到本窗口，崩溃信息会留在屏幕上') -ForegroundColor DarkGray
     $cpD = (Join-Path $comsolRoot 'plugins\*') + ';' + $driverDir
@@ -3481,16 +3515,8 @@ try {
     $jobs = @(foreach ($plan in $plans) {
         $m = $plan.model
         $n = $plan.outName
-        # 日志目录与输出目录使用同一个模型文件夹名；任一侧占用时两侧一起顺延。
-        while ($true) {
-            $resultDir = Get-UnusedJobPath $outDir $plan.modelName '' $reserved -ReuseEmpty
-            $logName = Split-Path -Leaf $resultDir
-            if ($logName -match '^\d+$') { $logName = 'job-' + $logName }
-            $expectedJobDir = Join-Path $JobsDir $logName
-            $jobDir = Get-UnusedJobPath $JobsDir $logName '' $reserved
-            if ($jobDir -eq $expectedJobDir) { break }
-            [void]$reserved.Remove($jobDir)
-        }
+        $resultDir = Get-UnusedJobPath $outDir $plan.modelName '' $reserved -ReuseEmpty
+        $jobDir = Join-Path $resultDir 'log'
         $solvedFile = if ($doSolve) { Get-UnusedJobPath $solvedRoot $n '.mph' $reserved }
         $spec = New-Object System.Collections.Generic.List[string]
         $spec.Add('model='    + $m.FullName)

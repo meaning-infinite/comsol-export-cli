@@ -140,7 +140,7 @@ class Worker {
     $a.Proc.Kill(); $a.Proc.WaitForExit()
     $resume = Start-Controller ('-ComsolPath "' + $batch + '" -Resume')
     $controllers += $resume
-    $stop = Start-Controller ('-KillJob "' + (Split-Path -Leaf $jb.jobDir) + '"')
+    $stop = Start-Controller ('-KillJob "' + (Split-Path -Leaf $jb.resultDir) + '"')
     $controllers += $stop
     Wait-ExitCode $stop 0
     Wait-ExitCode $b 4
@@ -202,7 +202,7 @@ class Worker {
             if ($spec -notcontains $line) { throw ('Missing recipe setting ' + $line) }
         }
         if ($j.resultDir -ne (Join-Path $output $j.id) -or
-            $j.jobDir -ne (Join-Path (Join-Path $box 'results') $j.id) -or
+            $j.jobDir -ne (Join-Path $j.resultDir 'log') -or
             $j.solvedFile -ne (Join-Path $models ('solved\'+$j.id+'.mph'))) {
             throw 'Unexpected result, log, or solved model name'
         }
@@ -247,10 +247,10 @@ class Worker {
     if ($exports.Count -ne 2) { throw 'Expected two saved models' }
     foreach ($folder in $friendly,($friendly+' (2)')) {
         $dest=Join-Path $output $folder
-        $logs=Join-Path (Join-Path $box 'results') $folder
+        $logs=Join-Path $dest 'log'
         if (-not [IO.File]::Exists((Join-Path $dest ($friendly+'.csv'))) -or
             -not [IO.File]::Exists((Join-Path $logs 'job.properties')) -or
-            @(Get-ChildItem -LiteralPath $dest -Directory).Count) { throw 'Legacy IDs or mismatched result and log folders' }
+            @((Get-ChildItem -LiteralPath $dest -Directory) | Where-Object { $_.Name -ne 'log' }).Count) { throw 'Legacy IDs or mismatched result and log folders' }
     }
     Write-Output 'PASS two legacy solved inputs with the same readable name export without IDs or overwriting each other'
     $success = $true
