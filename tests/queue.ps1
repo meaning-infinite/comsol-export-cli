@@ -132,7 +132,20 @@ try {
     [IO.File]::WriteAllText((Join-Path $jobDir 'solve.log'),'Current progress: 4 % - active')
     $script:SolveKinds=@{}
     $eigenInfo=Get-ProgressInfo $eigenJob
-    Assert ($eigenInfo.StageOnly -and $eigenInfo.Eta -lt 0) 'eigen stages do not generate an artificial ETA'
+    Assert (-not $eigenInfo.StageOnly -and $eigenInfo.Pct -eq 4 -and $eigenInfo.NoEta -and
+        $eigenInfo.Eta -lt 0 -and (Format-TimeLine $eigenInfo) -eq '剩余时间不可估') 'eigen uses native cumulative percentage without an ETA'
+    & {
+        function Get-JobDisplay($job) { return $job.info }
+        $a = [pscustomobject]@{status='running';info=@{Pct=42;PhaseNo=1;PhaseAll=2}}
+        $b = [pscustomobject]@{status='running';info=@{Pct=60;PhaseNo=2;PhaseAll=2}}
+        Assert ((Get-WindowProgressTitle @($a)) -ceq '42%') 'single solve title contains only its percentage'
+        $a.info.Pct = 68
+        Assert ((Get-WindowProgressTitle @($a)) -ceq '68%') 'single export title contains only its percentage'
+        $a.info.Pct = 40
+        Assert ((Get-WindowProgressTitle @($a,$b)) -ceq '50%') 'multi-job title uses cumulative percentage'
+        $a.status = 'done'; $b.status = 'pending'
+        Assert ((Get-WindowProgressTitle @($a,$b)) -ceq '50%') 'pending and completed jobs keep a numeric-only title'
+    }
 
     $sweep = [pscustomobject]@{jobDir=$jobDir; phase='solve'; mode='solve'; solveKind='sweep'; started=''}
     $script:SolveMessages=@{}

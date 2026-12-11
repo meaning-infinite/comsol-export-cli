@@ -187,7 +187,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.20.4'
+$script:CliVersion = 'v1.20.5'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -1892,6 +1892,7 @@ function Get-ProgressInfo($job) {
     $solDone = -1; $solTotal = -1
     $exportDone = -1.0; $exportTotal = 0.0
     $stageOnly = $false
+    $noEta = $false
     $solveError = ''
     $phaseLabel = '导出'
     if ($phase -eq 'solve') {
@@ -1911,7 +1912,9 @@ function Get-ProgressInfo($job) {
         $kind = $script:SolveKinds[$key]
         $phaseLabel = '求解'
         if ($kind -eq 'eigen') { $phaseLabel = '特征求解' }
-        $stageOnly = $kind -ne 'sweep'
+        # COMSOL's cumulative percentage already includes every parameter combination.
+        $stageOnly = $kind -notin @('sweep','eigen')
+        $noEta = $kind -eq 'eigen'
         if (-not $stageOnly) { $pct = $s.Pct }
         if ($stageOnly -and $s.Stage) { $stageName = $s.Stage }
         if ($s.Running) { $detail = $stageName } elseif ($s.Opened) { $detail = '打开模型（大模型要几分钟）' } else { $detail = '启动 comsolbatch' }
@@ -1966,7 +1969,7 @@ function Get-ProgressInfo($job) {
         }
     }
 
-    if ($stageOnly -or $solveError) { $eta = -1 }
+    if ($stageOnly -or $noEta -or $solveError) { $eta = -1 }
     elseif ($phase -eq 'solve') { $eta = Get-RecentEta $job 'solve' $pct 100 $now $phaseStart }
     else { $eta = Get-RecentEta $job 'export-blocks' $exportDone $exportTotal $now $phaseStart }
 
@@ -1981,6 +1984,7 @@ function Get-ProgressInfo($job) {
         PhaseLabel = $phaseLabel
         SolveError = $solveError
         StageOnly = $stageOnly
+        NoEta = $noEta
         PhaseNo = $phaseNo
         PhaseAll = $phaseAll
         Pct = $pct
@@ -2003,7 +2007,7 @@ function Get-ProgressInfo($job) {
 function Format-TimeLine($info) {
     # 只留剩余时间：已用/总时长由调用方各写一次，不再重复
     if ($info.SolveError) { return '等待求解进程退出' }
-    if ($info.StageOnly) { return '剩余时间不可估' }
+    if ($info.StageOnly -or $info.NoEta) { return '剩余时间不可估' }
     if ($info.Phase -eq 'export') { return ('导出剩 ' + (Format-Eta $info.Eta)) }
     return ('求解剩 ' + (Format-Eta $info.Eta))
 }
@@ -2801,6 +2805,25 @@ function Get-JobDisplay($job) {
     return (Get-ProgressInfo $job)
 }
 
+function Get-WindowProgressTitle($jobs) {
+    if (-not $jobs.Count) { return '0%' }
+    if ($jobs.Count -eq 1) {
+        if ($jobs[0].status -in @('done','failed','killed')) { return '100%' }
+        if ($jobs[0].status -ne 'running') { return '0%' }
+        $info = Get-JobDisplay $jobs[0]
+        return ('{0}%' -f [math]::Max(0,[int]$info.Pct))
+    }
+    $sum = 0.0
+    foreach ($job in $jobs) {
+        if ($job.status -in @('done','failed','killed')) { $sum += 1.0; continue }
+        if ($job.status -ne 'running') { continue }
+        $info = Get-JobDisplay $job
+        $fraction = [math]::Max(0.0,[math]::Min(1.0,([double]$info.Pct / 100.0)))
+        $sum += ([math]::Max(1,[int]$info.PhaseNo) - 1 + $fraction) / [math]::Max(1,[int]$info.PhaseAll)
+    }
+    return ('{0}%' -f [int][math]::Floor(100.0 * $sum / $jobs.Count))
+}
+
 function Format-Elapsed($ts) {
     $t = [timespan]::FromSeconds([math]::Max(0, [double]$ts))
     return ('{0:00}:{1:00}:{2:00}' -f [int][math]::Floor($t.TotalHours), $t.Minutes, $t.Seconds)
@@ -3070,14 +3093,7 @@ function Invoke-Scheduler($submitted) {
 
             if ($i % 10 -eq 0) {
                 try {
-                    if ($total -gt 1) {
-                        $Host.UI.RawUI.WindowTitle = ('COMSOL · 运行 ' + $cur.Count + ' · 已结束 ' + $fin.Count + '/' + $total)
-                    } elseif ($cur.Count -gt 0) {
-                        $dT = Get-JobDisplay $cur[0]
-                        $Host.UI.RawUI.WindowTitle = ('【' + (Get-PhaseTag $dT) + ' ' + (Get-PctText $dT).Trim() + '】' + (Get-JobName $cur[0]) + ' - COMSOL 导出')
-                    } else {
-                        $Host.UI.RawUI.WindowTitle = ('【调度中 ' + $fin.Count + '/' + [math]::Max(1, $total) + '】COMSOL 导出')
-                    }
+                    $Host.UI.RawUI.WindowTitle = Get-WindowProgressTitle $mine
                 } catch { }
             }
 
