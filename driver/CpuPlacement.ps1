@@ -21,6 +21,14 @@ function Select-CpuGroup($groups, [int]$cores, $recent) {
         [pscustomobject]@{ Group=$g; Size=$g.Count; Free=$free; Rate=$free / $g.Count; Remaining=$remaining; Id=$g.Id }
     })
     if (-not $choices.Count) { return }
+    $largeIdle = @($choices | Where-Object { $_.Size -ge 64 -and $_.Rate -gt 0.20 })
+    $smallIdle = @($choices | Where-Object { $_.Size -lt 64 -and $_.Rate -gt 0.20 })
+    if ($largeIdle.Count) { $choices = $largeIdle }
+    elseif ($smallIdle.Count) { $choices = $smallIdle }
+    else {
+        $choices = @($choices | Where-Object { $_.Size -ge 64 })
+        if (-not $choices.Count) { return }
+    }
     # A fully reserved group is a last resort until its new worker shows up in the usage sample.
     $available = @($choices | Where-Object { $_.Remaining -gt 0 })
     if ($available.Count) { $choices = $available }
@@ -32,7 +40,21 @@ function Select-CpuGroup($groups, [int]$cores, $recent) {
     return ($near | Sort-Object $bySize,$byFree,Id | Select-Object -First 1).Group
 }
 
-function Read-RequestedCpuGroup([int]$cores) {
+function Get-InitialCpuAssignments($groups, [int]$cores, [int]$count) {
+    $eligible = @($groups | Where-Object { $_.Count -ge $cores -and $_.Count -ge 64 -and ($_.Idle / $_.Count) -gt 0.20 })
+    if (-not $eligible.Count) {
+        $eligible = @($groups | Where-Object { $_.Count -ge $cores -and $_.Count -lt 64 -and ($_.Idle / $_.Count) -gt 0.20 })
+    }
+    if (-not $eligible.Count) {
+        # All groups are busy: use only full 64-processor groups.
+        $eligible = @($groups | Where-Object { $_.Count -ge [math]::Max(64,$cores) })
+    }
+    if (-not $eligible.Count) { throw '没有符合条件的 CPU 组：全忙时需要至少 64 个逻辑处理器。' }
+    $ranked = @($eligible | Sort-Object @{Expression='Idle';Descending=$true},@{Expression='Count';Descending=$true},Id)
+    return @(for ($i = 0; $i -lt $count; $i++) { [int]$ranked[$i % $ranked.Count].Id })
+}
+
+function Read-RequestedCpuGroup([int]$cores, [string]$title = '选择本批作业的处理器组（选定即启动）') {
     Initialize-CpuGroups
     $hasLoad = $true
     try { $topology = [ComsolCli.CpuGroups]::Sample() }
@@ -47,7 +69,7 @@ function Read-RequestedCpuGroup([int]$cores) {
         if ($hasLoad) { $label += ' · 空闲 {0:P0}' -f ($_.Idle / $_.Count) }
         $label
     }) + '取消本次作业'
-    $pick = Read-Menu '选择本批作业的处理器组（选定即启动）' $items $items.Count -Quiet
+    $pick = Read-Menu $title $items $items.Count -Quiet
     if ($pick -gt 0 -and $pick -le $groups.Count) { return [int]$groups[$pick - 1].Id }
 }
 
@@ -61,7 +83,8 @@ function Start-CpuWorker($job, $start, [string]$log, $active) {
             $group = [ComsolCli.CpuGroups]::Topology() | Where-Object { $_.Id -eq $job.requestedCpuGroup }
             if ($null -eq $group) { throw '该组在当前电脑上不可用' }
             if ($group.Count -lt $job.cores) { throw ('该组不足 {0} 核' -f $job.cores) }
-            $label = 'G{0} · 手动指定 · {1} 逻辑处理器' -f $group.Id,$group.Count
+            $source = if ($job.cpuMode -in @('initial-auto','batch-auto','stagger-auto')) { '自动指定' } else { '手动指定' }
+            $label = 'G{0} · {1} · {2} 逻辑处理器' -f $group.Id,$source,$group.Count
         } elseif ([ComsolCli.CpuGroups]::GetActiveProcessorGroupCount() -eq 1) {
             $label = 'G0 · 单组'
         } else {
@@ -75,7 +98,10 @@ function Start-CpuWorker($job, $start, [string]$log, $active) {
                 $recent[$id] += $amount
             }
             $group = Select-CpuGroup $groups $job.cores $recent
-            if ($null -eq $group) { $label = '系统调度 · 请求核数超过单组容量' }
+            if ($null -eq $group) {
+                if ($job.cpuMode -eq 'stagger-auto') { throw '没有符合规则的 CPU 组可供下一个作业使用' }
+                $label = '系统调度 · 请求核数超过单组容量'
+            }
             else {
                 $label = 'G{0} · {1} 逻辑处理器 · 启动前空闲 {2:P0}' -f $group.Id,$group.Count,($group.Idle/$group.Count)
             }
@@ -86,16 +112,21 @@ function Start-CpuWorker($job, $start, [string]$log, $active) {
         }
     } catch {
         $detail = $_.Exception.GetBaseException().Message
-        if ($null -ne $job.requestedCpuGroup) {
+        if ($null -ne $job.requestedCpuGroup -or $job.cpuMode -eq 'stagger-auto') {
             Set-JobProp $job 'cpuPlacement' $null
             Set-JobProp $job 'cpuGroup' $null
-            $message = '无法在指定的 G{0} 启动：{1}' -f $job.requestedCpuGroup,$detail
+            $message = if ($null -ne $job.requestedCpuGroup) {
+                '无法在指定的 G{0} 启动：{1}' -f $job.requestedCpuGroup,$detail
+            } else { $detail }
             Set-JobProp $job 'cpuPlacementError' $message
             throw $message
         }
         $label = '系统调度 · 自动选组失败'
     }
     if (-not $worker) { $worker = Start-Process @start }
+    if ($job.cpuMode -eq 'stagger-auto' -and $group -and -not $detail) {
+        Set-JobProp $job 'requestedCpuGroup' ([int]$group.Id)
+    }
     Set-JobProp $job 'cpuPlacement' $label
     $id = if ($group -and -not $detail) { [int]$group.Id }
     Set-JobProp $job 'cpuGroup' $id

@@ -280,6 +280,24 @@ try {
     Assert (([IO.File]::ReadAllText((Join-Path $legacyBatch 'EXPORT_MANIFEST.md'))) -match 'old_job/EXPORT_MANIFEST.md' -and
             [IO.File]::Exists((Join-Path $legacyDir 'EXPORT_MANIFEST.md'))) 'legacy queue still publishes its recorded batch and model manifests'
 
+    $prior = [pscustomobject]@{cpuBatchId='batch';cpuOrder=0;status='pending';phase='export';jobDir=$jobDir;cpuReadyUtc=''}
+    $next = [pscustomobject]@{cpuMode='stagger-auto';cpuBatchId='batch';cpuOrder=1}
+    Assert (-not (Test-StaggeredCpuReady $next @($prior))) 'staggered launch waits for previous pending job'
+    $prior.status = 'running'
+    Assert (-not (Test-StaggeredCpuReady $next @($prior))) 'staggered launch waits for model load'
+    [IO.File]::WriteAllText((Join-Path $jobDir 'exporting'),'ok')
+    Assert (-not (Test-StaggeredCpuReady $next @($prior)) -and $prior.cpuReadyUtc) 'export load marker starts the 15-second delay'
+    $prior.cpuReadyUtc = [datetime]::UtcNow.AddSeconds(-16).ToString('o')
+    Assert (Test-StaggeredCpuReady $next @($prior)) 'staggered launch resumes after the delay'
+    [IO.File]::Delete((Join-Path $jobDir 'exporting'))
+    $prior.phase = 'solve'; $prior.cpuReadyUtc = ''
+    & {
+        function Get-SolveLogState($job) { return @{Running=$true} }
+        Assert (-not (Test-StaggeredCpuReady $next @($prior)) -and $prior.cpuReadyUtc) 'solve running marker starts the delay'
+    }
+    $prior.status = 'failed'; $prior.cpuReadyUtc = ''
+    Assert (Test-StaggeredCpuReady $next @($prior)) 'a failed previous job does not stall the batch'
+
     & {
         $panelWidth = 76
         function Get-BoxWidth { $panelWidth }

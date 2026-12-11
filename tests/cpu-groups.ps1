@@ -52,13 +52,31 @@ Assert-Selection @(0,0,0) 0
 Assert-Selection @(25,25,25) 0
 Assert-Selection @(0,5,1) 2
 Assert-Selection @(0,5,0) 0
-Assert-Selection @(0,5.1,0) 1
-Assert-Selection @(20,40,0) 0
+Assert-Selection @(0,5.1,0) 0
+Assert-Selection @(0,21,0) 1
+Assert-Selection @(20,40,0) 1
 Assert-Selection @(1,99,2) 1
 Assert-Selection @(1,99,2) 2 32
-Assert-Selection @(0,2,0) 1 0 @{0=64;2=64}
+Assert-Selection @(0,2,0) 0 0 @{0=64;2=64}
 Assert-Selection @(100,100,100) -1 65
-Write-Output 'PASS group ranking: screenshot, near-saturation, ties, 5-point boundary, reservations and requested cores'
+Write-Output 'PASS group ranking: large groups first, small group only when it alone is idle, ties and requested cores'
+
+$sizes = @(64,64,64)
+function Check-Initial([double[]]$idlePercent, [int[]]$expected, [int]$cores = 0) {
+    $groups = @(for ($i = 0; $i -lt $sizes.Count; $i++) {
+        [pscustomobject]@{Id=$i;Count=$sizes[$i];Idle=$sizes[$i] * $idlePercent[$i] / 100.0}
+    })
+    $actual = @(Get-InitialCpuAssignments $groups $cores $expected.Count)
+    if (($actual -join ',') -ne ($expected -join ',')) { throw "Initial plan $idlePercent yielded $actual, expected $expected" }
+}
+Check-Initial @(90,85,5) @(0,1,0,1)
+Check-Initial @(90,5,85) @(0,2,0,2)
+Check-Initial @(5,5,90) @(2,2,2)
+$sizes = @(64,24,64)
+Check-Initial @(5,90,5) @(1,1)
+Check-Initial @(5,90,5) @(0,2) 32
+Check-Initial @(5,5,4) @(0,2,0)
+Write-Output 'PASS A/B/C initial placement, shared idle groups, sole idle small group and all-busy 64-processor fallback'
 
 # A real recorder launches a deliberately stalled child. The other phase must finish
 # and closing the first attempt's job must release its entire process tree.

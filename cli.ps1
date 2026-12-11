@@ -187,7 +187,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.20.3'
+$script:CliVersion = 'v1.20.4'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -2878,6 +2878,22 @@ function Restore-JobWorker($job, [switch]$OnlyTransition) {
     $job.status = 'running'
 }
 
+function Test-StaggeredCpuReady($job, $queue) {
+    if ($job.cpuMode -ne 'stagger-auto' -or [int]$job.cpuOrder -le 0) { return $true }
+    $previous = @($queue | Where-Object { $_.cpuBatchId -eq $job.cpuBatchId -and [int]$_.cpuOrder -eq ([int]$job.cpuOrder - 1) })
+    if ($previous.Count -ne 1) { return $true }
+    $prior = $previous[0]
+    if ($prior.status -in @('done','failed','killed')) { return $true }
+    if ($prior.status -ne 'running') { return $false }
+    if (-not $prior.cpuReadyUtc) {
+        $ready = if ($prior.phase -eq 'solve') { (Get-SolveLogState $prior).Running }
+                 else { [IO.File]::Exists((Join-Path $prior.jobDir 'exporting')) }
+        if ($ready) { Set-JobProp $prior 'cpuReadyUtc' ([datetime]::UtcNow.ToString('o')) }
+    }
+    if (-not $prior.cpuReadyUtc) { return $false }
+    return [datetime]::UtcNow -ge ([datetimeoffset]::Parse([string]$prior.cpuReadyUtc)).UtcDateTime.AddSeconds(15)
+}
+
 function Invoke-Scheduler($submitted) {
     $script:LiveSig = ''
     $script:LiveCount = 0
@@ -3010,6 +3026,7 @@ function Invoke-Scheduler($submitted) {
                     }
                 }
                 foreach ($job in $waiting) {
+                    if (-not (Test-StaggeredCpuReady $job $q)) { continue }
                     if ($job.cores -gt 0 -and $reservedCpu + $job.cores -gt $cpu) { continue }
                     if ($job.heapMB -gt 0) {
                         $capacity = Get-MemoryPool $occupied $pool
@@ -3378,11 +3395,45 @@ if (-not ($Resume -or $KillJob -or $Diag)) {
 
     Write-Host ''
     if ($selection.Count -gt 1) { Write-Host ('  所选配方（每个模型） ' + $recipeLabel) }
-    $requestedCpuGroup = $null
+    $cpuMode = ''
     if (-not $DryRun) {
-        $choice = Read-Menu ('开始导出？共 ' + $plans.Count + ' 个作业') @('是（自动选组）','否','手动指定处理器组') 1 -Quiet
-        if ($choice -eq 3) { $requestedCpuGroup = Read-RequestedCpuGroup $Cores }
-        if ($choice -ne 1 -and $null -eq $requestedCpuGroup) { Write-Host '  已取消。' -ForegroundColor Yellow; exit 0 }
+        if ($plans.Count -eq 1) {
+            $choice = Read-Menu '执行？共 1 个作业' @('自动指定 CPU 组','手动指定 CPU 组','取消执行') 1 -Quiet
+            if ($choice -eq 1) { $cpuMode = 'legacy-auto' }
+            elseif ($choice -eq 2) { $cpuMode = 'batch-manual' }
+        } else {
+            $items = @('自动指定空闲 CPU 组','全体自动指定 CPU 组（单组）',
+                       '全体手动指定 CPU 组（单组）','逐个自动指定 CPU 组（允许多组）',
+                       '逐个手动指定 CPU 组（允许多组）','取消执行')
+            $choice = Read-Menu ('执行？共 ' + $plans.Count + ' 个作业') $items 1 -Quiet
+            $cpuMode = @{1='initial-auto';2='batch-auto';3='batch-manual';4='stagger-auto';5='stagger-manual'}[[int]$choice]
+        }
+        if (-not $cpuMode) { Write-Host '  已取消。' -ForegroundColor Yellow; exit 0 }
+        if ($cpuMode -in @('initial-auto','batch-auto')) {
+            Initialize-CpuGroups
+            $groups = @([ComsolCli.CpuGroups]::Sample())
+            if ($cpuMode -eq 'initial-auto') {
+                $assigned = @(Get-InitialCpuAssignments $groups $Cores $plans.Count)
+            } else {
+                $group = Select-CpuGroup $groups $Cores @{}
+                if (-not $group) { throw '没有能容纳请求核数的 CPU 组。' }
+                $assigned = @(for ($i = 0; $i -lt $plans.Count; $i++) { [int]$group.Id })
+            }
+            for ($i = 0; $i -lt $plans.Count; $i++) { Set-JobProp $plans[$i] 'cpuGroup' $assigned[$i] }
+        }
+        if ($cpuMode -eq 'batch-manual') {
+            $group = Read-RequestedCpuGroup $Cores
+            if ($null -eq $group) { Write-Host '  已取消。' -ForegroundColor Yellow; exit 0 }
+            foreach ($plan in $plans) { Set-JobProp $plan 'cpuGroup' $group }
+        }
+        if ($cpuMode -eq 'stagger-manual') {
+            for ($i = 0; $i -lt $plans.Count; $i++) {
+                $title = '作业 {0}/{1} · {2}：选择 CPU 组' -f ($i + 1),$plans.Count,$plans[$i].modelName
+                $group = Read-RequestedCpuGroup $Cores $title
+                if ($null -eq $group) { Write-Host '  已取消。' -ForegroundColor Yellow; exit 0 }
+                Set-JobProp $plans[$i] 'cpuGroup' $group
+            }
+        }
     }
     $moduleDefs = @{}
     $blockCount = 0
@@ -3512,6 +3563,8 @@ try {
         }
     }
     if ($heapMB -gt 0 -and $heapMB -gt (Get-MemoryPool $active (Get-AvailableHeapPool))) { throw '请求的 Java 堆超出可用内存预算' }
+    $cpuBatchId = [guid]::NewGuid().ToString('N')
+    $cpuOrder = 0
     $jobs = @(foreach ($plan in $plans) {
         $m = $plan.model
         $n = $plan.outName
@@ -3565,10 +3618,12 @@ try {
         [pscustomobject]@{
             id = $n; model = $m.FullName; displayName = $plan.modelName; recipe = $recipeLabel; comsolBatch = $comsolBatch; driverDir = $driverDir
             pid = 0; jobDir = $jobDir; outDir = $outDir; resultDir = $resultDir; solvedFile = $solvedFile
-            cores = $Cores; heapMB = $heapMB; requestedCpuGroup = $requestedCpuGroup
+            cores = $Cores; heapMB = $heapMB; requestedCpuGroup = $plan.cpuGroup
+            cpuMode = $cpuMode; cpuBatchId = $cpuBatchId; cpuOrder = $cpuOrder
             created = (Get-Date).ToString('o'); started = ''
             status = 'pending'; mode = $(if ($doSolve) { 'solve' } else { 'export' })
         }
+        $cpuOrder++
     })
     Save-Queue (@($queue) + @($jobs))
 } catch {

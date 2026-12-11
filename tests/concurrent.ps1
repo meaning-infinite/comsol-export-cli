@@ -115,7 +115,7 @@ class Worker {
     $common = '-ComsolPath "'+$batch+'" -Models "..\models" -Recipe test -Mode solve -ModelIndex '
     $share = ' -Cores 1 -Heap 64m'
 
-    $a = Start-Controller ($common + '1' + $share) -answers @('3','1')
+    $a = Start-Controller ($common + '1' + $share) -answers @('2','1')
     $controllers += $a
     $b = Start-Controller ($common + '2' + $share)
     $controllers += $b
@@ -191,12 +191,13 @@ class Worker {
     if (-not [IO.File]::Exists($failed.solvedFile+'.recovery') -or -not [IO.File]::Exists($failed.solvedFile+'.status')) { throw 'Failed solve lost its recovery files' }
     Write-Output 'PASS native exit 17 persists with no controller and blocks export despite a saved partial result and Done'
     [IO.File]::WriteAllText((Join-Path $scriptDir 'recipes/second.psd1'),$recipe.Replace("Task='test'","Task='second'; SolScope='all'; Chunk=7"),[Text.Encoding]::UTF8)
-    $plain = Start-Controller ($common.Replace('-Recipe test ', '-Recipe "test,second" ') + '5,6')
+    $plain = Start-Controller ($common.Replace('-Recipe test ', '-Recipe "test,second" ') + '5,6') -answers @('3','1')
     $controllers += $plain
     $je = Wait-State 'E' 'running' $plain
     $jf = Wait-State 'F' 'running' $plain
     $output = Join-Path $box 'output'
     foreach ($j in $je,$jf) {
+        if ($j.cpuMode -ne 'batch-manual' -or $j.requestedCpuGroup -ne 0) { throw 'Whole-batch CPU group did not persist for both jobs' }
         $spec = [IO.File]::ReadAllLines((Join-Path $j.jobDir 'job.properties'))
         foreach ($line in 'recipes=2','blocks=2','recipe.1.name=test','recipe.2.name=second','recipe.2.solscope=all','recipe.2.chunk=7','block.2.type=global') {
             if ($spec -notcontains $line) { throw ('Missing recipe setting ' + $line) }

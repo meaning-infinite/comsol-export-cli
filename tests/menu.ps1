@@ -93,14 +93,28 @@ public class Probe {
     # Declining after the recipe also works if queue/history storage is unavailable.
     $queueFile=Join-Path $state 'queue.json'
     [IO.File]::WriteAllText($queueFile,'invalid queue fixture')
-    $cancel=('1','2' | & $launcher -Mode export -ModelIndex 1) -join [Environment]::NewLine
-    if ($LASTEXITCODE -ne 0 -or $cancel -notmatch '开始导出' -or $cancel -notmatch '已取消' -or $cancel -match '资源预算' -or
+    $cancel=('1','3' | & $launcher -Mode export -ModelIndex 1) -join [Environment]::NewLine
+    if ($LASTEXITCODE -ne 0 -or $cancel -notmatch '执行？共 1 个作业' -or
+        $cancel -notmatch '1\. 自动指定 CPU 组|3\. 取消执行' -or $cancel -notmatch '已取消' -or $cancel -match '资源预算' -or
         [IO.File]::Exists((Join-Path $state 'cli.lock'))) { throw "Unexpected confirmation path: $cancel" }
     # Leaving the group menu with its default cancellation must not submit any work.
-    $manualCancel = ('1','3','' | & $launcher -Mode export -ModelIndex 1) -join [Environment]::NewLine
-    if ($LASTEXITCODE -ne 0 -or $manualCancel -notmatch '3\. 手动指定处理器组' -or
+    $manualCancel = ('1','2','' | & $launcher -Mode export -ModelIndex 1) -join [Environment]::NewLine
+    if ($LASTEXITCODE -ne 0 -or $manualCancel -notmatch '2\. 手动指定 CPU 组' -or
         $manualCancel -notmatch 'G0 · \d+ 逻辑处理器' -or $manualCancel -notmatch '已取消' -or
         [IO.File]::Exists((Join-Path $state 'cli.lock'))) { throw "Unexpected manual cancel: $manualCancel" }
+    [IO.File]::WriteAllBytes((Join-Path $models 'TEMP_第二模型.mph'), [byte[]]@())
+    $multiCancel = ('1','6' | & $launcher -Mode export -ModelIndex '1,2') -join [Environment]::NewLine
+    if ($LASTEXITCODE -ne 0 -or $multiCancel -notmatch '执行？共 2 个作业' -or
+        $multiCancel -notmatch '1\. 自动指定空闲 CPU 组' -or
+        $multiCancel -notmatch '2\. 全体自动指定 CPU 组（单组）' -or
+        $multiCancel -notmatch '3\. 全体手动指定 CPU 组（单组）' -or
+        $multiCancel -notmatch '4\. 逐个自动指定 CPU 组（允许多组）' -or
+        $multiCancel -notmatch '5\. 逐个手动指定 CPU 组（允许多组）' -or
+        $multiCancel -notmatch '6\. 取消执行' -or $multiCancel -notmatch '已取消') { throw "Unexpected multi-job menu: $multiCancel" }
+    $perJobCancel = ('1','5','1','' | & $launcher -Mode export -ModelIndex '1,2') -join [Environment]::NewLine
+    if ($LASTEXITCODE -ne 0 -or $perJobCancel -notmatch '作业 1/2' -or
+        $perJobCancel -notmatch '作业 2/2' -or $perJobCancel -notmatch '已取消' -or
+        [IO.File]::Exists((Join-Path $state 'cli.lock'))) { throw "Unexpected per-job group prompts: $perJobCancel" }
     [IO.File]::Delete($queueFile)
     Write-Output 'PASS selecting a recipe reaches confirmation without reading the queue or acquiring a job lock'
 
