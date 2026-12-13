@@ -121,10 +121,15 @@ Export = @( @{ Type='spectrum'; Name='spectrum'; Plot='true' } )
 @{ Type='bigtable'; Name='bigtable'; Params='all'; AbsDomains='auto'; AbsExpr='ewfd.Qh' }
 ```
 
-一次给全（表头全英文，无中文）：
-- `<参数名>_val`：模型全局参数表全量，自动成列（参数改了不用改配方）
-- `lambda_nm freq_THz T00 R00 T_total R_total phase_S21_rad A_1-T-R Pin_W`
-- `S11_re S11_im S21_re S21_im` 为零阶端口反射、透射系数的实部和虚部。`phase_S11_rad`、`phase_S21_rad` 分别为两者在模型端口参考面上的相位。
+上方或下方单端口入射都选 **01_波长域通用大表**。启用端口 1、2，只打开其中一个波激励。内置端口扫描须关闭。只导出已有解时，保留求解时的激励设置。每次只写入本次激励对应的系数。清单记录激励端、透射与反射的名称。
+
+| CSV 的 excited_port | 透射 | 反射 |
+|---|---|---|
+| 1 | `S21_re S21_im phase_S21_rad` | `S11_re S11_im phase_S11_rad` |
+| 2 | `S12_re S12_im phase_S12_rad` | `S22_re S22_im phase_S22_rad` |
+
+- `<参数名>_val` 按模型全局参数自动成列。
+- `lambda_nm freq_THz T00 R00 T_total R_total A_1-T-R Pin_W` 在两个方向都保留。T00、R00 为当前方向的零阶透射、反射复振幅模方。
 - `phase_T_minus_R_rad` 为透射减反射的最短有符号相位差（−π 至 π）。画绝对相位差谱时，横轴用 `lambda_nm`，纵轴用 `abs_phase_T_minus_R_rad`（0 至 π），角度制乘 180/π。任一系数为零时，对应相位和两列相位差留空。
 - `Qrh_ITO_<layer>_W` / `A_ITO_<layer>_pct`：每个吸收域一组；`<layer>` 由 `AbsDomains` 决定
 - `Qrh_ITO_total_W` / `A_ITO_total_pct`
@@ -135,7 +140,7 @@ Export = @( @{ Type='spectrum'; Name='spectrum'; Plot='true' } )
 
 读取新旧大表时，按实际表头提取上下电极，避免依赖旧表的空气孔列或固定厚度。对孔内确有 ITO 的早期模型，自动选域仍保留第三个域。
 
-配方 01 在每个解的同一行追加端口 1 的实际波矢。对于端口平行于 xy 平面的模型，`port1_kpar_over_k0` 是面内波矢模长与真空波数之比。空气侧正入射时应为 0，10° 时约为 0.17365。`port1_kx_over_k0`、`port1_ky_over_k0` 是归一化模波矢 x、y 分量的实部，可用于核对入射面。缺少相应端口变量时，该项留空。
+配方 01 在同一行保留两个端口的模波矢。对平行于 xy 平面的端口，`port1_kpar_over_k0` 为面内波矢模长与真空波数的比，`port1_kx_over_k0`、`port1_ky_over_k0` 为归一化分量的实部。端口 2 对应 `port2_kpar_over_k0`、`port2_kx_over_k0`、`port2_ky_over_k0`。按 `excited_port` 选择激励侧核对入射面。缺少相应端口变量时，该项留空。
 
 在 `bigtable` 块中用 `Expr`、`Cols` 成对追加全局量，`Units` 可指定各项单位。附加列按列顺序写在吸收合计之后。非有限值留空，清单记录各列空值行数。配方 01 用 `try_catch(表达式,NaN)` 兼容缺少这些变量的模型。
 
@@ -188,7 +193,7 @@ Use = @( @{ Module='image'; Name='res739'; SolNum='88' } )
 
 | 配方 | 适用解 | CSV 内容 |
 |---|---|---|
-| 01_波长域通用大表 | 受激波长域 | 参数、零阶与总透反射、相位、吸收 |
+| 01_波长域通用大表 | 端口 1 或 2 单独激励的波长域 | 参数、方向、复系数、功率、相位、吸收及两端波矢 |
 | 02_特征频率通用大表 | 复特征频率 | 研究扫描参数、实频率 THz、带符号虚频率 GHz、波长 nm、Q |
 | 03_波长域反向零阶端口 | 端口 2 激励的波长域 | 波长、几何参数、入射角、输入功率、S12 与 S22 的实部和虚部 |
 

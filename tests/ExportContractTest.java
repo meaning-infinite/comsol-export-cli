@@ -1,4 +1,5 @@
 import com.comsol.model.*;
+import com.comsol.model.physics.*;
 import java.lang.reflect.Proxy;
 import java.nio.file.*;
 import java.util.*;
@@ -156,6 +157,7 @@ public class ExportContractTest {
         String[] expressions;
         int thickness, domain;
         boolean emptyVolume, lossless, ignoreSelection;
+        int source = 1;
 
         NumericalFeature node() {
             return stub(NumericalFeature.class, (name, args) -> {
@@ -177,6 +179,21 @@ public class ExportContractTest {
                         for (int i = 0; i < expressions.length; i++) {
                             boolean lower = domain == 3;
                             double volume = domain == 0 || emptyVolume ? 0 : thickness * (lower ? 2 : 1);
+                            // A wrong column or an expression for the unexcited S column must fail.
+                            String t = source == 1 ? "ewfd.S21" : "ewfd.S12";
+                            String r = source == 1 ? "ewfd.S11" : "ewfd.S22";
+                            if (expressions[i].contains("ewfd.S")) {
+                                String e = expressions[i];
+                                if (e.equals("real("+r+")")) values[i][0] = .3;
+                                else if (e.equals("imag("+r+")")) values[i][0] = .4;
+                                else if (e.equals("real("+t+")")) values[i][0] = .0;
+                                else if (e.equals("imag("+t+")")) values[i][0] = lossless ? 0 : -.6;
+                                else if (e.equals("abs("+r+")^2")) values[i][0] = .25;
+                                else if (e.equals("abs("+t+")^2")) values[i][0] = lossless ? 0 : .36;
+                                else if (e.equals("if(abs("+r+")>0,arg("+r+"),0)")) values[i][0] = Math.atan2(.4,.3);
+                                else if (e.equals("if(abs("+t+")>0,arg("+t+"),0)")) values[i][0] = lossless ? 0 : -Math.PI/2;
+                                else throw new AssertionError("unexpected S expression: " + e);
+                            }
                             switch (expressions[i]) {
                                 case "L_ITO": values[i][0] = thickness; break;
                                 case "ewfd.Pin": values[i][0] = 2; break;
@@ -190,6 +207,27 @@ public class ExportContractTest {
                 }
             });
         }
+    }
+
+    // The tags deliberately do not match the port numbers. A disabled excited port is ignored.
+    static Physics ports(Set<String> on, boolean sweep) {
+        return stub(Physics.class, (name,args) -> {
+            if (name.equals("isActive")) return true;
+            if (name.equals("prop")) return stub(PhysicsProp.class, (n,b) -> sweep);
+            if (!name.equals("feature")) throw new UnsupportedOperationException(name);
+            if (args.length==0) return stub(PhysicsFeatureList.class, (n,b) ->
+                    new String[]{"pc1","port1","other","port2","disabled"});
+            String tag = (String)args[0];
+            String port = tag.equals("port1") ? "2" : tag.equals("port2") ? "1" : "3";
+            return stub(PhysicsFeature.class, (n,b) -> {
+                if (n.equals("isActive")) return !tag.equals("disabled");
+                if (n.equals("getType")) return tag.equals("pc1") ? "PeriodicCondition" : "Port";
+                if (n.equals("getString") && b[0].equals("PortName")) return port;
+                if (n.equals("getString") && b[0].equals("PortExcitation"))
+                    return on.contains(port) || tag.equals("disabled") ? "on" : "off";
+                throw new UnsupportedOperationException(n);
+            });
+        });
     }
 
     static void checkElectrodeSweep(Path temp) throws Exception {
@@ -221,7 +259,9 @@ public class ExportContractTest {
             }
             throw new UnsupportedOperationException(name);
         });
+        Physics[] wave = {ports(Set.of("1"),false)};
         ModelNode component = stub(ModelNode.class, (name, args) -> {
+            if (name.equals("physics")) return wave[0];
             if (args.length == 0) return stub(ComponentMaterialList.class, (n,a) -> new String[]{"mat8","mat9"});
             boolean active = args[0].equals("mat9");
             return stub(Material.class, (n,a) -> {
@@ -242,6 +282,9 @@ public class ExportContractTest {
         ExportDriver.exportBigTable(j, 1);
         List<String> lines = Files.readAllLines(temp.resolve("electrodes.csv"));
         List<String> cols = Arrays.asList(lines.get(0).split(","));
+        check(cols.contains("phase_S21_rad") && cols.contains("S11_re") && !cols.contains("S12_re")
+                && Double.parseDouble(lines.get(1).split(",")[cols.indexOf("excited_port")])==1,
+                "forward bigtable retains S11 and S21");
         check(lines.size() == 4 && !lines.get(0).contains("_d8_") && !nodes.containsKey("bt_iv_1_8")
                 && !lines.get(0).contains("_hole_"), "inactive ITO material never adds the air hole");
         for (int i = 1; i <= 3; i++) {
@@ -252,6 +295,33 @@ public class ExportContractTest {
                     && Math.abs(Double.parseDouble(row[cols.indexOf("A_ITO_total_pct")])-1.5*i) < 1e-12,
                     "each solution reselects both electrodes at " + i*100 + " nm");
         }
+        wave[0] = ports(Set.of("2"),false);
+        nodes.values().forEach(node -> node.source = 2);
+        j.outname = "bottom";
+        ExportDriver.exportBigTable(j,1);
+        List<String> rev = Files.readAllLines(temp.resolve("bottom.csv"));
+        List<String> keys = Arrays.asList(rev.get(0).split(","));
+        String[] data = rev.get(1).split(",",-1);
+        check(rev.size()==4 && !keys.contains("S11_re") && !keys.contains("S21_im")
+                && keys.contains("phase_S12_rad") && keys.contains("phase_S22_rad")
+                && Double.parseDouble(data[keys.indexOf("S12_im")])==-.6
+                && Double.parseDouble(data[keys.indexOf("S22_re")])==.3
+                && Double.parseDouble(data[keys.indexOf("T00")])==.36
+                && Double.parseDouble(data[keys.indexOf("R00")])==.25
+                && Double.parseDouble(data[keys.indexOf("excited_port")])==2
+                && Math.abs(Double.parseDouble(data[keys.indexOf("phase_T_minus_R_rad")])
+                        + Math.PI/2 + Math.atan2(.4,.3))<1e-12
+                && j.details.stream().anyMatch(s -> s.contains("S12") && s.contains("S22")),
+                "bottom excitation maps transmission to S12, reflection to S22 and preserves phase sign");
+        j.outname = "ambiguous";
+        for (Physics invalid : List.of(ports(Set.of(),false),ports(Set.of("1","2"),false),
+                ports(Set.of("3"),false),ports(Set.of("2"),true))) {
+            wave[0] = invalid;
+            boolean refused = false;
+            try { ExportDriver.exportBigTable(j,1); } catch (IllegalArgumentException expected) { refused=true; }
+            check(refused && !Files.exists(temp.resolve("ambiguous.csv")), "ambiguous source cannot publish CSV");
+        }
+        wave[0] = ports(Set.of("2"),false);
         j.outname = "invalid";
         nodes.get("bt_iv_1_5").emptyVolume = true;
         boolean rejected = false;
@@ -268,6 +338,10 @@ public class ExportContractTest {
         nodes.values().forEach(node -> node.lossless = true);
         j.outname = "lossless";
         ExportDriver.exportBigTable(j, 1);
+        String[] zero = Files.readAllLines(temp.resolve("lossless.csv")).get(1).split(",",-1);
+        check(zero[keys.indexOf("phase_S12_rad")].isEmpty() && zero[keys.indexOf("phase_T_minus_R_rad")].isEmpty()
+                && zero[keys.indexOf("abs_phase_T_minus_R_rad")].isEmpty()
+                && !zero[keys.indexOf("phase_S22_rad")].isEmpty(),"zero reverse transmission leaves undefined phases blank");
         check(Files.readAllLines(temp.resolve("lossless.csv")).size() == 4
                 && j.details.stream().filter(s -> s.contains("整组为零")).count() == 3,
                 "zero heat over positive volumes is retained and reported per solution");

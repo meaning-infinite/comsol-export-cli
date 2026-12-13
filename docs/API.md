@@ -1,6 +1,6 @@
 ﻿# COMSOL 导出 CLI · API 文档
 
-> 最后更新：2026-12-13 · 对应 v1.20.6 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
+> 最后更新：2026-12-13 · 对应 v1.22.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
 > 接口与内部约定的参考手册，随版本持续更新。使用说明见 [README.md](../README.md)，配方写法见 [recipes/README.md](../recipes/README.md)。
 
 ## 1. 分层与调用链
@@ -213,19 +213,24 @@ CLI 生成，驱动逐行 `key=value` 读（不用 `java.util.Properties`，避�
 
 ### 4.10 bigtable — 通用原始大表（2026-11）
 
-一次导出全局参数（`<name>_val`）、16 列谱线、各吸收域的功率和百分比，以及吸收合计。`Expr`、`Cols` 可成对追加全局求值列，可用 `Units` 指定单位。附加列的非有限值留空，对应解行保留，清单逐列记录空值行数。
+大表保留模型参数、功率、端口复振幅、相位、分域吸收及原解编号。`excited_port` 为激励端口号。驱动按启用的 `ewfd` 端口节点的 `PortName` 和 `PortExcitation` 判定方向，在导出清单记录所用系数。要求端口 1、2 都启用且只有其中一个激励。无激励、多激励、重复端口号、其他激励端口或启用内置端口扫描时，终止该块并提示原因。只导出已有解时，模型的激励设置应与求解时一致。
 
-- 配方 01 追加端口 1 的面内波矢模长比 `port1_kpar_over_k0` 及有符号分量实部 `port1_kx_over_k0`、`port1_ky_over_k0`。三个量均以真空波数归一化，从各解的端口模求值。
-- `S11_re S11_im S21_re S21_im` 为模型端口参考面上的零阶复振幅分量。`phase_S11_rad`、`phase_S21_rad` 为对应复数的辐角（rad）。
-- `phase_T_minus_R_rad` 等于 `arg(S21 × conj(S11))`（主值，−π 至 π），`abs_phase_T_minus_R_rad` 为其绝对值。系数为零时对应相位和相位差留空，功率与解编号照常导出。
+| excited_port | 透射复系数与相位 | 反射复系数与相位 | T00 / R00 |
+|---|---|---|---|
+| 1 | `S21_re S21_im phase_S21_rad` | `S11_re S11_im phase_S11_rad` | abs(S21)² / abs(S11)² |
+| 2 | `S12_re S12_im phase_S12_rad` | `S22_re S22_im phase_S22_rad` | abs(S12)² / abs(S22)² |
+
+- 每次只写对应激励的一组复系数。配方 01 对端口 1 和 2 都导出 `portN_kpar_over_k0`、`portN_kx_over_k0`、`portN_ky_over_k0`，N 为端口号。用激励端的列核对面内模波矢和入射方向。无对应变量的附加列留空。
+- `phase_T_minus_R_rad` 为 arg(t × conj(r)) 的主值，t 和 r 取上表对应透射、反射复系数。绝对值列为 `abs_phase_T_minus_R_rad`。系数为零时对应相位和两列相位差留空，功率与解编号照常导出。
+- 通过 `Expr`、`Cols` 成对追加全局求值列，用 `Units` 指定单位。附加列的非有限值留空，对应解行保留，清单逐列记录空值行数。
 - 参数列来自 `model.param().varnames()`，模型参数变了列自动变（`Params=all|none|名单`）。
 - 吸收域：`AbsDomains=auto` 时只收集已启用且名称含 ITO 的材料域，按 z 中心排序并在自动列名中保留域号。Component 指定组件，Material 可取启用材料的标签或完整名称，Selection 可取命名域选择；也可显式 `3:lower,5:upper`。
 - `bigtable` 为每个解节点绑定数据集后重新设置并回读三维选域。在同一积分节点按解取热功率、体积和 z 一阶矩。选域不符、体积无效或自动识别的两层上下次序变化时导出失败，清单记录原因。体积有效但两层整组为零时保留原值并在清单提示核实。
 - 配方 01 逐行保留模型的 `L_ITO_val`，积分使用当前解的几何。清单记录每个解节点首点的各域体积、z 中心及可用的厚度参数。
-- 吸收百分比 = `100 × ∫AbsExpr dV / ewfd.Pin`；`T00/R00=|S21|²/|S11|²`（0 阶），`T_total/R_total=ewfd.Ttotal/Rtotal`（含衍射级）。
+- 吸收百分比 = `100 × ∫AbsExpr dV / ewfd.Pin`；`T_total/R_total=ewfd.Ttotal/Rtotal`（含衍射级）。
 - 表头全 ASCII，避免远程控制台/Excel 乱码。
 
-Pin_W=0 时保留原值与绝对吸收功率，百分比留空。AbsDomains=none 时分域合计留空。Params 支持 all、none、逗号名单或数组，遇未知参数报错。宽谱表的 A_1-T-R = 1 − T_total − R_total，zero_order_remainder 单列保存 1 − T00 − R00。
+Pin_W=0 时保留原值与绝对吸收功率，百分比留空。AbsDomains=none 时分域合计留空。Params 支持 all、none、逗号名单或数组，遇未知参数报错。宽谱表的 A_1-T-R = 1 − T_total − R_total。
 
 ### 4.9 预制模块系统（2026-11）
 
@@ -416,6 +421,7 @@ static void exportFoo(Job j, int i) throws Exception {
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| v1.22.0 | 2026-12-13 | 波长域通用大表按激励端口选择 S21、S11 或 S12、S22，记录端口号及两端面内波矢。 |
 | v1.21.0 | 2026-12-13 | 波长域和频域按各参数组的实际扫描点数估计剩余时间。重开窗口可从日志恢复计数，进度条保留原生百分比。两次进度变化之间按秒倒计时。 |
 | v1.20.6 | 2026-12-13 | 修复波长域大表切换几何后电极热积分整组为零的问题。自动选域排除停用材料，支持去除 PMMA 和改变 ITO 厚度，逐解校验积分区域。 |
 | v1.20.5 | 2026-12-11 | 窗口标题只显示百分比；特征频率求解显示 COMSOL 原生累计进度，不估算剩余时间。 |

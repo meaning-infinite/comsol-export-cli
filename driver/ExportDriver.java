@@ -115,7 +115,7 @@ public class ExportDriver {
     }
 
     // 驱动版本：远程日志里没有这行就说明跑的是旧 class（更新没覆盖到 driver 目录）
-    static final String DRIVER_VERSION = "v1.20.6";
+    static final String DRIVER_VERSION = "v1.22.0";
 
     static int progressBlock, progressBlocks, progressTotal, progressDone;
     static boolean progressFiles;
@@ -1839,6 +1839,31 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
     }
 
     // ---------- bigtable：通用原始大表（全局参数 + 谱线 + 各域吸收） ----------
+    // 只按物理节点的实际端口号识别入射端。节点 tag、显示顺序和文件名都可能变动。
+    static int incidentPort(Model model, String component) {
+        var wave = model.component(component).physics("ewfd");
+        if (!wave.isActive()) throw new IllegalArgumentException("bigtable 的 ewfd 未启用");
+        if (wave.prop("PortSweepSettings").getBoolean("useSweep"))
+            throw new IllegalArgumentException("bigtable 不支持端口扫描，请使用固定单端口激励的解");
+        Set<String> ports = new LinkedHashSet<>();
+        List<String> excited = new ArrayList<>();
+        for (String tag : wave.feature().tags()) {
+            var feature = wave.feature(tag);
+            if (!feature.isActive() || !"Port".equals(feature.getType())) continue;
+            String number = feature.getString("PortName").trim();
+            if (!ports.add(number)) throw new IllegalArgumentException("ewfd 端口号重复 " + number);
+            String excitation = feature.getString("PortExcitation");
+            if ("on".equals(excitation)) excited.add(number);
+            else if (!"off".equals(excitation))
+                throw new IllegalArgumentException("无法判断端口 " + number + " 的激励 " + excitation);
+        }
+        if (!ports.contains("1") || !ports.contains("2") || excited.size() != 1 ||
+                !("1".equals(excited.get(0)) || "2".equals(excited.get(0))))
+            throw new IllegalArgumentException("bigtable 需要启用端口 1、2 且只激励其中一个。启用端口 "
+                    + ports + "，激励端口 " + excited);
+        return Integer.parseInt(excited.get(0));
+    }
+
     static void exportBigTable(Job j, int i) throws Exception {
         String name = j.block(i, "name", "bigtable");
         String domSpec = j.block(i, "absdomains", "auto").trim();
@@ -1880,11 +1905,15 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
         if (!paramSpec.equalsIgnoreCase("all") && !paramSpec.equalsIgnoreCase("none") && !requested.isEmpty())
             throw new IllegalArgumentException("未知 Params 参数 " + requested);
 
-        String[] specExpr = { "(c_const/ewfd.freq)/1[nm]", "ewfd.freq/1[THz]", "abs(ewfd.S21)^2", "abs(ewfd.S11)^2",
-                "ewfd.Ttotal", "ewfd.Rtotal", "if(abs(ewfd.S21)>0,arg(ewfd.S21),0)", "1-ewfd.Ttotal-ewfd.Rtotal", "ewfd.Pin",
-                "if(abs(ewfd.S11)>0,arg(ewfd.S11),0)", "real(ewfd.S11)", "imag(ewfd.S11)", "real(ewfd.S21)", "imag(ewfd.S21)" };
+        int source = incidentPort(j.model, component);
+        String t = source == 1 ? "S21" : "S12", r = source == 1 ? "S11" : "S22";
+        String et = "ewfd." + t, er = "ewfd." + r;
+        j.details.add("激励端口 " + source + " · " + component + "/ewfd · 零阶透射 " + t + " · 零阶反射 " + r);
+        String[] specExpr = { "(c_const/ewfd.freq)/1[nm]", "ewfd.freq/1[THz]", "abs("+et+")^2", "abs("+er+")^2",
+                "ewfd.Ttotal", "ewfd.Rtotal", "if(abs("+et+")>0,arg("+et+"),0)", "1-ewfd.Ttotal-ewfd.Rtotal", "ewfd.Pin",
+                "if(abs("+er+")>0,arg("+er+"),0)", "real("+er+")", "imag("+er+")", "real("+et+")", "imag("+et+")" };
         String[] specCols = { "lambda_nm", "freq_THz", "T00", "R00", "T_total", "R_total",
-                "phase_S21_rad", "A_1-T-R", "Pin_W", "phase_S11_rad", "S11_re", "S11_im", "S21_re", "S21_im" };
+                "phase_"+t+"_rad", "A_1-T-R", "Pin_W", "phase_"+r+"_rad", r+"_re", r+"_im", t+"_re", t+"_im" };
 
         // 2) 只从启用的材料自动选域。停用的 ITO 备选材料可能仍引用空气孔。
         int[] domIds;
@@ -1972,9 +2001,9 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
         int thicknessCol = pNames.indexOf("L_ITO_val");
         java.util.Collections.addAll(cols, specCols);
         int pinCol = cols.indexOf("Pin_W");
-        int phaseT = cols.indexOf("phase_S21_rad"), phaseR = cols.indexOf("phase_S11_rad");
-        int reT = cols.indexOf("S21_re"), imT = cols.indexOf("S21_im");
-        int reR = cols.indexOf("S11_re"), imR = cols.indexOf("S11_im");
+        int phaseT = cols.indexOf("phase_"+t+"_rad"), phaseR = cols.indexOf("phase_"+r+"_rad");
+        int reT = cols.indexOf(t+"_re"), imT = cols.indexOf(t+"_im");
+        int reR = cols.indexOf(r+"_re"), imR = cols.indexOf(r+"_im");
         int delta = cols.size();
         cols.add("phase_T_minus_R_rad");
         cols.add("abs_phase_T_minus_R_rad");
@@ -1984,6 +2013,8 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
         int extraStart = cols.size();
         Collections.addAll(cols, extraCols);
         int[] missingExtras = new int[extraCols.length];
+        int sourceCol = cols.size();
+        cols.add("excited_port");
 
         Path target = csvTarget(j, i, name);
         int[] st = new int[3]; // rows, non-finite source values, zero Pin
@@ -2022,6 +2053,7 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
                         row[q] = val;
                     }
                     if (!ok) { st[1]++; continue; }
+                    row[sourceCol] = source;
                     // 零振幅时相位无定义，保留其余原始量及解号。
                     if (row[reT] == 0 && row[imT] == 0) row[phaseT] = Double.NaN;
                     if (row[reR] == 0 && row[imR] == 0) row[phaseR] = Double.NaN;
