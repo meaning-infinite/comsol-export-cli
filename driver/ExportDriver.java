@@ -115,7 +115,7 @@ public class ExportDriver {
     }
 
     // 驱动版本：远程日志里没有这行就说明跑的是旧 class（更新没覆盖到 driver 目录）
-    static final String DRIVER_VERSION = "v1.17.0";
+    static final String DRIVER_VERSION = "v1.20.6";
 
     static int progressBlock, progressBlocks, progressTotal, progressDone;
     static boolean progressFiles;
@@ -825,6 +825,11 @@ public class ExportDriver {
     }
 
     static LinkedHashMap<String, int[]> walkSols(Job j, String[] nodes, int limit, SliceSink sink) throws Exception {
+        return walkSols(j, nodes, limit, u -> {}, sink);
+    }
+
+    static LinkedHashMap<String, int[]> walkSols(Job j, String[] nodes, int limit,
+            java.util.function.Consumer<SolUse> afterBind, SliceSink sink) throws Exception {
         LinkedHashMap<String, int[]> stat = new LinkedHashMap<>();
         int chunk = j.chunk;
         int totN = 0;
@@ -837,6 +842,7 @@ public class ExportDriver {
             if (count <= 0) break;
             String dset = datasetFor(j, u.tag);
             for (String nd : nodes) j.model.result().numerical(nd).set("data", dset);
+            afterBind.accept(u);
             int got = 0;
             for (int from = 1; from <= count; from += chunk) {
                 int to = Math.min(count, from + chunk - 1);
@@ -1880,7 +1886,7 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
         String[] specCols = { "lambda_nm", "freq_THz", "T00", "R00", "T_total", "R_total",
                 "phase_S21_rad", "A_1-T-R", "Pin_W", "phase_S11_rad", "S11_re", "S11_im", "S21_re", "S21_im" };
 
-        // 2) 吸收域：编号 + 英文名（auto = 材料名含 ITO 的域，按 z 中心自动排序）
+        // 2) 只从启用的材料自动选域。停用的 ITO 备选材料可能仍引用空气孔。
         int[] domIds;
         String[] domNames;
         if (domSpec.equalsIgnoreCase("auto")) {
@@ -1889,15 +1895,18 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
                 for (int e : j.model.component(component).selection(selection).entities(3)) cand.add(e);
             } else {
                 for (String mt : j.model.component(component).material().tags()) {
-                    String label = j.model.component(component).material(mt).label();
+                    var mat = j.model.component(component).material(mt);
+                    if (!mat.isActive()) continue;
+                    String label = mat.label();
                     boolean match = material.isEmpty() ? label != null && label.toLowerCase(Locale.ROOT).contains("ito")
                             : material.equals(mt) || material.equalsIgnoreCase(label);
                     if (!match) continue;
-                    for (int e : j.model.component(component).material(mt).selection().entities(3))
-                        if (!cand.contains(e)) cand.add(e);
+                    int[] domains = mat.selection().entities(3);
+                    j.details.add("吸收材料 " + component + "/" + mt + " · " + label + " · 域 " + Arrays.toString(domains));
+                    for (int e : domains) if (!cand.contains(e)) cand.add(e);
                 }
             }
-            if (cand.isEmpty()) throw new IllegalArgumentException("未找到吸收域，请核对 Component、Material、Selection 或 AbsDomains");
+            if (cand.isEmpty()) throw new IllegalArgumentException("未找到吸收域，请核对启用的材料、Component、Material、Selection 或 AbsDomains");
             double[] zc = new double[cand.size()];
             for (int z = 0; z < cand.size(); z++) zc[z] = domainZCenter(j, cand.get(z));
             Integer[] order = new Integer[cand.size()];
@@ -1948,26 +1957,19 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
         Collections.addAll(allExps, columnExpressions(j, i, extraExpr, extraCols));
         j.model.result().numerical(gNode).set("expr", allExps.toArray(new String[0]));
 
-        List<String> intNodes = new ArrayList<>();
-        for (int d : domIds) {
-            String n = "bt_iv_" + i + "_" + d;
-            if (!Arrays.asList(j.model.result().numerical().tags()).contains(n))
-                j.model.result().numerical().create(n, "IntVolume");
-            j.model.result().numerical(n).set("data", j.dataset);
-            j.model.result().numerical(n).set("expr", new String[] { absExpr });
-            try { j.model.result().numerical(n).selection().set(new int[] { d }); }
-            catch (Exception e) { throw new IllegalStateException("吸收域编号不存在: " + d + " — " + e.getMessage()); }
-            intNodes.add(n);
-        }
-
-        // 4) 逐解取数（按块显式指定解编号，逐块校验列数；逐行流式写盘）
         int nDom = domIds.length;
         String[] nodes = new String[1 + nDom];
         nodes[0] = gNode;
-        for (int z = 0; z < nDom; z++) nodes[z + 1] = intNodes.get(z);
+        for (int z = 0; z < nDom; z++) {
+            String n = "bt_iv_" + i + "_" + domIds[z];
+            if (!Arrays.asList(j.model.result().numerical().tags()).contains(n))
+                j.model.result().numerical().create(n, "IntVolume");
+            nodes[z + 1] = n;
+        }
 
-        // 5) 列名（全 ASCII）
+        // 4) 列名（全 ASCII）
         List<String> cols = new ArrayList<>(pNames);
+        int thicknessCol = pNames.indexOf("L_ITO_val");
         java.util.Collections.addAll(cols, specCols);
         int pinCol = cols.indexOf("Pin_W");
         int phaseT = cols.indexOf("phase_S21_rad"), phaseR = cols.indexOf("phase_S11_rad");
@@ -1985,11 +1987,34 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
 
         Path target = csvTarget(j, i, name);
         int[] st = new int[3]; // rows, non-finite source values, zero Pin
+        Set<String> zeroHeat = new LinkedHashSet<>();
+        boolean autoLayers = species.equals("ITO") && domSpec.equalsIgnoreCase("auto") && nDom == 2;
         try (CsvStream out = new CsvStream(j, target, cols.toArray(new String[0]))) {
-            LinkedHashMap<String, int[]> stat = walkSols(j, nodes, (tag, from, nCols, v) -> {
+            // 切换到另一几何的 Solution 后，COMSOL 会清空 IntVolume 的显式选域。
+            // 每个解节点先绑定数据集，再选域。体积和一阶矩与热功率使用同一节点和解号。
+            LinkedHashMap<String, int[]> stat = walkSols(j, nodes, Integer.MAX_VALUE, u -> {
+                for (int z = 0; z < nDom; z++) {
+                    String node = nodes[z + 1];
+                    j.model.result().numerical(node).set("expr", new String[] { absExpr, "1", "z/1[nm]" });
+                    selectVolume(j, node, domIds[z], u.tag);
+                }
+                if (autoLayers) zeroHeat.add(u.tag);
+            }, (tag, from, nCols, v) -> {
                 double[][] a = v[0];
                 for (int c = 0; c < nCols; c++) {
                     double[] row = new double[cols.size()];
+                    double lowerZ = Double.NaN;
+                    for (int z = 0; z < nDom; z++) {
+                        double center = volumeCenterNm(v[z + 1], 1, c, tag.tag, from + c, domIds[z]);
+                        if (autoLayers && z == 1 && center <= lowerZ)
+                            throw new IllegalStateException(tag.tag + " 解 " + (from+c) + " 上下电极次序变化，请复核材料选域");
+                        lowerZ = center;
+                        if (from + c == 1) {
+                            j.details.add(tag.tag + " 首点 · " + domNames[z] + " · V=" + v[z + 1][1][c]
+                                    + " m³ · z中心=" + center + " nm"
+                                    + (thicknessCol < 0 ? "" : " · L_ITO_val=" + a[thicknessCol][c]));
+                        }
+                    }
                     boolean ok = true;
                     for (int q = 0; q < coreGlobals; q++) {
                         double val = a[q][c];
@@ -2008,6 +2033,7 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
                     for (int z = 0; z < nDom; z++) {
                         double q = v[z + 1][0][c];
                         if (Double.isNaN(q) || Double.isInfinite(q)) { ok = false; break; }
+                        if (autoLayers && q != 0) zeroHeat.remove(tag.tag);
                         row[base + z * 2] = q;
                         row[base + z * 2 + 1] = normalizedAbsorption(q, pin);
                         sumQ += q;
@@ -2029,6 +2055,7 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
             requireNoLoss(j, i, st[1]);
             out.commit();
         }
+        for (String sol : zeroHeat) j.details.add("请核实 " + sol + " 两电极积分整组为零，选域体积有效，已保留原值");
         if (st[2] > 0) j.details.add("Pin_W 为零 " + st[2] + " 行，归一化吸收列留空");
         if (nDom == 0) j.details.add("未计算分域吸收，分域合计列留空");
         for (int q = 0; q < extraCols.length; q++) {
@@ -2049,20 +2076,38 @@ static int[] canvasSize(int w, int h, String plane, double[] bb) {
         return "hole";
     }
 
-    // 域的 z 中心（米）；取当前数据集第 1 个解
+    static void selectVolume(Job j, String node, int dom, String solution) {
+        try {
+            var selection = j.model.result().numerical(node).selection();
+            int[] wanted = { dom };
+            selection.set(wanted);
+            int[] actual = selection.entities(3);
+            if (!Arrays.equals(wanted, actual)) throw new IllegalStateException("实际选域 " + Arrays.toString(actual));
+        } catch (RuntimeException e) {
+            throw new IllegalStateException(solution + " 吸收域 " + dom + " 绑定失败：" + e.getMessage(), e);
+        }
+    }
+
+    static double volumeCenterNm(double[][] data, int volumeRow, int col, String sol, int local, int dom) {
+        if (data.length == volumeRow + 2) {
+            double volume = data[volumeRow][col];
+            double center = data[volumeRow + 1][col] / volume;
+            if (volume > 0 && Double.isFinite(volume) && Double.isFinite(center)) return center;
+        }
+        throw new IllegalStateException(sol + " 解 " + local + " 吸收域 " + dom + " 缺少有效体积或高度，请检查选域");
+    }
+
+    // 首解按 z 中心（nm）确定列顺序，后续解逐行核对实际积分区域。
     static double domainZCenter(Job j, int dom) throws Exception {
         String tag = "bt_zc_" + dom;
         if (!Arrays.asList(j.model.result().numerical().tags()).contains(tag))
             j.model.result().numerical().create(tag, "IntVolume");
         j.model.result().numerical(tag).set("data", j.dataset);
-        j.model.result().numerical(tag).set("expr", new String[] { "1", "z" });
-        j.model.result().numerical(tag).selection().set(new int[] { dom });
+        j.model.result().numerical(tag).set("expr", new String[] { "1", "z/1[nm]" });
+        selectVolume(j, tag, dom, j.dataset);
         pinChunk(j, tag, 1, 1);
         double[][] r = realChunk(j, tag, 1, "吸收域 " + dom);
-        if (r.length != 2 || r[1].length != 1) throw new IllegalStateException("吸收域缺少体积或高度 " + dom);
-        double v = r[0][0];
-        if (v == 0) throw new IllegalStateException("吸收域 " + dom + " 体积为 0");
-        return r[1][0] / v;
+        return volumeCenterNm(r, 0, 0, j.dataset, 1, dom);
     }
 
     // ---------- modes：每个模态一行数值 ----------

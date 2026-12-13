@@ -129,6 +129,12 @@ Export = @( @{ Type='spectrum'; Name='spectrum'; Plot='true' } )
 - `Qrh_ITO_<layer>_W` / `A_ITO_<layer>_pct`：每个吸收域一组；`<layer>` 由 `AbsDomains` 决定
 - `Qrh_ITO_total_W` / `A_ITO_total_pct`
 
+配方 01 按每个解节点的实际几何对 `ewfd.Qh` 做体积分。切换数据集后重新选择电极域，检查选域、体积与两层的上下顺序。改变周期、孔半径或单层厚度 `L_ITO` 时无需修改配方。CSV 的 `L_ITO_val` 跟随各解，单位沿用模型。当前模型几何以 nm 为单位。
+
+在现有无 PMMA 模型中，启用的 ITO 是下电极域 3、上电极域 5，合计只包括这两层。域 8 是空气孔，停用材料中残留的选域不会生成 `hole_d8` 列。含 PMMA 的两电极模型通常为域 3、6。域号以本次模型为准。清单列出材料、域号和每个解节点首点的体积、z 中心及厚度参数。
+
+读取新旧大表时，按实际表头提取上下电极，避免依赖旧表的空气孔列或固定厚度。对孔内确有 ITO 的早期模型，自动选域仍保留第三个域。
+
 配方 01 在每个解的同一行追加端口 1 的实际波矢。对于端口平行于 xy 平面的模型，`port1_kpar_over_k0` 是面内波矢模长与真空波数之比。空气侧正入射时应为 0，10° 时约为 0.17365。`port1_kx_over_k0`、`port1_ky_over_k0` 是归一化模波矢 x、y 分量的实部，可用于核对入射面。缺少相应端口变量时，该项留空。
 
 在 `bigtable` 块中用 `Expr`、`Cols` 成对追加全局量，`Units` 可指定各项单位。附加列按列顺序写在吸收合计之后。非有限值留空，清单记录各列空值行数。配方 01 用 `try_catch(表达式,NaN)` 兼容缺少这些变量的模型。
@@ -136,11 +142,11 @@ Export = @( @{ Type='spectrum'; Name='spectrum'; Plot='true' } )
 `AbsDomains` 三种写法：
 | 写法 | 效果 |
 |---|---|
-| `auto`（默认） | 取材料名含 ITO 的域，按 z 中心自动命名：例如 `lower_d3/upper_d6`，多于三个域使用 `d<域号>` |
-| `3:lower,6:upper,9:hole` | 显式指定域号与名字（域号在 GUI 里看） |
+| `auto`（默认） | 只取名称含 ITO 的启用材料域，按首解 z 中心从低到高命名，多于三个域使用 `d<域号>` |
+| `3:lower,5:upper` | 显式指定域号与名字（域号在 GUI 里看） |
 | `none` | 不做吸收分解 |
 
-`Params` 三种写法：`all`（默认，全部参数）/ `none` / `sim_xy,r` 或 `@("sim_xy","r")`（指定名）。未知名报错。多组件模型指定 `Component`；`Material` 可填材料标签或名称，`Selection` 可填命名域选择，两者择一。Pin_W 为零时保留绝对功率、归一化百分比留空；AbsDomains=none 时吸收合计留空。
+`Params` 三种写法：`all`（默认，全部参数）/ `none` / `sim_xy,r` 或 `@("sim_xy","r")`（指定名）。未知名报错。多组件模型指定 `Component`；`Material` 可填启用材料的标签或名称，`Selection` 可填命名域选择，两者择一。Pin_W 为零时保留绝对功率、归一化百分比留空；AbsDomains=none 时吸收合计留空。
 
 ### image — 场图（只出 1 张组合总表）
 

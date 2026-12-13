@@ -6,7 +6,7 @@
     Defaults = @{
         Name       = 'bigtable'
         Params     = 'all'        # all / none / 逗号分隔的参数名
-        AbsDomains = 'auto'       # auto = 材料名含 ITO 的所有域；也可写 '3,6,9' / none
+        AbsDomains = 'auto'       # auto = 已启用且名称含 ITO 的材料域；也可写 '3,5' / none
         AbsExpr    = 'ewfd.Qh'    # 体积分被积函数
     }
 

@@ -151,6 +151,128 @@ public class ExportContractTest {
                 "explicit aggregate/working tags and global field indices resolve to the correct stored solution");
     }
 
+    // Match IntVolume on a geometry change: setting data clears the explicit domain.
+    static class VolumeFixture {
+        String[] expressions;
+        int thickness, domain;
+        boolean emptyVolume, lossless, ignoreSelection;
+
+        NumericalFeature node() {
+            return stub(NumericalFeature.class, (name, args) -> {
+                switch (name) {
+                    case "set":
+                        if (args[0].equals("expr")) expressions = (String[])args[1];
+                        if (args[0].equals("data")) {
+                            thickness = Integer.parseInt(((String)args[1]).replace("dset_sol_h", ""));
+                            domain = 0;
+                        }
+                        return null;
+                    case "selection": return stub(LocalSelection.class, (op, a) -> {
+                        if (op.equals("set")) { if (!ignoreSelection) domain = ((int[])a[0])[0]; return null; }
+                        if (op.equals("entities")) return domain == 0 ? new int[0] : new int[]{domain};
+                        throw new UnsupportedOperationException(op);
+                    });
+                    case "getReal":
+                        double[][] values = new double[expressions.length][1];
+                        for (int i = 0; i < expressions.length; i++) {
+                            boolean lower = domain == 3;
+                            double volume = domain == 0 || emptyVolume ? 0 : thickness * (lower ? 2 : 1);
+                            switch (expressions[i]) {
+                                case "L_ITO": values[i][0] = thickness; break;
+                                case "ewfd.Pin": values[i][0] = 2; break;
+                                case "1": values[i][0] = volume; break;
+                                case "z/1[nm]": values[i][0] = volume * (lower ? -1 : 1) * (300 + thickness/2.0); break;
+                                case "ewfd.Qh": values[i][0] = lossless ? 0 : volume * 1e-4; break;
+                            }
+                        }
+                        return values;
+                    default: throw new UnsupportedOperationException(name);
+                }
+            });
+        }
+    }
+
+    static void checkElectrodeSweep(Path temp) throws Exception {
+        ExportDriver.Job j = new ExportDriver.Job();
+        j.p = Map.of("block.1.type","bigtable");
+        j.outdir = temp;
+        j.outname = "electrodes";
+        j.blocks = 1;
+        for (String tag : List.of("h100","h200","h300")) {
+            ExportDriver.SolUse u = new ExportDriver.SolUse();
+            u.tag = tag; u.study = "std1"; u.n = 1; u.offset = j.sols.size();
+            j.sols.add(u);
+        }
+        j.dataset = "dset_sol_h100";
+        Map<String, VolumeFixture> nodes = new HashMap<>();
+        Results results = stub(Results.class, (name, args) -> {
+            if (name.equals("dataset")) {
+                if (args.length == 0) return stub(DatasetFeatureList.class, (n,a) ->
+                        n.equals("tags") ? new String[0] : null);
+                return stub(DatasetFeature.class, (n,a) -> null);
+            }
+            if (name.equals("numerical")) {
+                if (args.length == 0) return stub(NumericalFeatureList.class, (n,a) -> {
+                    if (n.equals("tags")) return nodes.keySet().toArray(new String[0]);
+                    nodes.put((String)a[0], new VolumeFixture());
+                    return null;
+                });
+                return nodes.get(args[0]).node();
+            }
+            throw new UnsupportedOperationException(name);
+        });
+        ModelNode component = stub(ModelNode.class, (name, args) -> {
+            if (args.length == 0) return stub(ComponentMaterialList.class, (n,a) -> new String[]{"mat8","mat9"});
+            boolean active = args[0].equals("mat9");
+            return stub(Material.class, (n,a) -> {
+                if (n.equals("label")) return "ITO_" + args[0];
+                if (n.equals("isActive")) return active;
+                if (n.equals("selection")) return stub(XDLocalSelection.class, (m,b) ->
+                        active ? new int[]{5,3} : new int[]{3,5,8});
+                throw new UnsupportedOperationException(n);
+            });
+        });
+        j.model = stub(Model.class, (name, args) -> {
+            if (name.equals("result")) return results;
+            if (name.equals("param")) return stub(ModelParam.class, (n,a) -> new String[]{"L_ITO"});
+            if (name.equals("component")) return args.length > 0 ? component :
+                    stub(ModelNodeList.class, (n,a) -> new String[]{"comp1"});
+            throw new UnsupportedOperationException(name);
+        });
+        ExportDriver.exportBigTable(j, 1);
+        List<String> lines = Files.readAllLines(temp.resolve("electrodes.csv"));
+        List<String> cols = Arrays.asList(lines.get(0).split(","));
+        check(lines.size() == 4 && !lines.get(0).contains("_d8_") && !nodes.containsKey("bt_iv_1_8")
+                && !lines.get(0).contains("_hole_"), "inactive ITO material never adds the air hole");
+        for (int i = 1; i <= 3; i++) {
+            String[] row = lines.get(i).split(",");
+            check(Double.parseDouble(row[cols.indexOf("L_ITO_val")]) == i*100
+                    && Math.abs(Double.parseDouble(row[cols.indexOf("Qrh_ITO_lower_d3_W")])-0.02*i) < 1e-12
+                    && Math.abs(Double.parseDouble(row[cols.indexOf("Qrh_ITO_upper_d5_W")])-0.01*i) < 1e-12
+                    && Math.abs(Double.parseDouble(row[cols.indexOf("A_ITO_total_pct")])-1.5*i) < 1e-12,
+                    "each solution reselects both electrodes at " + i*100 + " nm");
+        }
+        j.outname = "invalid";
+        nodes.get("bt_iv_1_5").emptyVolume = true;
+        boolean rejected = false;
+        try { ExportDriver.exportBigTable(j, 1); }
+        catch (IllegalStateException e) { rejected = e.getMessage().contains("h100") && e.getMessage().contains("吸收域 5"); }
+        check(rejected && !Files.exists(temp.resolve("invalid.csv")), "empty volume cannot publish a false zero");
+        nodes.get("bt_iv_1_5").emptyVolume = false;
+        nodes.get("bt_iv_1_5").ignoreSelection = true;
+        rejected = false;
+        try { ExportDriver.exportBigTable(j, 1); }
+        catch (IllegalStateException e) { rejected = e.getMessage().contains("实际选域"); }
+        check(rejected && !Files.exists(temp.resolve("invalid.csv")), "selection readback must match the requested domain");
+        nodes.get("bt_iv_1_5").ignoreSelection = false;
+        nodes.values().forEach(node -> node.lossless = true);
+        j.outname = "lossless";
+        ExportDriver.exportBigTable(j, 1);
+        check(Files.readAllLines(temp.resolve("lossless.csv")).size() == 4
+                && j.details.stream().filter(s -> s.contains("整组为零")).count() == 3,
+                "zero heat over positive volumes is retained and reported per solution");
+    }
+
     static void checkSolverHistory(Path temp) throws Exception {
         ExportDriver.Job j = new ExportDriver.Job();
         j.jobDir = temp;
@@ -213,6 +335,7 @@ public class ExportContractTest {
         j.outdir=Files.createTempDirectory("TEMP_comsol_contract_");
         try {
             checkSweep(j.outdir);
+            checkElectrodeSweep(j.outdir);
             checkSolverHistory(j.outdir);
             checkRecipeSelection(j.outdir);
             Path file=j.outdir.resolve("rows.csv");

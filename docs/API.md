@@ -1,6 +1,6 @@
 ﻿# COMSOL 导出 CLI · API 文档
 
-> 最后更新：2026-12-11 · 对应 v1.20.5 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
+> 最后更新：2026-12-13 · 对应 v1.20.6 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
 > 接口与内部约定的参考手册，随版本持续更新。使用说明见 [README.md](../README.md)，配方写法见 [recipes/README.md](../recipes/README.md)。
 
 ## 1. 分层与调用链
@@ -219,7 +219,9 @@ CLI 生成，驱动逐行 `key=value` 读（不用 `java.util.Properties`，避�
 - `S11_re S11_im S21_re S21_im` 为模型端口参考面上的零阶复振幅分量。`phase_S11_rad`、`phase_S21_rad` 为对应复数的辐角（rad）。
 - `phase_T_minus_R_rad` 等于 `arg(S21 × conj(S11))`（主值，−π 至 π），`abs_phase_T_minus_R_rad` 为其绝对值。系数为零时对应相位和相位差留空，功率与解编号照常导出。
 - 参数列来自 `model.param().varnames()`，模型参数变了列自动变（`Params=all|none|名单`）。
-- 吸收域：`AbsDomains=auto` 时按材料名含 ITO 收集域，按 z 中心排序并在自动列名中保留域号。Component 指定组件，Material 可取材料标签或完整名称，Selection 可取命名域选择；也可显式 `3:lower,6:upper,9:hole`。
+- 吸收域：`AbsDomains=auto` 时只收集已启用且名称含 ITO 的材料域，按 z 中心排序并在自动列名中保留域号。Component 指定组件，Material 可取启用材料的标签或完整名称，Selection 可取命名域选择；也可显式 `3:lower,5:upper`。
+- `bigtable` 为每个解节点绑定数据集后重新设置并回读三维选域。在同一积分节点按解取热功率、体积和 z 一阶矩。选域不符、体积无效或自动识别的两层上下次序变化时导出失败，清单记录原因。体积有效但两层整组为零时保留原值并在清单提示核实。
+- 配方 01 逐行保留模型的 `L_ITO_val`，积分使用当前解的几何。清单记录每个解节点首点的各域体积、z 中心及可用的厚度参数。
 - 吸收百分比 = `100 × ∫AbsExpr dV / ewfd.Pin`；`T00/R00=|S21|²/|S11|²`（0 阶），`T_total/R_total=ewfd.Ttotal/Rtotal`（含衍射级）。
 - 表头全 ASCII，避免远程控制台/Excel 乱码。
 
@@ -411,6 +413,7 @@ static void exportFoo(Job j, int i) throws Exception {
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| v1.20.6 | 2026-12-13 | 修复波长域大表切换几何后电极热积分整组为零的问题。自动选域排除停用材料，支持去除 PMMA 和改变 ITO 厚度，逐解校验积分区域。 |
 | v1.20.5 | 2026-12-11 | 窗口标题只显示百分比；特征频率求解显示 COMSOL 原生累计进度，不估算剩余时间。 |
 | v1.20.4 | 2026-12-11 | 执行菜单按单/多作业分流；多作业支持初始空闲组分配、全体共组、逐个重采样与逐个手动选组。 |
 | v1.20.3 | 2026-12-08 | 修正作业日志目录为 `output/<对应结果文件夹>/log/`；显示与终止仍按模型结果文件夹识别作业。 |
