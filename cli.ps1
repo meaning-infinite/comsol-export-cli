@@ -172,7 +172,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.23.1'
+$script:CliVersion = 'v1.24.0'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -1434,8 +1434,10 @@ function Test-JobAlive($procId, $jobDir, $expectedStart) {
             if ([math]::Abs(($proc.StartTime.ToUniversalTime()-$start).TotalMilliseconds) -gt 2) { return $false }
         } catch { }
     }
-    $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $procId) -ErrorAction SilentlyContinue
-    # 无法读取命令行时可以继续观察，但不能据此终止进程。
+    # 受限桌面的 CIM 可能抛终止性错误。进程名与创建时间已核对，可继续观察。
+    # Stop-OneJob 仍须独立核对完整命令行，不能据此终止进程。
+    try { $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $procId) -ErrorAction Stop }
+    catch { return $true }
     if (-not $p.CommandLine) { return $true }
     return (Test-JobCommand $p $jobDir)
 }
@@ -2505,6 +2507,9 @@ function Start-SolvePhase($job) {
         }
         [IO.File]::WriteAllText($launchFile,$launchInfo)
         $runner = Join-Path $ScriptDir 'driver\Invoke-BatchSolve.ps1'
+        if ($job.pinnedDriver -and [IO.Directory]::Exists($job.pinnedDriver)) {
+            $runner = Join-Path $job.pinnedDriver 'Invoke-BatchSolve.ps1'
+        }
         $shell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $options = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"' + $runner + '"'),'-LaunchFile',('"' + $launchFile + '"'))
         $start = @{ FilePath=$shell; ArgumentList=$options; WindowStyle='Hidden'; WorkingDirectory=$job.jobDir; PassThru=$true }
@@ -2709,6 +2714,7 @@ function Start-ExportPhase($job) {
         $javaExe = Join-Path $comsolRoot 'java\win64\jre\bin\java.exe'
     }
     if ($job.driverDir) { $driverDir = $job.driverDir }
+    if ($job.pinnedDriver -and [IO.Directory]::Exists($job.pinnedDriver)) { $driverDir = $job.pinnedDriver }
     Set-JobPhase $job 'export'
     $logFile = Join-Path $job.jobDir 'driver.log'
     $errFile = Join-Path $job.jobDir 'driver.err'
@@ -3338,7 +3344,7 @@ function Open-QueueGuard {
     }
 }
 
-function Publish-JobBatch {
+function Publish-JobBatch($TerminalSession = $null) {
     if ($DryRun -or -not $publishReady -or -not $plans.Count) { throw '没有待提交的作业。' }
     $outDir = Join-Path $Root 'output'
     $solvedRoot = Join-Path $Models 'solved'
@@ -3365,6 +3371,10 @@ function Publish-JobBatch {
         }
         if ($heapMB -gt 0 -and $heapMB -gt (Get-MemoryPool $active (Get-AvailableHeapPool))) { throw '请求的 Java 堆超出可用内存预算' }
         $cpuBatchId = [guid]::NewGuid().ToString('N')
+        # A second window opening as the queue is published must not adopt this batch.
+        if ($TerminalSession -and -not (Open-TerminalBatch $TerminalSession $cpuBatchId)) {
+            throw '本次作业已被其他窗口接管，请重试。'
+        }
         $cpuOrder = 0
         $jobs = @(foreach ($plan in $plans) {
             $m = $plan.model
@@ -3422,6 +3432,7 @@ function Publish-JobBatch {
                 pid = 0; jobDir = $jobDir; outDir = $outDir; resultDir = $resultDir; solvedFile = $solvedFile
                 cores = $Cores; heapMB = $heapMB; requestedCpuGroup = $plan.cpuGroup
                 cpuMode = $cpuMode; cpuBatchId = $cpuBatchId; cpuOrder = $cpuOrder
+                tui = [bool]$TuiRequest; pinnedDriver = $(if ($TuiRequest) { $pinnedDriver })
                 created = (Get-Date).ToString('o'); started = ''
                 status = 'pending'; mode = $(if ($solveOnly) { 'solve-only' } elseif ($doSolve) { 'solve' } else { 'export' })
             }

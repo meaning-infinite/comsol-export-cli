@@ -1,4 +1,6 @@
 ﻿#requires -Version 5.1
+. (Join-Path $PSScriptRoot 'TerminalState.ps1')
+. (Join-Path $PSScriptRoot 'TerminalUpdates.ps1')
 # Console input and rendering run independently. Only this thread touches the queue.
 function Get-TerminalCatalog([string]$folder) {
     $raw = @(if ([IO.Directory]::Exists($folder)) { Get-ModelFiles $folder })
@@ -18,51 +20,70 @@ function Set-TerminalCatalog($ui, $catalog) {
         if ($m.Missing) { '[失效] solved/' + $m.Name } else { 'solved/' + [IO.Path]::GetFileName($m.FullName) }
     })
     $ui.SetCatalog([string[]]$raw, [string[]]$solved, [string[]]@($catalog.Recipes | ForEach-Object { $_.Name }))
-    $ui.Notify($catalog.Issue, $false)
+    $ui.Notify($catalog.Issue)
 }
 
-function Get-TerminalJobs($queue) {
-    $history = @($queue | Where-Object { $_.status -notin @('pending','running') } | Select-Object -Last 12)
-    [array]::Reverse($history)
-    $ordered = @($queue | Where-Object status -eq 'running') + @($queue | Where-Object status -eq 'pending') + $history
-    foreach ($job in $ordered) {
-        $row = [ComsolCli.UiJob]::new()
-        $row.Dir = $job.jobDir
-        $row.Name = Get-JobName $job
-        $row.Status = $job.status
-        if ($null -ne $job.cpuGroup) { $row.Group = $job.cpuGroup }
-        elseif ($null -ne $job.requestedCpuGroup) { $row.Group = $job.requestedCpuGroup }
-        elseif ($job.status -eq 'running' -and [ComsolCli.CpuGroups]::Topology().Length -eq 1) { $row.Group = 0 }
-        if ($null -ne $job.duration) { $row.Elapsed = $job.duration }
-        $row.Detail = $job.recipe
-        if ($job.mode -eq 'solve-only') { $row.Detail = '仅求解' }
-        switch ($job.status) {
-            'running' {
-                $info = Get-ProgressInfo $job
-                $row.Export = $info.Phase -eq 'export'
-                $row.Stage = '{0} {1}/{2}' -f $info.PhaseLabel,$info.PhaseNo,$info.PhaseAll
-                $row.Detail = ($info.StageName + '  ' + $info.StageDetail).Trim()
-                $row.Pct = $info.Pct
-                $row.Elapsed = $info.TotalElapsed
-                $row.Eta = $info.Eta
-                $row.At = $info.SampledAt
-            }
-            'pending' { $row.Stage = '排队' }
-            'done' {
-                $row.Pct = 100
-                if ($job.mode -eq 'solve-only') {
-                    $row.Stage = '求解完成'
-                    $row.Detail = 'solved/' + [IO.Path]::GetFileName($job.solvedFile)
-                } else { $row.Stage = '导出完成' }
-            }
-            'failed' {
-                $row.Stage = '失败'
-                $row.Detail = (@($job.solveError,$job.cpuPlacementError,$job.exitcode) | Where-Object { $_ }) -join '  '
-            }
-            default { $row.Stage = '已终止' }
+function ConvertTo-TerminalRow($job) {
+    $row = [ComsolCli.UiJob]::new()
+    $row.Dir = $job.jobDir
+    $row.Name = Get-JobName $job
+    if ($job.created -match '^\d{4}-(\d{2}-\d{2})T(\d{2}:\d{2})') { $row.When = $Matches[1] + ' ' + $Matches[2] }
+    $row.Status = $job.status
+    if ($null -ne $job.cpuGroup) { $row.Group = $job.cpuGroup }
+    elseif ($null -ne $job.requestedCpuGroup) { $row.Group = $job.requestedCpuGroup }
+    elseif ($job.status -eq 'running' -and [ComsolCli.CpuGroups]::Topology().Length -eq 1) { $row.Group = 0 }
+    if ($null -ne $job.duration) { $row.Elapsed = $job.duration }
+    $row.Detail = $job.recipe
+    if ($job.mode -eq 'solve-only') { $row.Detail = '仅求解' }
+    switch ($job.status) {
+        'running' {
+            $info = Get-ProgressInfo $job
+            $row.Export = $info.Phase -eq 'export'
+            $row.Stage = '{0} {1}/{2}' -f $info.PhaseLabel,$info.PhaseNo,$info.PhaseAll
+            $row.Detail = ($info.StageName + '  ' + $info.StageDetail).Trim()
+            $row.Pct = $info.Pct
+            $row.Elapsed = $info.TotalElapsed
+            $row.Eta = $info.Eta
+            $row.At = $info.SampledAt
         }
-        $row
+        'pending' { $row.Stage = '排队' }
+        'done' {
+            $row.Pct = 100
+            if ($job.mode -eq 'solve-only') {
+                $row.Stage = '求解完成'
+                $row.Detail = 'solved/' + [IO.Path]::GetFileName($job.solvedFile)
+            } else { $row.Stage = '导出完成' }
+        }
+        'failed' {
+            $row.Stage = '失败'
+            $row.Detail = (@($job.solveError,$job.cpuPlacementError,$job.exitcode) | Where-Object { $_ }) -join '  '
+        }
+        default { $row.Stage = '已终止' }
     }
+    $row
+}
+
+# Session membership is assigned at submission. Shared jobs never reach log sampling.
+function Get-TerminalSnapshot($tracked, $previous = $null) {
+    if (-not $previous) {
+        $rows = [Collections.Generic.List[ComsolCli.UiJob]]::new()
+        $workers = @{}
+        if ($tracked.Count) {
+            foreach ($job in @(Get-Queue)) {
+                if (-not $tracked.Contains([string]$job.jobDir)) { continue }
+                if ($job.status -eq 'running') {
+                    $workers[$rows.Count] = $job
+                    $rows.Add($null)
+                } else { $rows.Add((ConvertTo-TerminalRow $job)) }
+            }
+        }
+        $previous = [pscustomobject]@{ Rows=$rows.ToArray(); Workers=$workers }
+    }
+    # Between queue changes only live rows need fresh progress data.
+    foreach ($i in $previous.Workers.Keys) {
+        $previous.Rows[$i] = ConvertTo-TerminalRow $previous.Workers[$i]
+    }
+    $previous
 }
 
 function Start-BatchController([string]$id) {
@@ -77,7 +98,7 @@ function Start-BatchController([string]$id) {
     [Diagnostics.Process]::Start($si)
 }
 
-function Submit-Terminal($TuiRequest, $catalog) {
+function Submit-Terminal($TuiRequest, $catalog, $terminalSession) {
     $Stamp = Get-Date -Format 'yyyyMMddHHmm'
     $solveOnly = $TuiRequest.Mode -eq 1
     $doSolve = $TuiRequest.Mode -ne 2
@@ -102,17 +123,21 @@ function Submit-Terminal($TuiRequest, $catalog) {
     }
     . (Join-Path $driverDir 'Submission.ps1') 6>$null
     if (-not $publishReady) { throw '已取消' }
-    $jobs = @(Publish-JobBatch)
-    try { Start-BatchController $jobs[0].cpuBatchId }
+    $pinnedDriver = Get-TerminalWorkerFiles $driverDir $solveOnly
+    $jobs = @(Publish-JobBatch -TerminalSession $terminalSession)
+    try { $controller = Start-BatchController $jobs[0].cpuBatchId }
     catch { throw '已入队，未启动。请运行 run.bat -Resume' }
+    [pscustomobject]@{ Controller=$controller; Dirs=[string[]]$jobs.jobDir }
 }
 
-function Stop-TerminalJob([string]$dir) {
+function Stop-TerminalJob([string]$dir, $tracked) {
     $lock = Enter-StateWrite
     try {
         $queue = @(Get-Queue)
         Initialize-HandoffStates $queue
-        $targets = @($queue | Where-Object { $_.jobDir -eq $dir -and $_.status -eq 'running' })
+        $targets = @($queue | Where-Object {
+            $_.jobDir -eq $dir -and $_.status -eq 'running' -and $tracked.Contains([string]$_.jobDir)
+        })
         if ($targets.Count -ne 1 -or [IO.File]::Exists((Join-Path $dir 'exported'))) { return '作业已结束' }
         $note = Stop-OneJob $targets[0]
         Save-Queue $queue
@@ -126,10 +151,20 @@ function Start-Terminal {
     Initialize-CpuGroups
     $ui = [ComsolCli.Terminal]::new($script:CliVersion, [ComsolCli.CpuGroups]::Topology())
     $controllers = [Collections.ArrayList]::new()
+    $session = New-TerminalSession
+    $updates = $null
+    $restart = $env:COMSOL_EXPORT_RESTORE
+    $env:COMSOL_EXPORT_RESTORE = $null
     try {
         if (-not $ui.Start()) { $script:UseTerminal = $false; return }
         $catalog = Get-TerminalCatalog $Models
         Set-TerminalCatalog $ui $catalog
+        $updates = New-TerminalUpdater
+        Show-TerminalUpdate $updates $ui
+        try {
+            Restore-TerminalSession $session $restart 3>$null
+            if ($session.Dirs.Count) { $ui.Submitted($session.Focus) }
+        } catch { $ui.Notify($_.Exception.Message) }
         $last = $null
         $poll = [datetime]::MinValue
         $watching = $false
@@ -146,48 +181,78 @@ function Start-Terminal {
                         }
                         'Submit' {
                             $guard = Open-QueueGuard
-                            try { [void]$controllers.Add((Submit-Terminal $request $catalog 3>$null)) }
+                            try { $batch = Submit-Terminal $request $catalog $session 3>$null }
                             finally { $guard.Dispose() }
-                            $ui.Notify('', $true)
+                            [void]$controllers.Add($batch.Controller)
+                            $session.Dirs.UnionWith($batch.Dirs)
+                            $ui.Submitted($batch.Dirs[0])
+                        }
+                        'History' { $ui.SetHistory([ComsolCli.UiJob[]]@(Get-TerminalHistory 3>$null)) }
+                        'Toggle' {
+                            Update-TerminalPreference $updates $ui $request.Mode
+                            $ui.Notify('')
+                        }
+                        'Check' {
+                            Start-TerminalUpdate $updates $ui -Manual
+                            $ui.Notify('')
+                        }
+                        'Install' {
+                            Start-TerminalUpdate $updates $ui -Install
+                            $ui.Notify('')
                         }
                         'Kill' {
                             $guard = Open-QueueGuard
-                            try { $message = Stop-TerminalJob $request.JobDir 3>$null }
+                            try { $message = Stop-TerminalJob $request.JobDir $session.Dirs 3>$null }
                             finally { $guard.Dispose() }
-                            $ui.Notify($message, $false)
+                            $ui.Notify($message)
                         }
                     }
-                } catch { $ui.Notify($_.Exception.Message, $false) }
+                } catch { $ui.Notify($_.Exception.Message) }
                 $last = $null
             }
-            if (-not $ui.Watching) { $watching = $false; continue }
+            try { Step-TerminalUpdate $updates $ui }
+            catch { $ui.Notify($_.Exception.Message) }
+            if ($updates.Restart) { break }
+            if (-not $ui.Watching -or -not $session.Dirs.Count) { $watching = $false; continue }
             if ($watching -and $last -and [datetime]::UtcNow -lt $poll) { continue }
             $poll = [datetime]::UtcNow.AddSeconds(1)
             try {
                 foreach ($controller in @($controllers)) {
                     if (-not $controller.HasExited) { continue }
-                    if ($controller.ExitCode -eq 1) { $ui.Notify('调度中断，可用 run.bat -Resume 接续', $false) }
+                    if ($controller.ExitCode -eq 1) { $ui.Notify('调度中断，可用 run.bat -Resume 接续') }
                     $controllers.Remove($controller)
                     $controller.Dispose()
                 }
                 $stampNow = [IO.File]::GetLastWriteTimeUtc($QueueFile)
                 $changed = $last -ne $stampNow
-                if ($changed) {
-                    $queue = @(Get-Queue 3>$null)
-                    # A log tick needs only the live workers. Rebuild other rows on queue changes.
-                    $workers = @($queue | Where-Object status -eq 'running')
-                    $otherRows = @(Get-TerminalJobs @($queue | Where-Object status -ne 'running'))
+                if ($changed) { $snapshot = $null }
+                if ($changed -or $snapshot.Workers.Count -or -not $watching) {
+                    $snapshot = Get-TerminalSnapshot $session.Dirs $snapshot 3>$null
+                    $ui.SetJobs($snapshot.Rows)
                     $last = $stampNow
                 }
-                if ($workers.Count -or $changed -or -not $watching) {
-                    $rows = @(Get-TerminalJobs $workers) + $otherRows
-                    $ui.SetJobs([ComsolCli.UiJob[]]$rows)
-                }
-            } catch { $ui.Notify($_.Exception.Message, $false) }
+            } catch { $ui.Notify($_.Exception.Message) }
             $watching = $true
         }
+        $saveName = if ($updates.Restart) { [guid]::NewGuid().ToString('N') } else { 'last' }
+        Save-TerminalSession $session $ui $saveName
     } finally {
         $ui.Dispose()
+        foreach ($lease in $session.Leases.Values) { $lease.Dispose() }
         foreach ($controller in $controllers) { $controller.Dispose() }
+        if ($updates.Worker) {
+            $updates.Worker.Stop()
+            $updates.Worker.Dispose()
+        }
+    }
+    if ($updates.Restart) {
+        # A fresh CLR loads the new compiled UI. Controllers and model processes keep running.
+        $env:COMSOL_EXPORT_RESTORE = $saveName
+        $options = @('-Models',$Models,'-ComsolPath',$comsolBatch,'-Cores',$Cores)
+        if ($Heap) { $options += @('-Heap',$Heap) }
+        try {
+            & (Join-Path $PSHOME 'powershell.exe') -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir 'cli.ps1') @options
+            $script:CliExit = $LASTEXITCODE
+        } finally { $env:COMSOL_EXPORT_RESTORE = $null }
     }
 }

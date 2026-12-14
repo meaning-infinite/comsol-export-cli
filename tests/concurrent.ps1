@@ -14,7 +14,11 @@ $success = $false
 
 function Read-Jobs {
     if (-not [IO.File]::Exists($queueFile)) { return }
-    $f = [IO.File]::Open($queueFile,'Open','Read',[IO.FileShare]'ReadWrite, Delete')
+    # Replacement can briefly invalidate the existence check above.
+    for ($try = 0; ; $try++) {
+        try { $f = [IO.File]::Open($queueFile,'Open','Read',[IO.FileShare]'ReadWrite, Delete'); break }
+        catch [IO.FileNotFoundException] { if ($try -ge 4) { throw }; Start-Sleep -Milliseconds 25 }
+    }
     $r = [IO.StreamReader]::new($f)
     try { $r.ReadToEnd() | ConvertFrom-Json | ForEach-Object { $_ } } finally { $r.Dispose() }
 }
@@ -283,34 +287,54 @@ $Models = Resolve-ModelsFolder $Models
 Initialize-CpuGroups
 $ui = [ComsolCli.Terminal]::new($script:CliVersion, [ComsolCli.CpuGroups]::Topology())
 try {
+    $session = New-TerminalSession
+    $tracked = $session.Dirs
+    if ((Get-TerminalSnapshot $tracked).Rows.Count) { throw 'New window inherited another batch' }
     $catalog = Get-TerminalCatalog $Models
     Set-TerminalCatalog $ui $catalog
     foreach ($key in 'W','M','Tab','S','Enter') { $ui.Key($key,0,$false,$false) }
     $request = $ui.Next(100)
     if ($request.Kind -ne 'Submit' -or $request.Mode -ne 1 -or $request.Groups[0] -ne 0) { throw 'Key bindings' }
     $guard = Open-QueueGuard
-    try { $child = Submit-Terminal $request $catalog } finally { $guard.Dispose() }
+    try { $batch = Submit-Terminal $request $catalog $session } finally { $guard.Dispose() }
+    $tracked.UnionWith($batch.Dirs)
+    $ui.Submitted($batch.Dirs[0])
+    $child = $batch.Controller
     if (-not $child.WaitForExit(40000) -or $child.ExitCode -ne 0) { throw 'Background controller failed or timed out' }
-    $rows = @(Get-TerminalJobs @(Get-Queue))
-    if ($rows[0].Stage -ne '求解完成' -or $rows[0].Detail -ne 'solved/I.mph') { throw 'Missing solve-only handoff' }
+    $rows = (Get-TerminalSnapshot $tracked).Rows
+    $ui.SetJobs($rows)
+    if ($rows.Count -ne 1 -or $rows[0].Dir -ne $batch.Dirs[0] -or $rows[0].Stage -ne '求解完成' -or $rows[0].Detail -ne 'solved/I.mph') { throw 'Missing solve-only handoff' }
     $child.Dispose()
     $java = Join-Path $Root 'installation/java/win64/jre/bin/java.exe'
     [IO.File]::Move($java+'.disabled',$java)
-    $ui.Notify('',$true)
     $catalog = Get-TerminalCatalog $Models
     Set-TerminalCatalog $ui $catalog
     foreach ($key in 'N','M','Tab','Tab','Enter') { $ui.Key($key,0,$false,$false) }
     $request = $ui.Next(100)
     if ($request.Mode -ne 2 -or $request.Recipes.Count -ne 1) { throw 'Export keys' }
     $guard = Open-QueueGuard
-    try { $child = Submit-Terminal $request $catalog } finally { $guard.Dispose() }
+    try { $batch = Submit-Terminal $request $catalog $session } finally { $guard.Dispose() }
+    $tracked.UnionWith($batch.Dirs)
+    $ui.Submitted($batch.Dirs[0])
+    $child = $batch.Controller
     if (-not $child.WaitForExit(40000) -or $child.ExitCode -ne 0) { throw 'Terminal export failed or timed out' }
     $child.Dispose()
     $exportJob = @(Get-Queue)[-1]
-    if ($exportJob.model -ne $catalog.Solved[0].FullName -or $exportJob.status -ne 'done' -or
+    $snapshot = Get-TerminalSnapshot $tracked
+    $ui.SetJobs($snapshot.Rows)
+    if ($snapshot.Rows.Count -ne 2 -or $snapshot.Rows[0].Dir -ne $rows[0].Dir -or
+        $snapshot.Rows[1].Dir -ne $exportJob.jobDir) { throw 'Batches lost, reordered or mixed with another controller' }
+    $ui.Key('Delete',0,$false,$false)
+    $ui.SetJobs((Get-TerminalSnapshot $tracked).Rows)
+    $page = ($ui.Frame(90,24) -replace '\x1b\[[0-9;]+m','') -join ''
+    if ($page -notmatch '求解完成' -or $page -match '导出完成' -or $ui.Next(0) -or
+        (Get-TerminalSnapshot $tracked).Rows.Count -ne 2) { throw 'Removing a result edited the queue or lost focus' }
+    if (-not [IO.File]::Exists((Join-Path $exportJob.pinnedDriver 'ExportDriver.class')) -or
+        -not [IO.File]::Exists((Join-Path $exportJob.pinnedDriver 'Invoke-BatchSolve.ps1'))) { throw 'TUI worker files not pinned' }
+    if (-not $exportJob.tui -or $exportJob.model -ne $catalog.Solved[0].FullName -or $exportJob.status -ne 'done' -or
         $exportJob.mode -ne 'export' -or [IO.File]::Exists((Join-Path $exportJob.jobDir 'launch-solve.txt')) -or
         -not [IO.File]::Exists((Join-Path $exportJob.jobDir 'exported'))) { throw 'Saved model was not exported directly' }
-} finally { $ui.Dispose() }
+} finally { $ui.Dispose(); foreach ($lease in $session.Leases.Values) { $lease.Dispose() } }
 '@
     [IO.File]::WriteAllText((Join-Path $scriptDir 'TEMP_submit.ps1'),$entry,[Text.Encoding]::UTF8)
     $terminal = Start-Controller ('-ComsolPath "'+$batch+'" -Models "..\models"') -Direct -Entry 'TEMP_submit.ps1'
@@ -320,7 +344,7 @@ try {
     Wait-ExitCode $terminal 0
     if ($ji.requestedCpuGroup -ne 0 -or [IO.File]::Exists((Join-Path $ji.jobDir 'launch.txt')) -or
         [IO.File]::ReadAllText((Join-Path $ji.resultDir 'EXPORT_MANIFEST.md')) -notmatch '导出 未请求') { throw 'Terminal solve-only handoff' }
-    Write-Output 'PASS terminal selection, manual G0, hidden batch, saved solve-only result and direct export'
+    Write-Output 'PASS terminal selection, manual G0, hidden controller, solve-only and export in one session, local dismissal'
     $success = $true
 } finally {
     # Release any fixture worker on assertion failure without touching other processes.

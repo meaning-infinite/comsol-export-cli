@@ -7,6 +7,11 @@ param(
     [string]$Source = '',         # 指定一个 zip 直链（内网镜像）
     [string]$InstallDir = '',     # 从新包更新旧安装时使用
     [switch]$AutoOffline,         # 从工具目录的 dist 自动选包
+    [switch]$CheckOnly,
+    [switch]$SkipOnline,
+    [switch]$SkipOffline,
+    [switch]$TerminalUpdate,
+    [string]$Commit,
     [version]$ExpectedVersion     # 自动选包后，在安装前核对包内版本
 )
 $ErrorActionPreference = 'Stop'
@@ -32,7 +37,8 @@ function Get-CliVersion([string]$text) {
     return [version]$Matches[1]
 }
 
-function Find-OfflinePackage([string]$dist) {
+function Find-OfflinePackage([string]$dist, [switch]$Optional) {
+    if ($Optional -and -not [IO.Directory]::Exists($dist)) { return }
     if (-not [IO.Directory]::Exists($dist)) { throw "请将离线发布包放入 $dist 后重试。" }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $packages = foreach ($file in Get-ChildItem -LiteralPath $dist -Filter '*.zip' -File) {
@@ -51,8 +57,58 @@ function Find-OfflinePackage([string]$dist) {
         [pscustomobject]@{ Version=$version; File=$file; Modified=$file.LastWriteTimeUtc; Name=$file.Name }
     }
     $latest = $packages | Sort-Object Version,Modified,Name -Descending | Select-Object -First 1
-    if (-not $latest) { throw "在 $dist 中找不到 COMSOL 导出 CLI 离线发布包。" }
+    if (-not $latest -and -not $Optional) { throw "在 $dist 中找不到 COMSOL 导出 CLI 离线发布包。" }
     return $latest
+}
+
+# The TUI checks in a background runspace. Never prompt for credentials or use
+# third-party mirrors. An available local package short-circuits all network I/O.
+function Get-AvailableUpdate {
+    $installed = Get-CliVersion ([IO.File]::ReadAllText((Join-Path $ScriptDir 'cli.ps1')))
+    $result = [pscustomobject]@{ Version=''; Offline=''; Commit=''; RepoState='未检测'; Message='已是最新版' }
+    if (-not $SkipOffline) {
+        $package = Find-OfflinePackage (Join-Path $ScriptDir 'dist') -Optional
+        if ($package -and $package.Version -gt $installed) {
+            $result.Version = $package.Version.ToString()
+            $result.Offline = $package.File.FullName
+            $result.RepoState = '已跳过'
+            $result.Message = '已找到新版离线包'
+            return $result
+        }
+    }
+    if ($SkipOnline) {
+        $result.Message = '未发现新版离线包'
+        return $result
+    }
+    try {
+        $header = @{ 'User-Agent' = 'comsol-export-update' }
+        $url = "https://api.github.com/repos/$Repo/commits/$Branch"
+        $head = Invoke-RestMethod -Uri $url -Headers $header -TimeoutSec 6 -UseBasicParsing
+        $sha = [string]$head.sha
+        if ($sha -notmatch '^[0-9a-f]{40}$') { throw '无效的提交号' }
+        $url = "https://raw.githubusercontent.com/$Repo/$sha/cli.ps1"
+        $response = Invoke-WebRequest -Uri $url -Headers $header -TimeoutSec 6 -UseBasicParsing
+        $latest = Get-CliVersion ([Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray()))
+        $result.RepoState = '已连接'
+        if ($latest -gt $installed) {
+            $result.Version = $latest.ToString()
+            $result.Commit = $sha
+            $result.Message = '已找到 GitHub 新版'
+        }
+    } catch {
+        $result.RepoState = '连接失败'
+        $result.Message = '未能检查在线版本'
+    }
+    return $result
+}
+
+if ($CheckOnly) { Get-AvailableUpdate; return }
+if ($TerminalUpdate) {
+    if (-not $ExpectedVersion -or $Source -or $InstallDir -or $AutoOffline -or
+        (-not $Offline -and $Commit -notmatch '^[0-9a-f]{40}$')) { throw '缺少有效更新信息' }
+    if (-not $Offline) {
+        $Source = "https://codeload.github.com/$Repo/zip/$Commit"
+    }
 }
 
 if ($AutoOffline) {
@@ -161,9 +217,9 @@ function Repair-Driver {
 
 
 # ---------- 路线 A：已是 git 仓库 ----------
-$git = Get-Command git -ErrorAction SilentlyContinue
 $isGit = Test-Path -LiteralPath (Join-Path $ScriptDir '.git')
-if ($isGit -and $git -and -not $Offline -and -not $Source) {
+$git = if ($isGit) { Get-Command git -ErrorAction SilentlyContinue }
+if ($isGit -and $git -and -not $Offline -and -not $Source -and -not $TerminalUpdate) {
     Write-Host '[1/2] 连接 GitHub 并拉取 ...' -ForegroundColor Cyan
     $ErrorActionPreference = 'Continue'
     & git -C $ScriptDir -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 fetch --depth 1 origin $Branch 2>&1 |
@@ -182,7 +238,7 @@ if ($isGit -and $git -and -not $Offline -and -not $Source) {
 
 # ---------- 路线 B：下载 zip 覆盖 ----------
 $tok = $env:GITHUB_TOKEN
-if (-not $tok -and (Test-Path -LiteralPath $tokFile)) { $tok = (Get-Content -LiteralPath $tokFile -Raw).Trim() }
+if (-not $TerminalUpdate -and -not $tok -and (Test-Path -LiteralPath $tokFile)) { $tok = (Get-Content -LiteralPath $tokFile -Raw).Trim() }
 
 function Get-Package([string]$token) {
     $stamp = Get-Date -Format 'yyyyMMddHHmmss'
@@ -216,7 +272,15 @@ function Get-Package([string]$token) {
     return ('ERR:' + $lastErr)
 }
 
-if ($Offline) {
+if ($TerminalUpdate -and -not $Offline) {
+    $res = Join-Path $env:TEMP ('TEMP_comsol_online_' + [guid]::NewGuid().ToString('N') + '.zip')
+    try {
+        Invoke-WebRequest -Uri $Source -OutFile $res -UseBasicParsing -TimeoutSec 60 -Headers @{'User-Agent'='comsol-export-update'}
+    } catch {
+        [IO.File]::Delete($res)
+        throw '下载失败，请检查 GitHub 连接'
+    }
+} elseif ($Offline) {
     if (-not (Test-Path -LiteralPath $Offline)) { Fail ('离线包不存在：' + $Offline) 11 }
     Write-Host ('[1/3] 使用离线包：' + $Offline) -ForegroundColor Cyan
     $res = (Resolve-Path -LiteralPath $Offline).Path
@@ -281,6 +345,9 @@ try {
         }
     } elseif ($Offline) { throw '离线包缺少 PACKAGE_FILES.json，请使用当前 pack.ps1 重新打包' }
 
+    if ($TerminalUpdate -and -not $Offline -and -not $roots[0].Name.EndsWith('-' + $Commit)) {
+        throw '下载包与检查到的提交不一致'
+    }
     if ($ExpectedVersion -and (Get-CliVersion ([IO.File]::ReadAllText((Join-Path $pkg 'cli.ps1')))) -ne $ExpectedVersion) {
         throw 'ZIP 文件名与包内 CLI 版本不符。'
     }
@@ -292,6 +359,10 @@ try {
     if ($ExpectedVersion -and [IO.File]::Exists($installedCli)) {
         $installedVersion = Get-CliVersion ([IO.File]::ReadAllText($installedCli))
         if ($installedVersion -gt $ExpectedVersion) { throw "已安装 v$installedVersion，跳过旧包 v$ExpectedVersion。" }
+    }
+    if ($TerminalUpdate -and $isGit -and $git) {
+        $changes = @(& git -C $ScriptDir status --porcelain --untracked-files=no)
+        if ($LASTEXITCODE -or $changes.Count) { throw '本地有修改，已保留原文件' }
     }
     Write-Host '[3/3] 备份并安装 ...' -ForegroundColor Cyan
     foreach ($rel in $files) {

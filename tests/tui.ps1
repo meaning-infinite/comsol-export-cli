@@ -22,6 +22,10 @@ try {
     $first = Frame
     Assert ($first -match '(?m)█▀▀.*v9\.8\.7\r?$' -and $first -match '总占用 63%' -and
         $first -match 'G0 16核 .*50%' -and $first -match 'G1 8核 .*88%') 'raised title, version and weighted CPU levels'
+    Assert ($first -match 'N +新建作业 +P +作业进度' -and (Frame 42 12) -match 'N +新建 +P +进度') 'spacious tabs with compact labels in narrow consoles'
+    Press P
+    Assert ((Frame) -match '本窗口暂无作业') 'new session starts empty'
+    Press N
     $paint = $ui.Frame(80,24) -join ''
     Assert ($paint.Contains('48;2;29;44;67m') -and $paint.Contains('48;2;27;65;64m') -and
         $paint.Contains('48;2;21;43;48m')) 'section, cursor and selected item have distinct backgrounds'
@@ -49,40 +53,96 @@ try {
     $cmd = $ui.Next(100)
     Assert ($cmd.Kind -eq 'Submit' -and ($cmd.Models -join ',') -eq ("0," + $pageRows) -and
         ($cmd.Recipes -join ',') -eq '0,2' -and $cmd.Groups[0] -eq 1) 'space multi-selection, paging and CPU group wrap'
-    $ui.Notify('',$true)
+    $ui.Submitted('one')
     $running = [ComsolCli.UiJob]@{Name='测试';Dir='one';Status='running';Group=0;Stage='求解 1/1'
         Elapsed=93720;Pct=62;Eta=120;At=[datetime]'2026-12-14 23:59';Detail='运行'}
-    $recent = @(1..12 | ForEach-Object {
-        [ComsolCli.UiJob]@{Name="历史_$_"; Dir="done$_"; Status='done'; Stage='求解完成'; Pct=100; Elapsed=123}
+    $done = @(1..32 | ForEach-Object {
+        [ComsolCli.UiJob]@{Name="已完成_$_"; Dir="done$_"; Status='done'; Stage='求解完成'; Pct=100; Elapsed=123; Detail="solved/$_.mph"}
     })
     $pending = [ComsolCli.UiJob]@{Name='等待模型'; Dir='ready'; Status='pending'; Stage='排队'}
-    $ui.SetJobs($recent)
-    Assert ((Frame) -notmatch '历史_|求解完成|100%' -and (Frame) -match '当前没有运行') 'opening an idle queue does not show old results'
-    $ui.SetJobs(@($running,$pending)+$recent)
+    $all = @($running,$pending)+$done
+    $ui.SetJobs($all)
     $progress = Frame
-    Assert ($progress -match '运行 1 +排队 1' -and $progress -match '等待模型' -and
-        $progress -notmatch '历史_|求解完成|100%') 'only live and queued jobs appear on the progress page'
-    Press S
-    Press H
-    Assert ((Frame) -match '历史_1' -and (Frame) -notmatch '等待模型|100%') 'history uses concise rows without progress bars'
-    Press K
-    Press Y
-    Assert ($null -eq $ui.Next(0)) 'read-only history cannot target a worker'
-    Press End
-    Assert ((Frame) -match '历史_12') 'scroll to final history item'
-    Press Escape
-    Assert ((Frame) -match '› 排队 +等待模型') 'returning from history keeps focus on the same active job'
-    Press W
+    Assert ($progress -match '运行 1 +排队 1 +完成 32' -and $progress -match '等待模型' -and
+        $progress -match '已完成_1 ' -and $progress -notmatch '最近记录|100%|Del ' -and
+        $progress -match 'K +终止') 'jobs are in submission order, completed jobs have no progress bar'
     Assert ($progress -match '62%' -and $progress -match '1d 2h 2m' -and $progress -match '~2m  @00:01⁺¹' -and
         $progress -match 'v9\.8\.7' -and $progress -match 'G0 +50%' -and $progress -notmatch 'min') 'phase meter, d h m, midnight forecast, CPU and right-aligned version'
+    Press Delete
+    Press S
+    Press Delete
     Press K
-    $running.Dir = 'two'
-    $ui.SetJobs(@($running))
     Press Y
-    Assert ($ui.Next(100).JobDir -eq 'one') 'a changed queue cannot redirect a termination'
-    $ui.Notify('',$false)
-    $ui.SetJobs(@([ComsolCli.UiJob]@{Dir='two';Name='本轮结果';Status='done';Stage='求解完成'}) + $recent)
-    Assert ((Frame) -match '本轮结果' -and (Frame) -notmatch '历史_') 'show just the observed completion when the queue drains'
+    Assert ((Frame) -match '› 排队 +等待模型' -and (Frame) -match '1 +排队 1 +完成 32' -and $null -eq $ui.Next(0)) 'Delete ignores live and pending jobs, K ignores pending jobs'
+    Press H
+    Assert ($ui.Next(0).Kind -eq 'History') 'history is read only on demand'
+    $ui.SetHistory($done)
+    Press End; Press Delete; Press K; Press Y
+    Assert ((Frame) -match '历史记录 +32/32' -and (Frame) -match '已完成_32 ' -and $null -eq $ui.Next(0)) 'history scrolls and cannot dismiss or terminate jobs'
+    Press H
+    Assert ((Frame) -match '› 排队 +等待模型') 'leaving history restores the focused job'
+    Press F2
+    Assert ((Frame) -match '自动检测在线更新' -and (Frame) -match '自动检测离线更新') 'F2 exposes update preferences'
+    Press Enter
+    Assert ($ui.Next(0).Kind -eq 'Check') 'manual check is the default action'
+    $ui.Notify('')
+    Press W; Press Spacebar
+    $toggle = $ui.Next(0)
+    Assert ($toggle.Kind -eq 'Toggle' -and $toggle.Mode -eq 2) 'toggle offline checks by keyboard'
+    $ui.Notify('')
+    Press Escape
+    $ui.SetUpdates($false,$true,$true,'已跳过','10.20.30','离线包',$false,$false)
+    Assert ((Frame) -match 'F2 更新 v10.20.30') 'available update is visible on the progress page'
+    Press F2; Press Enter
+    Assert ($ui.Next(0).Kind -eq 'Install') 'F2 with an available update focuses install'
+    $ui.Notify('')
+    $ui.SetUpdates($false,$true,$true,'已跳过','10.20.30','更新中',$true,$true)
+    Press Q; Press Enter
+    Assert ($null -eq $ui.Next(0)) 'installation excludes duplicate requests and premature quit'
+    $ui.SetUpdates($false,$true,$true,'未检测','','',$false,$false)
+    Press Escape
+    Press S
+    Press K
+    Press Y
+    Assert ((Frame) -match 'Del +移除' -and (Frame) -notmatch 'K +终止' -and $null -eq $ui.Next(0)) 'a completed row only offers local removal'
+    Press Delete
+    $ui.SetJobs($all)
+    Press N; Press P
+    Assert ((Frame) -notmatch '已完成_1 |最近记录' -and (Frame) -match '› 求解完成 +已完成_2 ' -and
+        (Frame) -match '完成 31' -and $null -eq $ui.Next(0)) 'removal survives a refresh and page changes without a command'
+    Press U
+    Assert ((Frame) -match '› 求解完成 +已完成_1 ' -and (Frame) -match 'solved/1.mph') 'undo restores a dismissed row at the original position'
+    Press End
+    Assert ((Frame) -match '已完成_32 ' -and (Frame) -match '34/34') 'scroll past the former history limit'
+    $null = Frame 42 12
+    Assert ((Frame 94 60) -match '等待模型' -and (Frame 94 60) -match '已完成_32 ') 'a larger window refills the last page'
+    Press S
+    Assert ((Frame) -match '› 求解 1/1') 'wrap back to the first running card'
+    Press K
+    Press Delete
+    Assert ($null -eq $ui.Next(0) -and (Frame) -notmatch '确认终止') 'Delete cancels a kill prompt'
+    Press K
+    $next = [ComsolCli.UiJob]@{Name='测试';Dir='two';Status='running';Stage='求解 1/1'}
+    $ui.SetJobs(@($next))
+    Press Y
+    $target = $ui.Next(100)
+    Assert ($target.Kind -eq 'Kill' -and $target.JobDir -eq 'one') 'a changed queue cannot redirect a termination'
+    $ui.Notify('')
+    $finish = [ComsolCli.UiJob]@{Dir='two';Name='本轮结果';Status='done';Stage='求解完成'}
+    $ui.SetJobs(@($finish) + $done)
+    Assert ((Frame) -match '› 求解完成 +本轮结果' -and (Frame) -match '完成 33') 'completion keeps the row and focus'
+    $ui.Submitted('done32')
+    $ui.SetJobs(@($finish)+$done)
+    Assert ((Frame) -match '› 求解完成 +已完成_32' -and (Frame) -match '完成 33') 'focus the new batch, retain earlier submissions'
+    $ui.SetJobs(@($finish))
+    Press Delete
+    Assert ((Frame) -match '本窗口暂无作业' -and (Frame) -match 'U 撤销') 'last removal shows an empty list with undo'
+    Press U
+    Assert ((Frame) -match '本轮结果') 'undo works on the empty page'
+    $failed = [ComsolCli.UiJob]@{Name='未完成';Dir='err';Status='failed';Stage='失败';Detail='模拟报错'}
+    $ui.SetJobs(@($failed))
+    Press Delete; Press K; Press Y
+    Assert ((Frame) -match '模拟报错' -and $null -eq $ui.Next(0)) 'failed jobs retain diagnostics without offering removal or kill'
     Press N
     Press M
     Press Tab
@@ -90,7 +150,7 @@ try {
     Press Enter
     $cmd = $ui.Next(100)
     Assert ($cmd.Mode -eq 1 -and $cmd.Recipes.Count -eq 0) 'solve-only carries no export selection'
-    $ui.Notify('',$true)
+    $ui.Submitted('next')
     Press N
     Press M
     Assert ((Frame) -match 'solved/A.mph') 'saved models first for export only'
@@ -102,7 +162,7 @@ try {
     Press Enter -Ctrl
     $cmd = $ui.Next(100)
     Assert ($cmd.Mode -eq 2 -and ($cmd.Models -join ',') -eq '0,2' -and ($cmd.Recipes -join ',') -eq '0,1,2') 'number lists, select all, direct submit'
-    $ui.Notify('',$true)
+    $ui.Submitted('next')
     Press N
     $ui.SetCatalog(@(),@(),@())
     Press Enter -Ctrl
@@ -116,15 +176,17 @@ foreach ($set in @(@{Cpu=@([ComsolCli.CpuGroup]@{Id=0;Count=16;Idle=14.56})},
     try {
         $ui.SetCatalog($names,@(),@('测试配方一','测试配方二'))
         $ui.SetSample($set.Cpu)
-        $ui.SetJobs(@($running,$pending)+$recent)
+        $ui.SetJobs(@($running,$pending)+$done)
         if ($set.Cpu.Count -eq 1) {
             Press Tab; Press Tab
             $cpu = @((Frame 136 30) -split '\r?\n' | Where-Object { $_ -match 'CPU 组' })[0]
             Assert ($cpu -match 'CPU 组 +› 自动 +G0 16核 .+9%' -and $cpu.Length -lt 65 -and
                 [regex]::Matches((Frame 136 30),'9%').Count -eq 1) 'single-group selector stays compact with one CPU reading'
         }
-        foreach ($view in 'N','P','H') {
+        $ui.SetUpdates($false,$true,$true,'已跳过','10.20.30','离线包',$false,$false)
+        foreach ($view in 'N','P','End','Home','H','F2') {
             Press $view
+            if ($view -eq 'H') { $null = $ui.Next(0); $ui.SetHistory($done) }
             foreach ($width in 42,47,68,80,138) {
                 foreach ($height in 12,15,16,17,19,22,23,24,40) {
                     $frame = $ui.Frame($width,$height) -replace '\x1b\[[0-9;]+m',''
@@ -137,7 +199,7 @@ foreach ($set in @(@{Cpu=@([ComsolCli.CpuGroup]@{Id=0;Count=16;Idle=14.56})},
         }
     } finally { $ui.Dispose() }
 }
-Write-Output 'PASS edit, live and history layouts at 45 sizes on one and three CPU groups'
+Write-Output 'PASS edit, mixed progress, history and settings layouts at 45 sizes on one and three CPU groups'
 
 $folder = Join-Path ([IO.Path]::GetTempPath()) ('TEMP_comsol_cache_' + [guid]::NewGuid().ToString('N'))
 $file = Join-Path $folder 'cpu-groups.conf'
@@ -154,3 +216,34 @@ try {
     [IO.File]::Delete($file)
     [IO.Directory]::Delete($folder,$false)
 }
+
+# Check membership before opening any log, including the first visit to an empty window.
+. (Join-Path $repo 'driver/ConsoleUi.ps1')
+$script:reads = 0
+$script:logReads = 0
+function Get-Queue {
+    $script:reads++
+    [pscustomobject]@{jobDir='legacy'; status='done'}
+    [pscustomobject]@{jobDir='from-cli'; cpuBatchId='foreign'; status='running'}
+    [pscustomobject]@{jobDir='first'; cpuBatchId='a'; status='done'; mode='solve-only'; solvedFile='a.mph'}
+    [pscustomobject]@{jobDir='second'; cpuBatchId='a'; status='running'}
+    [pscustomobject]@{jobDir='other-window'; cpuBatchId='b'; status='pending'}
+    [pscustomobject]@{jobDir='third'; cpuBatchId='c'; status='pending'}
+}
+function Get-JobName($item) { '同名模型' }
+function Get-ProgressInfo($item) {
+    if ($item.jobDir -ne 'second') { throw 'Foreign progress read' }
+    $script:logReads++
+    [pscustomobject]@{Phase='solve'; PhaseLabel='求解'; PhaseNo=1; PhaseAll=1; StageName='读取'; Pct=30
+        TotalElapsed=5; Eta=10; SampledAt=[datetime]::Now}
+}
+$session = [Collections.Generic.HashSet[string]]::new()
+Assert ((Get-TerminalSnapshot $session).Rows.Count -eq 0 -and $script:reads -eq 0) 'an empty session never opens the shared queue'
+$session.UnionWith([string[]]@('first','second','third'))
+$snap = Get-TerminalSnapshot $session
+$snap = Get-TerminalSnapshot $session $snap
+Assert (($snap.Rows.Dir -join ',') -eq 'first,second,third' -and $script:logReads -eq 2 -and
+    $script:reads -eq 1) 'filter by job directory before log reads, reuse snapshots across ticks'
+$other = [Collections.Generic.HashSet[string]]::new()
+[void]$other.Add('other-window')
+Assert ((Get-TerminalSnapshot $other).Rows[0].Dir -eq 'other-window' -and $script:logReads -eq 2) 'independent windows and same-name jobs stay separate'

@@ -23,6 +23,13 @@ try {
     $jobDir = Join-Path $JobsDir 'stable_id'
     [IO.Directory]::CreateDirectory($jobDir) | Out-Null
     $job = [pscustomobject]@{id='model';status='pending';jobDir=$jobDir;pid=0;mode='export';phase='export';started=''}
+    & {
+        $stamp = [datetime]::UtcNow
+        function Get-Process { param($Id,$ErrorAction) [pscustomobject]@{ProcessName='powershell'; StartTime=$stamp} }
+        function Get-CimInstance { param($ClassName,$Filter,$ErrorAction) throw 'CIM unavailable' }
+        Assert (Test-JobAlive 3344 $jobDir $stamp.ToString('o')) 'CIM restrictions cannot interrupt monitoring a known live worker'
+        Assert (-not (Test-JobAlive 3344 $jobDir $stamp.AddMinutes(-1).ToString('o'))) 'a reused process ID is excluded before CIM fallback'
+    }
     $nestedResult = Join-Path $sandbox 'output\A'
     $nestedJob = [pscustomobject]@{resultDir=$nestedResult; jobDir=(Join-Path $nestedResult 'log')}
     Assert ((Get-JobName $nestedJob) -eq 'A' -and (Get-JobName $job) -eq 'stable_id') 'nested logs retain model job ID; old queue paths stay readable'
