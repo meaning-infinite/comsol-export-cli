@@ -1,14 +1,56 @@
 ﻿#requires -Version 5.1
-function Initialize-CpuGroups {
-    if (-not ('ComsolCli.CpuGroups' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'CpuGroups.cs') }
+function Import-CliRuntime {
+    if ('ComsolCli.CpuGroups' -as [type]) { return }
+    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'CpuGroups.cs')) + [Environment]::NewLine +
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ConsoleUi.cs'))
+    # Compile once per source revision. Loading the bytes leaves the cache file unlocked.
+    if ($StateDir -and $PSVersionTable.PSEdition -eq 'Desktop') {
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try { $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($source))).Replace('-','') }
+        finally { $hash.Dispose() }
+        $cache = Join-Path $StateDir 'runtime'
+        $file = Join-Path $cache ($key + '.dll')
+        try {
+            if ([IO.File]::Exists($file)) {
+                [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes($file))
+                if ('ComsolCli.Terminal' -as [type]) { return }
+            }
+        } catch { Write-Verbose $_.Exception.Message }
+        $temp = Join-Path $cache ('TEMP_' + [guid]::NewGuid().ToString('N') + '.dll')
+        try {
+            [void][IO.Directory]::CreateDirectory($cache)
+            $options = [CodeDom.Compiler.CompilerParameters]::new()
+            $options.OutputAssembly = $temp
+            $options.CompilerOptions = '/optimize+'
+            $options.ReferencedAssemblies.AddRange([string[]]@('System.dll','System.Core.dll'))
+            $compiler = [Microsoft.CSharp.CSharpCodeProvider]::new()
+            try { $build = $compiler.CompileAssemblyFromSource($options, [string[]]@($source)) }
+            finally { $compiler.Dispose() }
+            if ($build.Errors.HasErrors) { throw ($build.Errors -join [Environment]::NewLine) }
+            [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes($temp))
+            try {
+                if ([IO.File]::Exists($file)) { [IO.File]::Replace($temp,$file,[Management.Automation.Language.NullString]::Value) }
+                else { [IO.File]::Move($temp,$file) }
+            } catch [IO.IOException] { Write-Verbose $_.Exception.Message }
+            return
+        } catch { Write-Verbose $_.Exception.Message }
+        finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+    }
+    Add-Type -TypeDefinition $source
+}
+
+function Initialize-CpuGroups([switch]$Refresh) {
+    Import-CliRuntime
+    if ($StateDir -and ($Refresh -or -not $script:CpuConfigured)) {
+        [ComsolCli.CpuGroups]::Configure((Join-Path $StateDir 'cpu-groups.conf'),[bool]$Refresh)
+        $script:CpuConfigured = $true
+    }
 }
 
 function Get-CpuBudget {
     try {
         Initialize-CpuGroups
-        if ([ComsolCli.CpuGroups]::GetActiveProcessorGroupCount() -gt 1) {
-            return [int][ComsolCli.CpuGroups]::GetActiveProcessorCount([uint16]::MaxValue)
-        }
+        return [int](([ComsolCli.CpuGroups]::Topology() | Measure-Object Count -Sum).Sum)
     } catch { Write-Verbose $_.Exception.Message }
     return [Environment]::ProcessorCount
 }
@@ -21,12 +63,13 @@ function Select-CpuGroup($groups, [int]$cores, $recent) {
         [pscustomobject]@{ Group=$g; Size=$g.Count; Free=$free; Rate=$free / $g.Count; Remaining=$remaining; Id=$g.Id }
     })
     if (-not $choices.Count) { return }
-    $largeIdle = @($choices | Where-Object { $_.Size -ge 64 -and $_.Rate -gt 0.20 })
-    $smallIdle = @($choices | Where-Object { $_.Size -lt 64 -and $_.Rate -gt 0.20 })
+    $largest = ($choices | Measure-Object Size -Maximum).Maximum
+    $largeIdle = @($choices | Where-Object { $_.Size -eq $largest -and $_.Rate -gt 0.20 })
+    $smallIdle = @($choices | Where-Object { $_.Size -lt $largest -and $_.Rate -gt 0.20 })
     if ($largeIdle.Count) { $choices = $largeIdle }
     elseif ($smallIdle.Count) { $choices = $smallIdle }
     else {
-        $choices = @($choices | Where-Object { $_.Size -ge 64 })
+        $choices = @($choices | Where-Object { $_.Size -eq $largest })
         if (-not $choices.Count) { return }
     }
     # A fully reserved group is a last resort until its new worker shows up in the usage sample.
@@ -41,15 +84,16 @@ function Select-CpuGroup($groups, [int]$cores, $recent) {
 }
 
 function Get-InitialCpuAssignments($groups, [int]$cores, [int]$count) {
-    $eligible = @($groups | Where-Object { $_.Count -ge $cores -and $_.Count -ge 64 -and ($_.Idle / $_.Count) -gt 0.20 })
+    $largest = ($groups | Measure-Object Count -Maximum).Maximum
+    $eligible = @($groups | Where-Object { $_.Count -ge $cores -and $_.Count -eq $largest -and ($_.Idle / $_.Count) -gt 0.20 })
     if (-not $eligible.Count) {
-        $eligible = @($groups | Where-Object { $_.Count -ge $cores -and $_.Count -lt 64 -and ($_.Idle / $_.Count) -gt 0.20 })
+        $eligible = @($groups | Where-Object { $_.Count -ge $cores -and $_.Count -lt $largest -and ($_.Idle / $_.Count) -gt 0.20 })
     }
     if (-not $eligible.Count) {
-        # All groups are busy: use only full 64-processor groups.
-        $eligible = @($groups | Where-Object { $_.Count -ge [math]::Max(64,$cores) })
+        # All groups are busy: use the largest groups on this machine.
+        $eligible = @($groups | Where-Object { $_.Count -ge [math]::Max([int]$largest,$cores) })
     }
-    if (-not $eligible.Count) { throw '没有符合条件的 CPU 组：全忙时需要至少 64 个逻辑处理器。' }
+    if (-not $eligible.Count) { throw '没有能容纳请求核数的 CPU 组。' }
     $ranked = @($eligible | Sort-Object @{Expression='Idle';Descending=$true},@{Expression='Count';Descending=$true},Id)
     return @(for ($i = 0; $i -lt $count; $i++) { [int]$ranked[$i % $ranked.Count].Id })
 }
@@ -85,7 +129,7 @@ function Start-CpuWorker($job, $start, [string]$log, $active) {
             if ($group.Count -lt $job.cores) { throw ('该组不足 {0} 核' -f $job.cores) }
             $source = if ($job.cpuMode -in @('initial-auto','batch-auto','stagger-auto')) { '自动指定' } else { '手动指定' }
             $label = 'G{0} · {1} · {2} 逻辑处理器' -f $group.Id,$source,$group.Count
-        } elseif ([ComsolCli.CpuGroups]::GetActiveProcessorGroupCount() -eq 1) {
+        } elseif ([ComsolCli.CpuGroups]::Topology().Length -eq 1) {
             $label = 'G0 · 单组'
         } else {
             $groups = [ComsolCli.CpuGroups]::Sample()
@@ -223,7 +267,7 @@ function Invoke-CpuProbeRound($checks, [string]$probe, [string]$temp, [int]$atte
 
 function Test-CpuPlacement {
     Write-Host ('  CPU 自检 ' + $script:CliVersion)
-    Initialize-CpuGroups
+    Initialize-CpuGroups -Refresh
     $groups = [ComsolCli.CpuGroups]::Sample()
     $selected = Select-CpuGroup $groups 0 @{}
     Write-Host ('  启动前  ' + (($groups | ForEach-Object {

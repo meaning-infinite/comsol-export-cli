@@ -251,8 +251,8 @@ try {
     $roots = @(Get-ChildItem -LiteralPath $tmp -Directory)
     if ($roots.Count -ne 1) { throw '离线包需要一个顶层目录' }
     $pkg = $roots[0].FullName
-    $layoutFile = Join-Path $PSScriptRoot 'release.psd1'
-    if ($ExpectedVersion -or -not [IO.File]::Exists($layoutFile)) { $layoutFile = Join-Path $pkg 'release.psd1' }
+    # 新版本可能重命名或停用配方，始终用待安装版本的清单核对文件。
+    $layoutFile = Join-Path $pkg 'release.psd1'
     $layout = Import-PowerShellDataFile -LiteralPath $layoutFile
     $files = @($layout.Files)
     foreach ($rel in @($layout.Files) + @($layout.Directories) + @($layout.Required)) {

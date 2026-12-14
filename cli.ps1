@@ -1,22 +1,5 @@
 ﻿#requires -Version 5.1
-<#
-  COMSOL 远程自动导出 CLI  -  阶段 1：只预览，不启动任何计算
-
-  用法:
-    run.bat                     交互选择模型与配方
-    run.bat -Setup              配置 COMSOL 路径 / 并发 / 模型目录
-    run.bat -DryRun             只打印计划，不写队列
-    run.bat -Models "D:\x\models" -Recipe ITO-LN-ITO -ModelIndex 1 -DryRun
-    run.bat -Help
-
-  配方 recipes\*.psd1 字段:
-    Task         任务名，用于命名模板的 {task}
-    Study        要跑的研究 tag
-    Sweep        全局参数字典，值为数组，驱动按笛卡尔积逐组计算
-    Lambda       波长生成规则 Param/From/Step/To，表达式可引用 Sweep 参数
-    NameTemplate 产物命名模板，{字段} 由 Sweep 参数 + Lambda 端点 + {task}/{stamp} 回填
-    Export       导出块数组，Type 为分派键: global / table / field / image
-#>
+# Windows PowerShell 5.1 · interactive terminal, redirected CLI and queue controller.
 
 [CmdletBinding()]
 param(
@@ -28,7 +11,7 @@ param(
     [string[]]$Recipe,
     [string]$ModelIndex = '',
     [string]$ComsolPath,
-    [ValidateSet('solve','export','watch','')]
+    [ValidateSet('solve','solve-only','export','watch','')]
     [string]$Mode = '',
     [string]$KillJob = '',
     [string]$Heap,
@@ -37,6 +20,8 @@ param(
     [int]$Cores = 0,
     [int]$WinWidth = 0,
     [switch]$WinDebug,
+    [switch]$Classic,
+    [string]$DispatchBatch = '',
     [switch]$Setup,
     [switch]$Modules,
     [switch]$Help
@@ -45,7 +30,7 @@ param(
 trap {
     Write-Host ''
     Write-Host ('  错误: ' + $_.Exception.Message) -ForegroundColor Red
-    if ($Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected) { Read-Host '  按回车关闭' | Out-Null }
+    if (-not $DispatchBatch -and $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected) { Read-Host '  按回车关闭' | Out-Null }
     exit 1
 }
 
@@ -187,7 +172,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v1.22.0'
+$script:CliVersion = 'v1.23.0'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -593,11 +578,8 @@ function Read-Menu {
             $ka = $false
             try { $ka = [Console]::KeyAvailable } catch { $kaFail = $kaFail + 1 }
             if ($kaFail -ge 20) {
-                # 没有真正的键盘句柄（被宿主接管等）：别死等，按默认值继续
                 Clear-LiveBox
-                Write-Host '  （键盘不可用，用默认值继续）' -ForegroundColor Yellow
-                if ($Multi) { return @($cur) }
-                return $cur
+                throw '键盘连接中断，已取消选择。'
             }
             if (-not $ka) { Start-Sleep -Milliseconds 40 }
         } until ($ka)
@@ -606,8 +588,8 @@ function Read-Menu {
         $name = $key.Key.ToString()
         $ch = [string]$key.KeyChar
 
-        if ($name -eq 'UpArrow') { $cur = $cur - 1; if ($cur -lt 1) { $cur = $n }; continue }
-        if ($name -eq 'DownArrow') { $cur = $cur + 1; if ($cur -gt $n) { $cur = 1 }; continue }
+        if ($name -eq 'UpArrow' -or $name -eq 'W') { $cur = $cur - 1; if ($cur -lt 1) { $cur = $n }; continue }
+        if ($name -eq 'DownArrow' -or $name -eq 'S') { $cur = $cur + 1; if ($cur -gt $n) { $cur = 1 }; continue }
         if ($name -eq 'Home') { $cur = 1; continue }
         if ($name -eq 'End') { $cur = $n; continue }
         if ($name -eq 'PageUp') { $cur = [math]::Max(1, $cur - 10); continue }
@@ -816,7 +798,7 @@ function Initialize-ConsoleWindow {
 # 尽早定窗口尺寸：函数一就绪就调，别等后面算完配置——否则会先刷出字再改窗口，看起来跳一下
 $script:WinCols = 0
 if ($WinWidth -gt 0) { $script:WinCols = [int]$WinWidth }
-Initialize-ConsoleWindow
+if ($Classic -or $WinWidth -or $WinDebug) { Initialize-ConsoleWindow }
 
 $ScriptDir = $PSScriptRoot
 $Root      = Split-Path -Parent $ScriptDir
@@ -830,20 +812,22 @@ $Stamp     = Get-Date -Format 'yyyyMMddHHmm'
 
 function Show-Help {
     Write-Host ''
-    Write-Host '  COMSOL 远程自动导出 CLI (阶段 1: 预览)' -ForegroundColor Cyan
+    Write-Host ('  COMSOL 求解与导出 ' + $script:CliVersion) -ForegroundColor Cyan
     Write-Host '  ------------------------------------------------------'
-    Write-Host '  模型目录默认: <根目录>\model    配方目录: script\recipes'
+    Write-Host '  模型目录默认: <根目录>\models    配方目录: script\recipes'
     Write-Host ''
     Write-Host '  参数:'
     Write-Host '    -Models <dir>    模型目录'
     Write-Host '    -Recipe "A,B"    指定一个或多个配方，多个名称用逗号分隔'
     Write-Host '    -ModelIndex <n>  直接指定第 n 个模型（从 1 开始；列表最后一项是 solved\ 目录）'
     Write-Host '    -DryRun          只打印计划，不写队列、不启动计算'
-    Write-Host '    -Mode <solve|export|watch>  求解并导出 / 导出模式 / 监视模式'
+    Write-Host '    -Mode <solve|solve-only|export|watch>  求解并导出 / 仅求解 / 仅导出 / 监视'
+    Write-Host '    -Classic         使用原控制台菜单'
+    Write-Host '    -Setup / -Modules    设置 / 模块列表'
     Write-Host '    -ProgressStyle 1|2|3  进度样式：1 单行 / 2 方框仪表 / 3 阶段链'
     Write-Host '    -Cores <n>       指定每作业核数（默认由 COMSOL/JVM 管理）'
     Write-Host '    -Heap <6g>       指定导出 Java 堆上限（默认由 JVM 管理）'
-    Write-Host '    -WinWidth <n>    控制台宽度（列），默认 88；高度自动占满'
+    Write-Host '    -WinWidth <n>    手动调整窗口宽度（列），默认沿用已有窗口'
     Write-Host '    -WinDebug        打印窗口实际尺寸（排查“窗口没铺满”）'
     Write-Host '    -Resume          接管未完成作业，启动资源足够的待办'
     Write-Host '    -KillJob <ID>    终止指定活动作业，也接受队列历史序号'
@@ -860,8 +844,8 @@ function Get-ShortcutTarget {
     param([string]$Path)
     $cand = @()
     try {
-        $ws = New-Object -ComObject WScript.Shell
-        $s = $ws.CreateShortcut($Path)
+        if (-not $script:ShortcutShell) { $script:ShortcutShell = New-Object -ComObject WScript.Shell }
+        $s = $script:ShortcutShell.CreateShortcut($Path)
         foreach ($v in @($s.TargetPath, $s.Arguments)) {
             if (-not [string]::IsNullOrWhiteSpace($v)) { $cand += $v.Trim().Trim('"') }
         }
@@ -880,17 +864,35 @@ function Get-ShortcutTarget {
     return ''
 }
 
+function Resolve-ModelsFolder([string]$Models) {
+    if ([string]::IsNullOrWhiteSpace($Models)) {
+        $cfgTmp = Read-Config
+        if ([string]::IsNullOrWhiteSpace($cfgTmp.Models)) {
+            $Models = Join-Path $Root 'models'
+            if (-not (Test-Path -LiteralPath $Models) -and (Test-Path -LiteralPath (Join-Path $Root 'model'))) { $Models = Join-Path $Root 'model' }
+        }
+        else { $Models = $cfgTmp.Models }
+    }
+    # 配置里存的是旧的单数 model 时，若同级已有 models 目录，以 models 为准
+    if ($Models -and ((Split-Path -Leaf $Models) -eq 'model')) {
+        $sib = Join-Path (Split-Path -Parent $Models) 'models'
+        if (Test-Path -LiteralPath $sib) { $Models = $sib }
+    }
+    if ($script:UseTerminal -and -not (Test-Path -LiteralPath $Models -PathType Container)) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Models) }
+    $Models = Convert-Path -LiteralPath $Models -ErrorAction Stop
+    return $Models
+}
+
 function Get-ModelFiles {
     # 支持 .mph，以及指向 .mph 的快捷方式（.lnk / .link / .url）；
     # 快捷方式的显示名用链接自己的名字，实际路径用目标。
     # 目标不存在也照样列出来并标 Missing——静默丢弃会看起来像“模型列表少了文件”。
     param([string]$Dir)
     if (-not (Test-Path -LiteralPath $Dir)) { throw "模型目录不存在: $Dir" }
-    $items = @()
-    foreach ($f in (Get-ChildItem -LiteralPath $Dir | Where-Object { -not $_.PSIsContainer } | Sort-Object Name)) {
+    foreach ($f in (Get-ChildItem -LiteralPath $Dir -File | Sort-Object Name)) {
         $ext = $f.Extension.ToLowerInvariant()
         if ($ext -eq '.mph') {
-            $items += [pscustomobject]@{
+            [pscustomobject]@{
                 Name = $f.Name; FullName = $f.FullName
                 BaseName = $f.BaseName; IsLink = $false; Missing = $false
             }
@@ -900,22 +902,22 @@ function Get-ModelFiles {
             if (-not $target) { continue }
             if ([System.IO.Path]::GetExtension($target).ToLowerInvariant() -ne '.mph') { continue }
             $base = $f.BaseName -replace '\s*-\s*快捷方式$', ''
-            $items += [pscustomobject]@{
+            [pscustomobject]@{
                 Name = $f.Name; FullName = $target; BaseName = $base; IsLink = $true
-                Missing = -not (Test-Path -LiteralPath $target)
+                Missing = -not [IO.File]::Exists($target)
             }
         }
     }
-    return @($items)
 }
 
 $ModuleDir = Join-Path $ScriptDir 'modules'
 
-function Get-ModuleDefs {
+function Get-ModuleDefs([string[]]$Only) {
     # 读 modules\*.psd1，返回 @{ 模块名(小写) = 定义 }
     $map = @{}
     if (-not (Test-Path -LiteralPath $ModuleDir)) { return $map }
-    foreach ($f in (Get-ChildItem -LiteralPath $ModuleDir | Where-Object { -not $_.PSIsContainer -and $_.Extension -eq '.psd1' })) {
+    foreach ($f in (Get-ChildItem -LiteralPath $ModuleDir -File -Filter '*.psd1')) {
+        if ($Only.Count -and $f.BaseName -notin $Only) { continue }
         try {
             $d = Import-PowerShellDataFile -LiteralPath $f.FullName
         } catch {
@@ -924,6 +926,8 @@ function Get-ModuleDefs {
         if (-not $d.Id -or -not $d.Kind) { throw ('模块缺少 Id 或 Kind: ' + $f.Name) }
         $map[[string]$d.Id] = $d
     }
+    # User modules may have a file name different from their Id.
+    foreach ($id in $Only) { if (-not $map.ContainsKey($id)) { return Get-ModuleDefs } }
     return $map
 }
 
@@ -991,15 +995,26 @@ function Show-Modules {
     Write-BoxRows '预制模块' $rows
 }
 
-function Get-Recipes {
+function Read-RecipeData([string]$path) {
+    try { Import-PowerShellDataFile -LiteralPath $path }
+    catch { throw ('配方无法解析: ' + [IO.Path]::GetFileName($path) + '（请检查语法和 UTF-8 BOM 编码）') }
+}
+
+function Get-Recipes([switch]$NamesOnly) {
     if (-not (Test-Path -LiteralPath $RecipeDir)) { throw "配方目录不存在: $RecipeDir" }
     $out = @()
+    $layout = Join-Path $ScriptDir 'release.psd1'
+    $retired = if ([IO.File]::Exists($layout)) { (Import-PowerShellDataFile -LiteralPath $layout).RetiredRecipes }
     foreach ($f in (Get-ChildItem -LiteralPath $RecipeDir -Filter *.psd1 | Where-Object { -not $_.PSIsContainer } | Sort-Object Name)) {
-        try {
-            $data = Import-PowerShellDataFile -LiteralPath $f.FullName
-        } catch {
-            throw ('配方无法解析: ' + $f.Name + '（多为编码问题，用记事本另存为 UTF-8 带 BOM）')
+        if ($retired -and $retired[$f.Name]) {
+            # 旧安装程序只覆盖，不删除文件。忽略内容未改过的旧版配方，保留用户自定义版本。
+            $text = [IO.File]::ReadAllText($f.FullName).Replace("`r`n","`n")
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-','') }
+            finally { $sha.Dispose() }
+            if ($digest -eq $retired[$f.Name]) { continue }
         }
+        $data = if (-not $NamesOnly) { Read-RecipeData $f.FullName }
         $out += [pscustomobject]@{
             Name = $f.BaseName
             Path = $f.FullName
@@ -1471,6 +1486,7 @@ function Get-JobStates {
         $mKilled = Test-Path -LiteralPath (Join-Path $dir 'killed')
         if ($mExported)      { $state = '已导出'; $color = 'Green' }
         elseif ($mKilled)    { $state = '已终止'; $color = 'Red' }
+        elseif ($mSolved -and $entry.mode -eq 'solve-only') { $state = '求解完成'; $color = 'Green' }
         elseif ($alive)      {
             $isExportMode = ($entry -and [string]$entry.mode -eq 'export')
             if ($mExporting -or $isExportMode) { $state = '导出中'; $color = 'Cyan' } else { $state = '求解中'; $color = 'Yellow' }
@@ -2027,7 +2043,7 @@ function Get-ProgressInfo($job) {
     else { $eta = Get-RecentEta $job 'export-blocks' $exportDone $exportTotal $now $phaseStart }
 
     $phaseNo = 1; $phaseAll = 1
-    if ([string]$job.mode -ne 'export') { $phaseAll = 2; if ($phase -eq 'export') { $phaseNo = 2 } }
+    if ([string]$job.mode -notin @('export','solve-only')) { $phaseAll = 2; if ($phase -eq 'export') { $phaseNo = 2 } }
 
     $fg = 'Black'; $bg = 'DarkYellow'
     if ($phase -eq 'export') { $bg = 'DarkCyan' }
@@ -2090,11 +2106,7 @@ function Get-Bar([int]$pct, [int]$width) {
 function Format-Eta($sec) {
     if ($sec -lt 0) { return '未知' }
     if ($sec -lt 30) { return '即将完成' }
-    $m = [long][math]::Round($sec / 60.0)
-    if ($m -lt 1) { return '不到 1 min' }
-    if ($m -lt 60) { return ('约 ' + $m + ' min') }
-    $h = [long][math]::Floor($m / 60)
-    return ('约 ' + $h + ' 小时 ' + ($m % 60) + ' min')
+    return Format-PanelEta $sec '约 '
 }
 
 function Get-PhaseTag($info) {
@@ -2117,17 +2129,18 @@ function Show-ProgressLine($info, [string]$keys) {
 
 # 长任务按累计小时显示。分钟取整仅用于剩余时长，完成时刻使用原始秒数。
 function Format-PanelEta([double]$seconds, [string]$marker = '~') {
-    if ($seconds -lt 60) { return ("$marker{0} s" -f [math]::Floor($seconds)) }
-    $minutes = [long][math]::Round($seconds / 60, [MidpointRounding]::AwayFromZero)
-    if ($minutes -lt 60) { return "$marker$minutes min" }
-    $hours = [long][math]::Floor($minutes / 60)
-    $remainder = $minutes % 60
-    if ($remainder -eq 0) { return ("$marker{0}h" -f $hours) }
-    return ("$marker{0}h{1:00}m" -f $hours,$remainder)
+    if ($seconds -le 0) { return ($marker + '0m') }
+    if ($seconds -lt 60) { return ($marker + '<1m') }
+    $m = [long][math]::Round($seconds / 60, [MidpointRounding]::AwayFromZero)
+    $parts = $marker
+    if ($m -ge 1440) { $parts += [string][math]::Floor($m / 1440) + 'd' }
+    if (($m % 1440) -ge 60) { $parts += [string][math]::Floor(($m % 1440) / 60) + 'h' }
+    if ($m % 60) { $parts += [string]($m % 60) + 'm' }
+    return $parts
 }
 
 function New-PanelProgressRow($info, [int]$width, [string]$accent) {
-    $elapsed = if ($null -ne $info.TotalElapsed) { '+' + (Format-Elapsed $info.TotalElapsed) } else { '+--:--:--' }
+    $elapsed = if ($null -ne $info.TotalElapsed) { Format-PanelEta $info.TotalElapsed '+' } else { '+--' }
     $etaMarker = if ($script:WideEtaMarker) { '～' } else { '~' }
     $remaining = '--'
     $finish = '@--:--'
@@ -2147,7 +2160,7 @@ function New-PanelProgressRow($info, [int]$width, [string]$accent) {
     }
     # 为三位小时和两位跨日角标留列；上标在部分控制台占两格。
     $elapsedW = [math]::Max('+999:59:59'.Length,$elapsed.Length)
-    $etaW = [math]::Max((Get-TextWidth ($etaMarker + '999h59m')),(Get-TextWidth $remaining))
+    $etaW = [math]::Max((Get-TextWidth ($etaMarker + '99d23h59m')),(Get-TextWidth $remaining))
     $finishW = [math]::Max((Get-TextWidth '@00:00⁺¹²'),(Get-TextWidth $finish))
     $space = $width - $elapsedW - $etaW - $finishW
     $label = if ($info.StageOnly) { '阶段监视' } elseif ($info.Pct -lt 0) {
@@ -2160,6 +2173,10 @@ function New-PanelProgressRow($info, [int]$width, [string]$accent) {
     if ($meterW -lt $minMeter) {
         $elapsedW = $elapsed.Length
         $etaW = Get-TextWidth $remaining
+        if ($remaining.StartsWith('～') -and $width -lt ($elapsedW + $etaW + (Get-TextWidth $finish) + 3 * $gapW + ([string]$info.Pct).Length + 1)) {
+            $remaining = $remaining.Replace('～','~')
+            $etaW = Get-TextWidth $remaining
+        }
         $meterW = [math]::Max(0,$width - $elapsedW - $etaW - (Get-TextWidth $finish) - 3 * $gapW)
     }
     $gap = ' ' * $gapW
@@ -2168,6 +2185,7 @@ function New-PanelProgressRow($info, [int]$width, [string]$accent) {
         $meter += @{Text=(Cut-Text $label $meterW); Color='Gray'}
     } else {
         $pct = '{0,3}%' -f $info.Pct
+        if ($meterW -lt 4) { $pct = $pct.TrimStart() }
         if ($meterW -ge 9) {
             $meter = @(Get-BarSeg $info.Pct ($meterW - 5) $accent)
             $meter += @{Text=' '; Color='Gray'}
@@ -2374,7 +2392,7 @@ function Format-SolveError($lines) {
 
 # COMSOL writes these two files next to its batch output. Keep their bytes in the owning job.
 function Move-SolvedBatchFiles($job, [switch]$Historical) {
-    if ($job.mode -ne 'solve') { return }
+    if ($job.mode -notin @('solve','solve-only')) { return }
     $marker = [IO.Path]::Combine($job.jobDir,'solved')
     if (-not [IO.File]::Exists($marker)) { return }
     try {
@@ -2518,6 +2536,11 @@ function Start-OneJob($job) {
         Start-ExportPhase $job
         return
     }
+    if ($job.mode -eq 'solve-only' -and $hasSolvedMarker) {
+        if ($hasSolvedFile) { $job.status = 'done' }
+        else { $job.status = 'failed'; Set-JobProp $job 'exitcode' 'solve-no-output' }
+        return
+    }
     if ($hasSolvedMarker -and $hasSolvedFile) {
         # 上一轮已经算完（例如导出阶段失败过）：直接重跑导出
         Move-SolvedBatchFiles $job -Historical
@@ -2593,6 +2616,10 @@ function Write-Handoff($q) {
                     }
                 }
             }
+        }
+        if ($job.mode -eq 'solve-only' -and $job.status -eq 'done' -and -not [IO.File]::Exists($manifest)) {
+            Write-ManifestText $manifest @('# 仅求解', '', '- 状态 done', ('- 模型 ' + $job.model),
+                ('- 已求解模型 ' + $job.solvedFile), '- 导出 未请求', ('- 日志 ' + $job.jobDir))
         }
         if ($job.status -in @('failed','killed') -and -not [IO.File]::Exists($manifest)) {
             [IO.Directory]::CreateDirectory($dir) | Out-Null
@@ -2970,6 +2997,25 @@ function Test-StaggeredCpuReady($job, $queue) {
     return [datetime]::UtcNow -ge ([datetimeoffset]::Parse([string]$prior.cpuReadyUtc)).UtcDateTime.AddSeconds(15)
 }
 
+function Wait-BatchActivity($active) {
+    # During a long solve, avoid taking the queue lock, parsing all history and asking WMI every second.
+    # This is a wait only. The scheduler still verifies process identity before making any transition.
+    if (@($active | Where-Object status -eq 'pending').Count) { Start-Sleep -Milliseconds 900; return }
+    $stamp = [IO.File]::GetLastWriteTimeUtc($QueueFile)
+    for ($i = 0; $i -lt 10; $i++) {
+        Start-Sleep -Milliseconds 900
+        if ($stamp -ne [IO.File]::GetLastWriteTimeUtc($QueueFile)) { return }
+        foreach ($job in $active) {
+            if ([IO.File]::Exists([IO.Path]::Combine($job.jobDir,'killed')) -or
+                [IO.File]::Exists([IO.Path]::Combine($job.jobDir,'exported'))) { return }
+            try {
+                $worker = [Diagnostics.Process]::GetProcessById($job.pid)
+                $worker.Dispose()
+            } catch { return }
+        }
+    }
+}
+
 function Invoke-Scheduler($submitted) {
     $script:LiveSig = ''
     $script:LiveCount = 0
@@ -2983,12 +3029,14 @@ function Invoke-Scheduler($submitted) {
     try {
         $initial = @(Get-Queue)
         $active = @($initial | Where-Object { $_.status -in @('pending','running') })
-        if ($submitted) {
+        if ($DispatchBatch) {
+            $active = @($active | Where-Object { $submitted -contains $_.jobDir })
+        } elseif ($submitted) {
             # 旧窗口可能在启动子进程后关闭。接回活动进程，显示范围仍限本次提交。
             $active = @($active | Where-Object { $submitted -contains $_.jobDir -or $_.status -eq 'running' -or
                     [IO.File]::Exists((Join-Path $_.jobDir 'phase')) })
         }
-        if (-not $submitted) { Initialize-HandoffStates $initial -Recover }
+        Initialize-HandoffStates $initial -Recover:(-not $submitted)
         $cpu = Get-CpuBudget
         $pool = 0
         if (@($active | Where-Object { $_.heapMB -gt 0 }).Count) { $pool = Get-AvailableHeapPool }
@@ -3012,6 +3060,7 @@ function Invoke-Scheduler($submitted) {
             try {
                 $q = @(Get-Queue)
                 foreach ($job in $q) {
+                    if ($DispatchBatch -and $job.jobDir -notin $sessionIds) { continue }
                     # 其他窗口也可能在本轮开始前中断。先核对 phase，再统计跨窗口资源或启动待办。
                     if ($job.status -in @('pending','running')) { Restore-JobWorker $job -OnlyTransition }
                     if ($job.status -eq 'running') {
@@ -3054,6 +3103,12 @@ function Invoke-Scheduler($submitted) {
                                     # 求解成功：写 solved 标记（驱动据此走 resume），接着起导出
                                     [System.IO.File]::WriteAllText((Join-Path $job.jobDir 'solved'), '', (New-Object System.Text.UTF8Encoding($false)))
                                     Move-SolvedBatchFiles $job
+                                    if ($job.mode -eq 'solve-only') {
+                                        $job.status = 'done'
+                                        Set-JobProp $job 'duration' ([int]((Get-Date) - [datetime]$job.started).TotalSeconds)
+                                        Save-Queue $q
+                                        continue
+                                    }
                                     if (-not $panels -and $sessionIds -contains $job.jobDir) {
                                         Clear-LiveBox
                                         $durTxt = ''
@@ -3131,11 +3186,16 @@ function Invoke-Scheduler($submitted) {
                 if (-not $panels -and -not $reported.ContainsKey($finished.jobDir)) {
                     Clear-LiveBox
                     $label = @{ done='导出完成'; failed='失败'; killed='已终止' }[[string]$finished.status]
+                    if ($finished.status -eq 'done' -and $finished.mode -eq 'solve-only') { $label = '求解完成' }
                     Write-Host ('  [' + $label + '] ' + (Get-JobName $finished))
                     $reported[$finished.jobDir] = $true
                 }
             }
             if ($open.Count -eq 0) { break }
+            if ($DispatchBatch) {
+                Wait-BatchActivity $open
+                continue
+            }
             if ($total -gt 1 -or $cur.Count -gt 0) {
                 Show-BatchProgress $mine
             } else {
@@ -3171,7 +3231,8 @@ function Invoke-Scheduler($submitted) {
             if ($job.status -eq 'done') {
                 $dur = ''
                 if ($job.duration) { $dur = '  用时 ' + (Format-Elapsed $job.duration) }
-                Write-Host ('  [完成] ' + $leaf + $dur) -ForegroundColor Green
+                if ($job.mode -eq 'solve-only') { Write-Host ('  [求解完成] ' + $job.solvedFile + $dur) -ForegroundColor Green }
+                else { Write-Host ('  [完成] ' + $leaf + $dur) -ForegroundColor Green }
             } elseif ($job.status -eq 'failed') {
                 $code = [string]$job.exitcode
                 $ev = @()
@@ -3250,6 +3311,148 @@ function Invoke-Scheduler($submitted) {
     }
 }
 
+function Open-QueueGuard {
+    $instFile = Join-Path $StateDir 'cli.lock'
+    $guard = $null
+    try {
+        if ($Diag) { $guard = [IO.File]::Open($instFile, 'OpenOrCreate', 'ReadWrite', 'Read') }
+        elseif (-not $DryRun) { $guard = [IO.File]::Open($instFile, 'OpenOrCreate', 'Read', 'Read') }
+    } catch [IO.IOException] {
+        if (($_.Exception.GetBaseException().HResult -band 0xffff) -notin @(32, 33)) { throw }
+        if ($Diag) { throw '队列正在使用。诊断会重放作业，请先结束当前调度或诊断。' }
+        if (-not $KillJob) { throw '旧版 CLI 或诊断窗口正在独占队列，退出该窗口后可用本版续跑。' }
+    }
+    try {
+        if ($guard) {
+            # 兼容旧版本仍在运行时留下的 PID 文件。
+            $reader = [IO.StreamReader]::new($guard, [Text.Encoding]::UTF8, $true, 128, $true)
+            try { $old = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            if ($old -match '^\d+$' -and (Get-Process -Id ([int]$old) -ErrorAction SilentlyContinue)) {
+                throw '旧版 CLI 正在管理队列，请先从旧窗口退出监视。'
+            }
+        }
+        return $guard
+    } catch {
+        if ($guard) { $guard.Dispose() }
+        throw
+    }
+}
+
+function Publish-JobBatch {
+    if ($DryRun -or -not $publishReady -or -not $plans.Count) { throw '没有待提交的作业。' }
+    $outDir = Join-Path $Root 'output'
+    $solvedRoot = Join-Path $Models 'solved'
+    $createdDirs = [Collections.Generic.List[string]]::new()
+    $transaction = Enter-StateWrite
+    try {
+        $queue = @(Get-Queue)
+        Initialize-HandoffStates $queue
+        $active = @($queue | Where-Object { $_.status -in @('pending','running') })
+        $reserved = @{}
+        foreach ($existing in $queue) { $reserved[[string]$existing.jobDir] = $true }
+        foreach ($existing in $active) {
+            if ($seen.ContainsKey(([string]$existing.model + '|' + $existing.id))) { throw ('另一个窗口已提交同一模型和输出名：' + $existing.id) }
+            $dest = $existing.resultDir
+            if (-not $dest -and $existing.outDir -and $existing.model) {
+                $dest = [IO.Path]::Combine($existing.outDir,[IO.Path]::GetFileNameWithoutExtension($existing.model))
+            }
+            if ($dest) { $reserved[$dest] = $true }
+            if ($doSolve -and $existing.mode -ne 'export') {
+                $savedModel = $existing.solvedFile
+                if (-not $savedModel) { $savedModel = Get-JobSolvedPath $existing }
+                if ($savedModel) { $reserved[$savedModel] = $true }
+            }
+        }
+        if ($heapMB -gt 0 -and $heapMB -gt (Get-MemoryPool $active (Get-AvailableHeapPool))) { throw '请求的 Java 堆超出可用内存预算' }
+        $cpuBatchId = [guid]::NewGuid().ToString('N')
+        $cpuOrder = 0
+        $jobs = @(foreach ($plan in $plans) {
+            $m = $plan.model
+            $n = $plan.outName
+            $resultDir = Get-UnusedJobPath $outDir $plan.modelName '' $reserved -ReuseEmpty
+            $jobDir = Join-Path $resultDir 'log'
+            $solvedFile = if ($doSolve) { Get-UnusedJobPath $solvedRoot $n '.mph' $reserved }
+            $spec = New-Object System.Collections.Generic.List[string]
+            $spec.Add('model='    + $m.FullName)
+            $spec.Add('outdir='   + $outDir)
+            $spec.Add('modelsdir=' + $Models)
+            $spec.Add('outname='  + $n)
+            $spec.Add('solver=batch')
+            if ($doSolve) { $spec.Add('solvedfile=' + $solvedFile) }
+            $spec.Add('cli=' + $script:CliVersion)
+            $spec.Add('recipe=' + $recipeLabel)
+            $spec.Add('study=' + $study)
+            $spec.Add('resultdir=' + $resultDir)
+            $spec.Add('blocks=' + $blockCount)
+            $spec.Add('solve=' + $(if ($doSolve) { '1' } else { '0' }))
+            if ($solveOnly) { $spec.Add('export=0') }
+            if ($selection.Count -gt 1) { $spec.Add('recipes=' + $selection.Count) }
+            $k = 0
+            for ($i = 0; $i -lt $selection.Count; $i++) {
+                $r = $selection[$i]
+                $cfg = $r.Data
+                $prefix = ''
+                if ($selection.Count -gt 1) {
+                    $prefix = 'recipe.' + ($i + 1) + '.'
+                    $spec.Add($prefix + 'name=' + $r.Name)
+                    $spec.Add($prefix + 'outname=' + $plan.recipeOutputs[$i])
+                    $recipeStudy = if ($cfg.Study) { $cfg.Study } elseif ($doSolve) { $study } else { '' }
+                    $spec.Add($prefix + 'study=' + $recipeStudy)
+                    $spec.Add($prefix + 'blocks=' + $r.Blocks.Count)
+                }
+                $spec.Add($prefix + 'solscope=' + $r.Scope)
+                if ($cfg.Solution) { $spec.Add($prefix + 'solution=' + $cfg.Solution) }
+                $chunk = if ($cfg.Chunk) { [int]$cfg.Chunk } else { 200 }
+                $spec.Add($prefix + 'chunk=' + $chunk)
+                foreach ($b in $r.Blocks) {
+                    $k++
+                    foreach ($key in $b.Keys) {
+                        $val = $b[$key]
+                        if ($null -eq $val) { continue }
+                        if ($val -is [array]) { $val = $val -join '|' }
+                        $spec.Add('block.' + $k + '.' + ([string]$key).ToLowerInvariant() + '=' + [string]$val)
+                    }
+                }
+            }
+            [IO.Directory]::CreateDirectory($jobDir) | Out-Null
+            $createdDirs.Add($jobDir)
+            [IO.File]::WriteAllLines((Join-Path $jobDir 'job.properties'), $spec, [Text.UTF8Encoding]::new($false))
+            [pscustomobject]@{
+                id = $n; model = $m.FullName; displayName = $plan.modelName; recipe = $recipeLabel; comsolBatch = $comsolBatch; driverDir = $driverDir
+                pid = 0; jobDir = $jobDir; outDir = $outDir; resultDir = $resultDir; solvedFile = $solvedFile
+                cores = $Cores; heapMB = $heapMB; requestedCpuGroup = $plan.cpuGroup
+                cpuMode = $cpuMode; cpuBatchId = $cpuBatchId; cpuOrder = $cpuOrder
+                created = (Get-Date).ToString('o'); started = ''
+                status = 'pending'; mode = $(if ($solveOnly) { 'solve-only' } elseif ($doSolve) { 'solve' } else { 'export' })
+            }
+            $cpuOrder++
+        })
+        Save-Queue (@($queue) + @($jobs))
+    } catch {
+        # Save-Queue 可能已替换队列、随后才在写交接清单时失败。只清理确实未入队的规格。
+        if ($createdDirs.Count) {
+            $publishedDirs = @(Get-Queue | ForEach-Object { $_.jobDir })
+            foreach ($dir in $createdDirs) {
+                if ($publishedDirs -contains $dir) { continue }
+                [IO.File]::Delete([IO.Path]::Combine($dir,'job.properties'))
+                [IO.Directory]::Delete($dir,$false)
+            }
+        }
+        throw
+    } finally { $transaction.Dispose() }
+    return $jobs
+}
+
+$script:UseTerminal = -not ($Classic -or $DryRun -or $Resume -or $KillJob -or $Diag -or $DispatchBatch -or
+    $Mode -or $Recipe -or $ModelIndex -or $ProgressStyle -or $script:IsRedirected -or [Console]::IsInputRedirected)
+if ($script:UseTerminal) {
+    . (Join-Path $ScriptDir 'driver\ConsoleUi.ps1')
+    Start-Terminal
+    if ($script:UseTerminal) { exit $script:CliExit }
+}
+if ($DispatchBatch -and ($DispatchBatch -notmatch '^[a-f0-9]{32}$' -or $DryRun -or $Resume -or $Mode -or $Diag -or $KillJob)) {
+    throw '无效的调度批次'
+}
 $script:PStyle = $ProgressStyle
 if ([string]::IsNullOrWhiteSpace($script:PStyle)) {
     $script:PStyle = [string](Read-Config).ProgressStyle
@@ -3258,33 +3461,36 @@ if ([string]::IsNullOrWhiteSpace($script:PStyle)) {
 if ($env:COMSOL_EXPORT_STYLE) { $script:PStyle = [string]$env:COMSOL_EXPORT_STYLE }
 $script:WinDebug = [bool]$WinDebug
 Write-Host ''
-Initialize-FrameGlyphs
-Write-Banner
+if (-not $DispatchBatch) { Initialize-FrameGlyphs; Write-Banner }
 if (($DryRun -and ($Resume -or $KillJob -or $Diag -or $Mode -eq 'watch')) -or
     ($Resume -and ($Mode -or $KillJob -or $Diag)) -or ($KillJob -and ($Mode -or $Diag))) {
     throw '预演、监视、续跑、诊断和终止参数组合冲突。'
 }
 # 直接监视和按 ID 终止只使用队列。交互启动、续跑和诊断先检查运行环境。
 if ($Mode -eq 'watch') { Watch-Queue; exit 0 }
-if (-not $KillJob) {
+if (-not $KillJob -and -not $DispatchBatch) {
     Write-Host '  正在检查 COMSOL 安装…' -ForegroundColor DarkGray
     $comsolBatch = Resolve-Comsol $ComsolPath
     $comsolRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $comsolBatch))
     $javaExe    = Join-Path $comsolRoot 'java\win64\jre\bin\java.exe'
-    if (-not (Test-Path -LiteralPath $javaExe)) { throw ('找不到 Java: ' + $javaExe) }
+    $needsExport = $Mode -ne 'solve-only' -and (-not $Resume -or @(Get-Queue | Where-Object { $_.status -in @('pending','running') -and $_.mode -ne 'solve-only' }).Count)
+    if ($needsExport -and -not (Test-Path -LiteralPath $javaExe)) { throw ('找不到 Java: ' + $javaExe) }
     $driverDir  = Join-Path $ScriptDir 'driver'
-    if (-not (Test-Path -LiteralPath (Join-Path $driverDir 'ExportDriver.class'))) {
-        throw ('驱动未编译，先运行: comsolcompile ' + (Join-Path $driverDir 'ExportDriver.java'))
-    }
+    if ($needsExport) {
+        if (-not (Test-Path -LiteralPath (Join-Path $driverDir 'ExportDriver.class'))) {
+            throw ('驱动未编译，先运行: comsolcompile ' + (Join-Path $driverDir 'ExportDriver.java'))
+        }
 
-    Write-Host ('  正在检查 COMSOL 导出驱动 ' + $comsolRoot) -ForegroundColor DarkGray -NoNewline
-    Assert-DriverFiles $comsolRoot $driverDir
-    if ($Diag) { Confirm-InstalledDriver $javaExe $comsolRoot $driverDir }
-    Write-Host '  通过' -ForegroundColor Green
+        Write-Host ('  正在检查 COMSOL 导出驱动 ' + $comsolRoot) -ForegroundColor DarkGray -NoNewline
+        Assert-DriverFiles $comsolRoot $driverDir
+        if ($Diag) { Confirm-InstalledDriver $javaExe $comsolRoot $driverDir }
+        Write-Host '  通过' -ForegroundColor Green
+    }
 }
 
+$solveOnly = $Mode -eq 'solve-only'
 $doSolve = $Mode -ne 'export'
-if (-not $Mode -and -not $Resume -and -not $KillJob -and -not $Diag -and [string]::IsNullOrWhiteSpace($ModelIndex)) {
+if (-not $DispatchBatch -and -not $Mode -and -not $Resume -and -not $KillJob -and -not $Diag -and [string]::IsNullOrWhiteSpace($ModelIndex)) {
     $items = @('求解并导出', '导出模式', '监视模式')
     $mv = Read-Menu '选择模式' $items 1
     if ($mv -le 0) { Write-Host '  已取消，未启动任何作业。' -ForegroundColor Yellow; exit 0 }
@@ -3292,257 +3498,22 @@ if (-not $Mode -and -not $Resume -and -not $KillJob -and -not $Diag -and [string
     $doSolve = ($mv -eq 1)
 }
 
-if (-not ($Resume -or $KillJob -or $Diag)) {
-    if ([string]::IsNullOrWhiteSpace($Models)) {
-        $cfgTmp = Read-Config
-        if ([string]::IsNullOrWhiteSpace($cfgTmp.Models)) {
-            $Models = Join-Path $Root 'models'
-            if (-not (Test-Path -LiteralPath $Models)) { $Models = Join-Path $Root 'model' }
-        }
-        else { $Models = $cfgTmp.Models }
-    }
-    # 配置里存的是旧的单数 model 时，若同级已有 models 目录，以 models 为准
-    if ($Models -and ((Split-Path -Leaf $Models) -eq 'model')) {
-        $sib = Join-Path (Split-Path -Parent $Models) 'models'
-        if (Test-Path -LiteralPath $sib) { $Models = $sib }
-    }
-    $Models = Convert-Path -LiteralPath $Models -ErrorAction Stop
-    Write-Host ('  读取模型目录 ' + $Models) -ForegroundColor DarkGray
-    $modelFiles = @(Get-ModelFiles $Models)
-    $solvedDir = Join-Path $Models 'solved'
-    $solvedFiles = @()
-    if (Test-Path -LiteralPath $solvedDir) { $solvedFiles = @(Get-ModelFiles $solvedDir) }
-    $fromSolved = $false
-    # solved\ 作为“额外一项”挂在模型列表最后：序号 = 当前条数 + 1
-    $solvedNo = 0
-    if ($solvedFiles.Count -gt 0) { $solvedNo = $modelFiles.Count + 1 }
-    if ($modelFiles.Count -eq 0 -and $solvedNo -eq 0) { throw "目录里没有 .mph 或指向 .mph 的快捷方式: $Models" }
-
-    $miRaw = [string]$ModelIndex
-    $pickAll = $false
-    $idxs = @()
-    if (-not [string]::IsNullOrWhiteSpace($miRaw)) {
-        # -ModelIndex / 兼容旧的输入方式：直接解析，不弹菜单
-        if ($miRaw -match '^\s*a\s*$') {
-            $idxs = @(1..$modelFiles.Count)
-            $pickAll = $true
-        } elseif ($solvedNo -gt 0 -and $miRaw -match ('^\s*' + $solvedNo + '\s*$')) {
-            $modelFiles = $solvedFiles
-            $solvedNo = 0
-            $fromSolved = $true
-            $miRaw = ''
-        } else {
-            $idxs = @(ConvertTo-IndexList $miRaw $modelFiles.Count)
-            if ($idxs.Count -eq 0) { throw ('模型序号无效: ' + $ModelIndex) }
-        }
-    }
-    while ($idxs.Count -eq 0) {
-        $items = @()
-        $colors = @()
-        for ($i = 0; $i -lt $modelFiles.Count; $i++) {
-            # 快捷方式直接显示它指向的模型名（不再显示「链接名 → 目标」，也不做特殊标色）
-            $label = [System.IO.Path]::GetFileName($modelFiles[$i].FullName)
-            $color = 'Gray'
-            if ($modelFiles[$i].Missing) { $label = $label + '  （目标不存在）'; $color = 'DarkYellow' }
-            $items += $label
-            $colors += $color
-        }
-        if ($solvedNo -gt 0) {
-            $items += ('从 \solved 中选择（共 {0} 个）' -f $solvedFiles.Count)
-            $colors += 'Gray'
-        }
-        $title = '选择模型'
-        if ($fromSolved) { $title = '选择模型（solved\）' }
-
-        # 空格勾选多个；回车=当前行；Esc 放弃本次运行
-        $picks = @(Read-Menu $title $items 1 -Multi -ItemColors $colors)
-        if ($picks.Count -eq 0) {
-            Write-Host '  已取消，未启动任何作业。' -ForegroundColor Yellow
-            exit 0
-        }
-        if ($solvedNo -gt 0 -and ($picks -contains $solvedNo)) {
-            Start-Sleep -Milliseconds 120
-            $plain = @($picks | Where-Object { $_ -ne $solvedNo })
-            if ($plain.Count -eq 0) {
-                # 只选了 solved\：整份列表换过去重选一次（换过去后这一项不再出现，避免套娃）
-                $modelFiles = $solvedFiles
-                $solvedNo = 0
-                $fromSolved = $true
-                Write-Host ('  已切到 ' + $solvedDir) -ForegroundColor Cyan
-                continue
-            }
-            $picks = $plain
-        }
-        if ($picks.Count -eq $modelFiles.Count) { $pickAll = $true }
-        $idxs = $picks
-    }
-    # solved\ 里的是算过的模型：默认只导出。这里强制不重算——输出路径就是
-    # <models>\solved\<outname>.mph，重算时输入和输出可能同名，等于边读边覆盖自己。
-    if ($fromSolved -and $doSolve) {
-        $doSolve = $false
-        if ($Mode -eq 'solve') {
-            throw ('solved\ 里的模型是按「只导出」使用的：重算会把它自己覆盖掉。要重算请选 models\ 里的裸模型: ' + $modelFiles[0].FullName)
-        }
-        Write-Host '  solved\ 里的模型：只导出（要重算请选 models\ 里的裸模型）' -ForegroundColor Cyan
-    }
-    $modelList = @($idxs | ForEach-Object { $modelFiles[$_-1] })
-    # a=全部：失效的快捷方式直接跳过并提示，不让整个队列被一条坏链接卡死
-    if ($pickAll) {
-        $skipped = @($modelList | Where-Object { $_.Missing })
-        foreach ($s in $skipped) { Write-Host ('  跳过（快捷方式目标不存在）: ' + $s.Name) -ForegroundColor DarkYellow }
-        $modelList = @($modelList | Where-Object { -not $_.Missing })
-        if ($modelList.Count -eq 0) { throw '选中的模型都不可用（快捷方式都指向不存在的文件）' }
-    }
-    $bad = @($modelList | Where-Object { $_.Missing })
-    if ($bad.Count -gt 0) {
-        $msg = @('这些快捷方式的目标模型不存在（快捷方式可能过期了，重建或者改指向新文件）：')
-        foreach ($b in $bad) {
-            $msg += ('  ' + $b.Name + '  →  ' + $b.FullName)
-            # 目标被改过名（常见：多加了 _npim 之类后缀）就给个提示，不自动改，免得指错文件
-            $d = Split-Path -Parent $b.FullName
-            $stem = [System.IO.Path]::GetFileNameWithoutExtension($b.FullName)
-            if ((Test-Path -LiteralPath $d) -and $stem) {
-                $near = @(Get-ChildItem -LiteralPath $d -Filter ($stem + '*.mph') -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer })
-                if ($near.Count -eq 1) { $msg += ('      疑似同名新文件: ' + $near[0].Name) }
-            }
-        }
-        throw ($msg -join [Environment]::NewLine)
-    }
-    $recipes = @(Get-Recipes)
-    $recipeNames = @($recipes | ForEach-Object { $_.Name })
-    if ($Recipe -and ($Recipe -join '').Trim()) {
-        $selected = @(foreach ($argument in $Recipe) {
-            # 完整名称优先，让文件名本身含逗号的已有配方仍可单独指定。
-            $names = if ($recipeNames -contains $argument) { $argument } else { $argument -split '[,，]' }
-            foreach ($name in $names) {
-                $match = $recipes | Where-Object { $_.Name -eq $name.Trim() } | Select-Object -First 1
-                if (-not $match) { throw ('找不到配方 ' + $name + '（可选 ' + ($recipeNames -join '、') + '）') }
-                $match
-            }
-        })
-    } else {
-        $indices = @(Read-Menu '选择配方' $recipeNames 1 -Multi)
-        if (-not $indices.Count) { Write-Host '  已取消，未启动任何作业。' -ForegroundColor Yellow; exit 0 }
-        $selected = @($indices | ForEach-Object { $recipes[$_ - 1] })
-    }
-    $chosenNames = @{}
-    $selection = @(foreach ($r in $selected) {
-        if ($chosenNames.ContainsKey($r.Name)) { continue }
-        $chosenNames[$r.Name] = $true
-        $cfg = $r.Data
-        if (-not $cfg.NameTemplate) { throw ('配方缺少 NameTemplate: ' + $r.Name) }
-        $scope = if ($cfg.SolScope) { ([string]$cfg.SolScope).ToLowerInvariant() } else { 'study' }
-        if ($scope -notin @('study','all')) { throw ('配方 ' + $r.Name + ' 的 SolScope 取 study 或 all') }
-        [pscustomobject]@{ Name=$r.Name; Data=$cfg; Scope=$scope; Blocks=@() }
-    })
-    $recipeLabel = ($selection.Name -join '、')
-    $studies = @($selection | ForEach-Object { if ($_.Data.Study) { [string]$_.Data.Study } } | Select-Object -Unique)
-    if ($doSolve -and $studies.Count -gt 1) {
-        throw ('同一求解作业只能运行一个研究。所选配方指定了 ' + ($studies -join '、') + '。请按研究分别提交，已有解可在「只导出」中一起选择。')
-    }
-    $study = if ($studies.Count) { $studies[0] } else { '' }
-    if ($Cores -lt 0 -or $Cores -gt (Get-CpuBudget)) { throw '核数超出本机范围' }
-    $heapMB = Get-RequestedHeapMB
-    $plans = @(foreach ($m in $ModelList) {
-        $modelName = Get-ResultModelName $m
-        $outputNames = @(foreach ($r in $selection) {
-            Format-JobName $r.Data.NameTemplate @{ task=[string]$r.Data.Task; model=$modelName; stamp=$Stamp }
-        })
-        foreach ($leaf in (@($modelName) + $outputNames)) {
-            if ([string]::IsNullOrWhiteSpace($leaf) -or $leaf.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or
-                $leaf -match '[. ]$|^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)') { throw ('作业输出文件名无效 ' + $leaf) }
-        }
-        $n = if ($selection.Count -eq 1) { $outputNames[0] } else { $modelName }
-        [pscustomobject]@{ model=$m; modelName=$modelName; outName=$n; recipeOutputs=$outputNames }
-    })
-    $seen = @{}
-    foreach ($plan in $plans) {
-        $key = $plan.model.FullName + '|' + $plan.outName
-        if ($seen.ContainsKey($key)) { throw ('重复选择同一模型和输出名 ' + $plan.outName) }
-        $seen[$key] = $true
-    }
-
-    Write-Host ''
-    if ($selection.Count -gt 1) { Write-Host ('  所选配方（每个模型） ' + $recipeLabel) }
-    $cpuMode = ''
-    if (-not $DryRun) {
-        if ($plans.Count -eq 1) {
-            $choice = Read-Menu '执行？共 1 个作业' @('自动指定 CPU 组','手动指定 CPU 组','取消执行') 1 -Quiet
-            if ($choice -eq 1) { $cpuMode = 'legacy-auto' }
-            elseif ($choice -eq 2) { $cpuMode = 'batch-manual' }
-        } else {
-            $items = @('自动指定空闲 CPU 组','全体自动指定 CPU 组（单组）',
-                       '全体手动指定 CPU 组（单组）','逐个自动指定 CPU 组（允许多组）',
-                       '逐个手动指定 CPU 组（允许多组）','取消执行')
-            $choice = Read-Menu ('执行？共 ' + $plans.Count + ' 个作业') $items 1 -Quiet
-            $cpuMode = @{1='initial-auto';2='batch-auto';3='batch-manual';4='stagger-auto';5='stagger-manual'}[[int]$choice]
-        }
-        if (-not $cpuMode) { Write-Host '  已取消。' -ForegroundColor Yellow; exit 0 }
-        if ($cpuMode -in @('initial-auto','batch-auto')) {
-            Initialize-CpuGroups
-            $groups = @([ComsolCli.CpuGroups]::Sample())
-            if ($cpuMode -eq 'initial-auto') {
-                $assigned = @(Get-InitialCpuAssignments $groups $Cores $plans.Count)
-            } else {
-                $group = Select-CpuGroup $groups $Cores @{}
-                if (-not $group) { throw '没有能容纳请求核数的 CPU 组。' }
-                $assigned = @(for ($i = 0; $i -lt $plans.Count; $i++) { [int]$group.Id })
-            }
-            for ($i = 0; $i -lt $plans.Count; $i++) { Set-JobProp $plans[$i] 'cpuGroup' $assigned[$i] }
-        }
-        if ($cpuMode -eq 'batch-manual') {
-            $group = Read-RequestedCpuGroup $Cores
-            if ($null -eq $group) { Write-Host '  已取消。' -ForegroundColor Yellow; exit 0 }
-            foreach ($plan in $plans) { Set-JobProp $plan 'cpuGroup' $group }
-        }
-        if ($cpuMode -eq 'stagger-manual') {
-            for ($i = 0; $i -lt $plans.Count; $i++) {
-                $title = '作业 {0}/{1} · {2}：选择 CPU 组' -f ($i + 1),$plans.Count,$plans[$i].modelName
-                $group = Read-RequestedCpuGroup $Cores $title
-                if ($null -eq $group) { Write-Host '  已取消。' -ForegroundColor Yellow; exit 0 }
-                Set-JobProp $plans[$i] 'cpuGroup' $group
-            }
-        }
-    }
-    $moduleDefs = @{}
-    $blockCount = 0
-    foreach ($r in $selection) {
-        if ($r.Data.Use -and -not $moduleDefs.Count) { $moduleDefs = Get-ModuleDefs }
-        $r.Blocks = @(Expand-Blocks $r.Data $moduleDefs)
-        if (-not $r.Blocks.Count) { throw ('配方没有任何导出内容（Use 或 Export 为空）: ' + $r.Name) }
-        $blockCount += $r.Blocks.Count
-        if ($DryRun) {
-            Write-Host ('  配方 ' + $r.Name)
-            foreach ($b in $r.Blocks) { Write-Host ('  导出块: ' + $b.Type + ' / ' + $b.Name) }
-        }
-    }
-    if ($DryRun) {
-        Write-Host ('  预览：共 ' + $plans.Count + ' 个作业，未写入队列、未启动计算。')
-        exit 0
-    }
+if (-not ($Resume -or $KillJob -or $Diag -or $DispatchBatch)) {
+    $TuiRequest = $null
+    . (Join-Path $ScriptDir 'driver\Submission.ps1')
+    if (-not $publishReady -or $DryRun) { exit 0 }
 }
 
 [IO.Directory]::CreateDirectory($StateDir) | Out-Null
 
 # 新窗口共享只读句柄。旧版独占写者与该句柄互斥；短时写锁另管队列事务。
-$instFile = Join-Path $StateDir 'cli.lock'
-$guard = $null
+$guard = Open-QueueGuard
 try {
-    if ($Diag) { $guard = [IO.File]::Open($instFile, 'OpenOrCreate', 'ReadWrite', 'Read') }
-    elseif (-not $DryRun) { $guard = [IO.File]::Open($instFile, 'OpenOrCreate', 'Read', 'Read') }
-} catch [IO.IOException] {
-    if (($_.Exception.GetBaseException().HResult -band 0xffff) -notin @(32, 33)) { throw }
-    if ($Diag) { throw '队列正在使用。诊断会重放作业，请先结束当前调度或诊断。' }
-    if (-not $KillJob) { throw '旧版 CLI 或诊断窗口正在独占队列，退出该窗口后可用本版续跑。' }
-}
-try {
-if ($guard) {
-    # 兼容旧版本仍在运行时留下的 PID 文件。
-    $reader = [IO.StreamReader]::new($guard, [Text.Encoding]::UTF8, $true, 128, $true)
-    try { $old = $reader.ReadToEnd() } finally { $reader.Dispose() }
-    if ($old -match '^\d+$' -and (Get-Process -Id ([int]$old) -ErrorAction SilentlyContinue)) {
-        throw '旧版 CLI 正在管理队列，请先从旧窗口退出监视。'
-    }
+if ($DispatchBatch) {
+    $dirs = @(Get-Queue | Where-Object { $_.cpuBatchId -eq $DispatchBatch } | ForEach-Object { $_.jobDir })
+    if (-not $dirs.Count) { throw '找不到这批作业。' }
+    Invoke-Scheduler $dirs
+    exit $script:CliExit
 }
 
 if ($KillJob) {
@@ -3586,6 +3557,7 @@ if ($Diag) {
                Sort-Object LastWriteTime -Descending)
     if ($cands.Count -eq 0) { Write-Host ('  没有可调试的作业: ' + $JobsDir) -ForegroundColor Yellow; exit 1 }
     $jd = $cands[0].FullName
+    if ((Read-JobSpec $jd)['export'] -eq '0') { throw '最近的作业为仅求解，没有导出步骤可供诊断。' }
     Write-Host ('  调试运行: ' + $(if ((Split-Path -Leaf $jd) -eq 'log') { Split-Path -Leaf (Split-Path -Parent $jd) } else { Split-Path -Leaf $jd })) -ForegroundColor Cyan
     Write-Host ('  java   : ' + $javaExe)
     Write-Host ('  直接输出到本窗口，崩溃信息会留在屏幕上') -ForegroundColor DarkGray
@@ -3608,105 +3580,7 @@ if ($Resume) {
     exit $script:CliExit
 }
 
-$outDir = Join-Path $Root 'output'
-$solvedRoot = Join-Path $Models 'solved'
-$createdDirs = [Collections.Generic.List[string]]::new()
-$transaction = Enter-StateWrite
-try {
-    $queue = @(Get-Queue)
-    Initialize-HandoffStates $queue
-    $active = @($queue | Where-Object { $_.status -in @('pending','running') })
-    $reserved = @{}
-    foreach ($existing in $queue) { $reserved[[string]$existing.jobDir] = $true }
-    foreach ($existing in $active) {
-        if ($seen.ContainsKey(([string]$existing.model + '|' + $existing.id))) { throw ('另一个窗口已提交同一模型和输出名：' + $existing.id) }
-        $dest = $existing.resultDir
-        if (-not $dest -and $existing.outDir -and $existing.model) {
-            $dest = [IO.Path]::Combine($existing.outDir,[IO.Path]::GetFileNameWithoutExtension($existing.model))
-        }
-        if ($dest) { $reserved[$dest] = $true }
-        if ($doSolve -and $existing.mode -ne 'export') {
-            $savedModel = $existing.solvedFile
-            if (-not $savedModel) { $savedModel = Get-JobSolvedPath $existing }
-            if ($savedModel) { $reserved[$savedModel] = $true }
-        }
-    }
-    if ($heapMB -gt 0 -and $heapMB -gt (Get-MemoryPool $active (Get-AvailableHeapPool))) { throw '请求的 Java 堆超出可用内存预算' }
-    $cpuBatchId = [guid]::NewGuid().ToString('N')
-    $cpuOrder = 0
-    $jobs = @(foreach ($plan in $plans) {
-        $m = $plan.model
-        $n = $plan.outName
-        $resultDir = Get-UnusedJobPath $outDir $plan.modelName '' $reserved -ReuseEmpty
-        $jobDir = Join-Path $resultDir 'log'
-        $solvedFile = if ($doSolve) { Get-UnusedJobPath $solvedRoot $n '.mph' $reserved }
-        $spec = New-Object System.Collections.Generic.List[string]
-        $spec.Add('model='    + $m.FullName)
-        $spec.Add('outdir='   + $outDir)
-        $spec.Add('modelsdir=' + $Models)
-        $spec.Add('outname='  + $n)
-        $spec.Add('solver=batch')
-        if ($doSolve) { $spec.Add('solvedfile=' + $solvedFile) }
-        $spec.Add('cli=' + $script:CliVersion)
-        $spec.Add('recipe=' + $recipeLabel)
-        $spec.Add('study=' + $study)
-        $spec.Add('resultdir=' + $resultDir)
-        $spec.Add('blocks=' + $blockCount)
-        $spec.Add('solve=' + $(if ($doSolve) { '1' } else { '0' }))
-        if ($selection.Count -gt 1) { $spec.Add('recipes=' + $selection.Count) }
-        $k = 0
-        for ($i = 0; $i -lt $selection.Count; $i++) {
-            $r = $selection[$i]
-            $cfg = $r.Data
-            $prefix = ''
-            if ($selection.Count -gt 1) {
-                $prefix = 'recipe.' + ($i + 1) + '.'
-                $spec.Add($prefix + 'name=' + $r.Name)
-                $spec.Add($prefix + 'outname=' + $plan.recipeOutputs[$i])
-                $recipeStudy = if ($cfg.Study) { $cfg.Study } elseif ($doSolve) { $study } else { '' }
-                $spec.Add($prefix + 'study=' + $recipeStudy)
-                $spec.Add($prefix + 'blocks=' + $r.Blocks.Count)
-            }
-            $spec.Add($prefix + 'solscope=' + $r.Scope)
-            if ($cfg.Solution) { $spec.Add($prefix + 'solution=' + $cfg.Solution) }
-            $chunk = if ($cfg.Chunk) { [int]$cfg.Chunk } else { 200 }
-            $spec.Add($prefix + 'chunk=' + $chunk)
-            foreach ($b in $r.Blocks) {
-                $k++
-                foreach ($key in $b.Keys) {
-                    $val = $b[$key]
-                    if ($null -eq $val) { continue }
-                    if ($val -is [array]) { $val = $val -join '|' }
-                    $spec.Add('block.' + $k + '.' + ([string]$key).ToLowerInvariant() + '=' + [string]$val)
-                }
-            }
-        }
-        [IO.Directory]::CreateDirectory($jobDir) | Out-Null
-        $createdDirs.Add($jobDir)
-        [IO.File]::WriteAllLines((Join-Path $jobDir 'job.properties'), $spec, [Text.UTF8Encoding]::new($false))
-        [pscustomobject]@{
-            id = $n; model = $m.FullName; displayName = $plan.modelName; recipe = $recipeLabel; comsolBatch = $comsolBatch; driverDir = $driverDir
-            pid = 0; jobDir = $jobDir; outDir = $outDir; resultDir = $resultDir; solvedFile = $solvedFile
-            cores = $Cores; heapMB = $heapMB; requestedCpuGroup = $plan.cpuGroup
-            cpuMode = $cpuMode; cpuBatchId = $cpuBatchId; cpuOrder = $cpuOrder
-            created = (Get-Date).ToString('o'); started = ''
-            status = 'pending'; mode = $(if ($doSolve) { 'solve' } else { 'export' })
-        }
-        $cpuOrder++
-    })
-    Save-Queue (@($queue) + @($jobs))
-} catch {
-    # Save-Queue 可能已替换队列、随后才在写交接清单时失败。只清理确实未入队的规格。
-    if ($createdDirs.Count) {
-        $publishedDirs = @(Get-Queue | ForEach-Object { $_.jobDir })
-        foreach ($dir in $createdDirs) {
-            if ($publishedDirs -contains $dir) { continue }
-            [IO.File]::Delete([IO.Path]::Combine($dir,'job.properties'))
-            [IO.Directory]::Delete($dir,$false)
-        }
-    }
-    throw
-} finally { $transaction.Dispose() }
+$jobs = @(Publish-JobBatch)
 Invoke-Scheduler @($jobs | ForEach-Object { $_.jobDir })
 
 } finally { if ($guard) { $guard.Dispose() } }

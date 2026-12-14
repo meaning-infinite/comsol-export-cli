@@ -18,12 +18,12 @@ function Read-Jobs {
     $r = [IO.StreamReader]::new($f)
     try { $r.ReadToEnd() | ConvertFrom-Json | ForEach-Object { $_ } } finally { $r.Dispose() }
 }
-function Start-Controller([string]$options, [switch]$Direct, [string[]]$answers = @('1')) {
+function Start-Controller([string]$options, [switch]$Direct, [string[]]$answers = @('1'), [string]$Entry='cli.ps1') {
     $si = [Diagnostics.ProcessStartInfo]::new()
     $si.WorkingDirectory = $scriptDir
     if ($Direct) {
         $si.FileName = 'powershell.exe'
-        $si.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "cli.ps1" ' + $options
+        $si.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $Entry + '" ' + $options
     } else {
         $si.FileName = $env:ComSpec
         $si.Arguments = '/d /c run.bat ' + $options
@@ -61,7 +61,7 @@ try {
     }
     $recipe = "@{ Task='test'; Study='std1'; NameTemplate='{model}'; Export=@(@{Type='global'; Name='identity'; Expr=@('1'); Cols=@('value')}) }"
     [IO.File]::WriteAllText((Join-Path $scriptDir 'recipes/test.psd1'),$recipe,[Text.Encoding]::UTF8)
-    foreach ($id in 'A','B','C','D','E','F','G') { [IO.File]::WriteAllText((Join-Path $models ($id + '.mph')),'fixture') }
+    foreach ($id in 'A','B','C','D','E','F','G','H','I') { [IO.File]::WriteAllText((Join-Path $models ($id + '.mph')),'fixture') }
 
     $batch = Join-Path $box 'installation/bin/win64/comsolbatch.exe'
     $java = Join-Path $box 'installation/java/win64/jre/bin/java.exe'
@@ -254,6 +254,73 @@ class Worker {
             @((Get-ChildItem -LiteralPath $dest -Directory) | Where-Object { $_.Name -ne 'log' }).Count) { throw 'Legacy IDs or mismatched result and log folders' }
     }
     Write-Output 'PASS two legacy solved inputs with the same readable name export without IDs or overwriting each other'
+    # Solve without Java or a recipe. Interrupt the controller and reattach.
+    [IO.File]::Move($java,$java+'.disabled')
+    $statsFile = Join-Path $local 'comsol-export/state/stats.json'
+    $before = [IO.File]::ReadAllText($statsFile)
+    $only = Start-Controller ('-ComsolPath "'+$batch+'" -Models "..\models" -Mode solve-only -ModelIndex 8') -Direct
+    $controllers += $only
+    $jh = Wait-State 'H' 'running' $only
+    $only.Proc.Kill(); $only.Proc.WaitForExit()
+    [IO.File]::WriteAllText((Join-Path $jh.jobDir 'TEMP_finish_solve'),'ok')
+    $again = Start-Controller ('-ComsolPath "'+$batch+'" -Resume') -Direct
+    $controllers += $again
+    Wait-ExitCode $again 0
+    $jh = Read-Jobs | Where-Object id -eq 'H'
+    if ($jh.status -ne 'done' -or $jh.mode -ne 'solve-only' -or -not [IO.File]::Exists($jh.solvedFile) -or
+        [IO.File]::ReadAllText((Join-Path $jh.jobDir 'TEMP_solve_count')) -ne '1' -or
+        [IO.File]::ReadAllText((Join-Path $jh.jobDir 'launch-solve.txt')) -match '\s-study\s' -or
+        [IO.File]::Exists((Join-Path $jh.jobDir 'launch.txt')) -or [IO.File]::Exists((Join-Path $jh.jobDir 'exported')) -or
+        $before -ne [IO.File]::ReadAllText($statsFile)) { throw 'Solve-only resume exported, repeated or lost a solve' }
+    Write-Output 'PASS solve-only without Java, interrupted controller, saved output and no export or export statistic'
+
+    # Reuse the actual terminal selection, publishing and hidden controller without a desktop.
+    $entry = [IO.File]::ReadAllText((Join-Path $scriptDir 'cli.ps1'))
+    $entry = $entry.Substring(0,$entry.IndexOf('$script:UseTerminal =')) + @'
+. (Join-Path $ScriptDir 'driver\ConsoleUi.ps1')
+$comsolBatch = $ComsolPath
+$Models = Resolve-ModelsFolder $Models
+Initialize-CpuGroups
+$ui = [ComsolCli.Terminal]::new($script:CliVersion, [ComsolCli.CpuGroups]::Topology())
+try {
+    $catalog = Get-TerminalCatalog $Models
+    Set-TerminalCatalog $ui $catalog
+    foreach ($key in 'W','M','Tab','S','Enter') { $ui.Key($key,0,$false,$false) }
+    $request = $ui.Next(100)
+    if ($request.Kind -ne 'Submit' -or $request.Mode -ne 1 -or $request.Groups[0] -ne 0) { throw 'Key bindings' }
+    $guard = Open-QueueGuard
+    try { $child = Submit-Terminal $request $catalog } finally { $guard.Dispose() }
+    if (-not $child.WaitForExit(40000) -or $child.ExitCode -ne 0) { throw 'Background controller failed or timed out' }
+    $rows = @(Get-TerminalJobs @(Get-Queue))
+    if ($rows[0].Stage -ne '求解完成' -or $rows[0].Detail -ne 'solved/I.mph') { throw 'Missing solve-only handoff' }
+    $child.Dispose()
+    $java = Join-Path $Root 'installation/java/win64/jre/bin/java.exe'
+    [IO.File]::Move($java+'.disabled',$java)
+    $ui.Notify('',$true)
+    $catalog = Get-TerminalCatalog $Models
+    Set-TerminalCatalog $ui $catalog
+    foreach ($key in 'N','M','Tab','Tab','Enter') { $ui.Key($key,0,$false,$false) }
+    $request = $ui.Next(100)
+    if ($request.Mode -ne 2 -or $request.Recipes.Count -ne 1) { throw 'Export keys' }
+    $guard = Open-QueueGuard
+    try { $child = Submit-Terminal $request $catalog } finally { $guard.Dispose() }
+    if (-not $child.WaitForExit(40000) -or $child.ExitCode -ne 0) { throw 'Terminal export failed or timed out' }
+    $child.Dispose()
+    $exportJob = @(Get-Queue)[-1]
+    if ($exportJob.model -ne $catalog.Solved[0].FullName -or $exportJob.status -ne 'done' -or
+        $exportJob.mode -ne 'export' -or [IO.File]::Exists((Join-Path $exportJob.jobDir 'launch-solve.txt')) -or
+        -not [IO.File]::Exists((Join-Path $exportJob.jobDir 'exported'))) { throw 'Saved model was not exported directly' }
+} finally { $ui.Dispose() }
+'@
+    [IO.File]::WriteAllText((Join-Path $scriptDir 'TEMP_submit.ps1'),$entry,[Text.Encoding]::UTF8)
+    $terminal = Start-Controller ('-ComsolPath "'+$batch+'" -Models "..\models"') -Direct -Entry 'TEMP_submit.ps1'
+    $controllers += $terminal
+    $ji = Wait-State 'I' 'running' $terminal
+    [IO.File]::WriteAllText((Join-Path $ji.jobDir 'TEMP_finish_solve'),'ok')
+    Wait-ExitCode $terminal 0
+    if ($ji.requestedCpuGroup -ne 0 -or [IO.File]::Exists((Join-Path $ji.jobDir 'launch.txt')) -or
+        [IO.File]::ReadAllText((Join-Path $ji.resultDir 'EXPORT_MANIFEST.md')) -notmatch '导出 未请求') { throw 'Terminal solve-only handoff' }
+    Write-Output 'PASS terminal selection, manual G0, hidden batch, saved solve-only result and direct export'
     $success = $true
 } finally {
     # Release any fixture worker on assertion failure without touching other processes.

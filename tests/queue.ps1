@@ -337,8 +337,8 @@ try {
         Assert ($both[0].Text -match '求解 1/2.+#1/2' -and $both[9].Text -match '导出 2/2.+#2/2' -and
             $both[3].Text.Contains('网格与建模 | sim_xy = 476.4 nm') -and $both[12].Text.Contains('波长域大表 | 块 1/1  bigtable  6/10 解') -and
             $both[5].Text -match 'v3 三候选' -and $both[5].Text -notmatch '202611' -and $both[14].Text -match 'B') 'stage precedes parameters and the model preserves its timestamp suffix'
-        Assert ($both[1].Text -match '80% {3}\+00:04:38 +~1 min +@23:56' -and
-            $both[10].Text -match '60% {3}\+00:08:38 +~2 min +@00:01⁺¹' -and
+        Assert ($both[1].Text -match '80% {3}\+5m +~1m +@23:56' -and
+            $both[10].Text -match '60% {3}\+9m +~2m +@00:01⁺¹' -and
             $both[1].Text.IndexOf('@') -eq $both[10].Text.IndexOf('@')) 'elapsed, phase ETA and its local clock stay aligned across midnight'
         $b.info.SampledAt = [datetime]'2026-12-01 00:00'
         $b.info.Eta = 60
@@ -348,17 +348,17 @@ try {
         $b.info.Eta = 58.8
         $clockRow = (New-ProgressPage @($b) 32 $keys)[1].Text
         Assert ($clockRow.Contains('@23:59') -and -not $clockRow.Contains('⁺')) 'finish time uses unrounded seconds'
-        Assert ((Format-PanelEta 59) -ceq '~59 s' -and (Format-PanelEta 360) -ceq '~6 min' -and
-            (Format-PanelEta 3599) -ceq '~1h' -and (Format-PanelEta (24*3600)) -ceq '~24h' -and
-            (Format-PanelEta (1000*3600+60)) -ceq '~1000h01m') 'remaining duration rounds through the hour and retains total hours beyond three digits'
+        Assert ((Format-PanelEta 59) -ceq '~<1m' -and (Format-PanelEta 360) -ceq '~6m' -and
+            (Format-PanelEta 3599) -ceq '~1h' -and (Format-PanelEta (24*3600)) -ceq '~1d' -and
+            (Format-PanelEta (1000*3600+60)) -ceq '~41d16h1m') 'remaining duration rounds through the hour and uses days for long runs'
         $b.info.SampledAt = [datetime]'2026-11-30 21:22'
         $b.info.Eta = 20*3600
         $twenty = (New-ProgressPage @($b) 32 $keys)[1].Text
         $b.info.TotalElapsed = 300*3600+190
         $b.info.Eta = 300*3600+17*60
         $threeHundred = (New-ProgressPage @($b) 32 $keys)[1].Text
-        Assert ($twenty -match '~20h +@17:22⁺¹ ' -and $threeHundred -match '\+300:03:10 +~300h17m +@09:39⁺¹³' -and
-            (Format-PanelEta (300*3600)) -ceq '~300h') '20-hour and 300-hour jobs retain hours, partial minutes and the full local day offset'
+        Assert ($twenty -match '~20h +@17:22⁺¹ ' -and $threeHundred -match '\+12d12h3m +~12d12h17m +@09:39⁺¹³' -and
+            (Format-PanelEta (300*3600)) -ceq '~12d12h') '20-hour and 300-hour jobs retain hours, partial minutes and the full local day offset'
         foreach ($marker in '+','~','@') {
             Assert ($twenty.IndexOf($marker) -eq $single[1].Text.IndexOf($marker) -and
                 $threeHundred.IndexOf($marker) -eq $twenty.IndexOf($marker)) "fixed time column $marker from one minute to 300 hours"
@@ -380,20 +380,20 @@ try {
         $panelWidth = 42 # 48-column console minus the outer margins
         $a.displayName = 'x_202611292108_' + ('长名' * 25) + '_808nm'
         $narrow = New-ProgressPage @($a) 32 $keys
-        Assert ($narrow[1].Text -match '80%\s+\+00:04:38\s+~1 min\s+@23:56' -and $narrow[5].Text -match '\.\.\..*_808nm' -and
+        Assert ($narrow[1].Text -match '80%\s+\+5m\s+~1m\s+@23:56' -and $narrow[5].Text -match '\.\.\..*_808nm' -and
             @($narrow | Where-Object { (Get-TextWidth $_.Text) -ne 46 }).Count -eq 0) 'narrow panels shrink the bar and retain model tail and three clocks'
         $script:CellWidths = @{}
         foreach ($ch in '⁺⁰¹²³⁴⁵⁶⁷⁸⁹'.ToCharArray()) { $script:CellWidths[$ch] = 2 }
         $b.info.Pct = 33
         $b.info.Eta = 300*3600+17*60
         $narrow = New-ProgressPage @($b) 32 $keys
-        Assert ($narrow[1].Text -match '33% +\+300:03:10 +~300h17m +@09:39⁺¹³' -and
+        Assert ($narrow[1].Text -match '33% +\+12d12h3m +~12d12h17m +@09:39⁺¹³' -and
             @($narrow | Where-Object { (Get-TextWidth $_.Text) -ne 46 }).Count -eq 0) '48 columns fit 300-hour clocks even with an ASCII tilde and double-width superscripts'
         $script:WideEtaMarker = $true
         $classic = New-ProgressPage @($b) 32 $keys
-        Assert ($classic[1].Text -match '33% +\+300:03:10 +～300h17m +@09:39⁺¹³' -and
+        Assert ($classic[1].Text -match '33% +\+12d12h3m +～12d12h17m +@09:39⁺¹³' -and
             @($classic | Where-Object { (Get-TextWidth $_.Text) -ne 46 }).Count -eq 0) 'classic fullwidth tilde fits the 48-column panel with 300 hours and a two-digit day offset'
-        Assert ((Format-PanelEta 25 '～') -ceq '～25 s' -and (Format-PanelEta 360 '～') -ceq '～6 min' -and
+        Assert ((Format-PanelEta 25 '～') -ceq '～<1m' -and (Format-PanelEta 360 '～') -ceq '～6m' -and
             (Format-PanelEta 72000 '～') -ceq '～20h') 'classic seconds, minutes and whole hours use a centered wave'
         $script:WideEtaMarker = $false
         $panelWidth = 76
@@ -412,12 +412,23 @@ try {
             $menuFrame[1].Segs[-1].Column -eq 78) 'wide glyphs and selection margin end on a fixed border column'
         $past = @{model='old.mph';status='failed';exitcode=3;solveError='矩阵奇异';duration=22}
         $ended = New-JobProgressPanel $past 1 1 $keys
-        Assert ($ended.Count -eq 9 -and $ended[1].Text.Contains('+00:00:22') -and
+        Assert ($ended.Count -eq 9 -and $ended[1].Text.Contains('+<1m') -and
             $ended[3].Text -match '失败.*3 矩阵奇异' -and $ended[1].Text -match '@--:--') 'a finished diagnostic retains its reason and actual elapsed time'
     }
 
+    $ScriptDir = $repo
+    $RecipeDir = [IO.Directory]::CreateDirectory((Join-Path $sandbox 'recipes')).FullName
+    $example = Join-Path $repo 'recipes/example_模块.psd1'
+    [IO.File]::Copy($example,(Join-Path $RecipeDir 'example_模块.psd1'))
+    $oldExample = Join-Path $RecipeDir '示例-模块.psd1'
+    [IO.File]::Copy($example,$oldExample)
+    Assert (@(Get-Recipes).Count -eq 1) 'obsolete original hidden after an in-place update'
+    [IO.File]::AppendAllText($oldExample,[Environment]::NewLine + '# user change')
+    Assert (@(Get-Recipes).Count -eq 2) 'user customizations in renamed recipes stay selectable'
     $ModuleDir=Join-Path $repo 'modules'
     $map=Get-ModuleDefs
+    $singleModule = Get-ModuleDefs -Only 'bigtable'
+    Assert ($singleModule.Count -eq 1 -and $singleModule.ContainsKey('bigtable')) 'only the requested module is loaded'
     foreach ($f in (Get-ChildItem -LiteralPath (Join-Path $repo 'recipes') -Filter '*.psd1')) {
         $cfg=Import-PowerShellDataFile -LiteralPath $f.FullName
         $blocks=@(Expand-Blocks $cfg $map)

@@ -44,7 +44,7 @@ public class Cells {
     $env:ComSpec = $probe
     & $probe
     if ($LASTEXITCODE -ne 0) { throw 'Cannot measure the starting console font' }
-    & $cmd /d /c run.bat -Modules
+    & $cmd /d /c run.bat -Classic -Modules
     if ($LASTEXITCODE -ne 0) { throw "run.bat failed with exit code $LASTEXITCODE" }
     $before = [IO.File]::ReadAllText((Join-Path $box 'before.txt'))
     $during = [IO.File]::ReadAllText((Join-Path $box 'during.txt'))

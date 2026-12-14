@@ -64,7 +64,57 @@ namespace ComsolCli
         [DllImport("kernel32")] static extern bool TerminateProcess(IntPtr process, uint exitCode);
         [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
 
+        static CpuGroup[] detected;
+        // Only immutable topology belongs in local state. Never persist a load sample.
+        public static void Configure(string file, bool refresh)
+        {
+            if (!refresh && detected != null) return;
+            if (!refresh && File.Exists(file)) {
+                try {
+                    string[] lines = File.ReadAllLines(file);
+                    if (lines.Length < 2 || lines[0] != "v1 " + Environment.MachineName)
+                        throw new InvalidDataException();
+                    var cached = new CpuGroup[lines.Length - 1];
+                    for (int i = 0; i < cached.Length; i++) {
+                        string[] fields = lines[i + 1].Split(' ');
+                        int size, id;
+                        ulong mask;
+                        if (fields.Length != 3 || !int.TryParse(fields[0], out id) || id != i ||
+                            !int.TryParse(fields[1], out size) || size < 1 ||
+                            !ulong.TryParse(fields[2], System.Globalization.NumberStyles.HexNumber,
+                                System.Globalization.CultureInfo.InvariantCulture, out mask))
+                            throw new InvalidDataException();
+                        int bits = 0;
+                        for (ulong m = mask; m != 0; m &= m - 1) bits++;
+                        if (bits != size) throw new InvalidDataException();
+                        cached[i] = new CpuGroup { Id = checked((ushort)i), Count = size, Mask = mask };
+                    }
+                    detected = cached;
+                    return;
+                } catch (InvalidDataException) { }
+            }
+            detected = Detect();
+            var data = new StringBuilder().AppendLine("v1 " + Environment.MachineName);
+            foreach (var g in detected) data.AppendLine(g.Id + " " + g.Count + " " + g.Mask.ToString("X16"));
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            string tmp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try {
+                File.WriteAllText(tmp, data.ToString());
+                if (File.Exists(file)) File.Replace(tmp, file, null);
+                else {
+                    try { File.Move(tmp, file); }
+                    catch (IOException) { if (!File.Exists(file)) throw; }
+                }
+            } finally { File.Delete(tmp); }
+        }
+
         public static CpuGroup[] Topology()
+        {
+            if (detected == null) detected = Detect();
+            return Array.ConvertAll(detected, g => new CpuGroup { Id=g.Id, Count=g.Count, Mask=g.Mask });
+        }
+
+        static CpuGroup[] Detect()
         {
             if (IntPtr.Size != 8) throw new PlatformNotSupportedException("Use 64-bit PowerShell");
             const int relationGroup = 4;
@@ -99,13 +149,19 @@ namespace ComsolCli
 
         public static CpuGroup[] Sample()
         {
+            return Sample(null);
+        }
+
+        public static CpuGroup[] Sample(WaitHandle cancel)
+        {
             var groups = Topology();
             Exception error = null;
             // Use a dedicated OS thread: the CLI and its future children keep their original affinity.
             var sampler = new Thread(delegate() {
                 try {
                     var first = Array.ConvertAll(groups, ReadTimes);
-                    Thread.Sleep(2000);
+                    if (cancel != null) { if (cancel.WaitOne(2000)) return; }
+                    else Thread.Sleep(2000);
                     for (int i = 0; i < groups.Length; i++) {
                         var t = ReadTimes(groups[i]);
                         long total = t.Kernel-first[i].Kernel + t.User-first[i].User;
@@ -114,6 +170,7 @@ namespace ComsolCli
                     }
                 } catch (Exception e) { error = e; }
             });
+            sampler.IsBackground = true;
             sampler.Start();
             sampler.Join();
             if (error != null) throw error;

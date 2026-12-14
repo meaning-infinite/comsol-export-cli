@@ -2,17 +2,17 @@
 
 <p align="center"><img src="assets/banner.png" alt="COMSOL" width="640"></p>
 
-在远程或公共电脑上批量运行 COMSOL 模型，自动导出数据表、光谱和场图。已有求解结果的模型可以直接导出。关闭窗口后，后台求解仍会继续，重新打开即可查看进度。
+在 Windows 终端里批量求解 COMSOL 模型，导出数据表、光谱和场图。可以只求解并保存模型，也可以直接导出已有解。
 
-[![版本](https://img.shields.io/badge/version-v1.22.0-2AA0B0)](https://github.com/meaning-infinite/comsol-export-cli/releases) · 运行环境：Windows PowerShell 5.1，面向 COMSOL 6.1–6.4（6.2、6.4 已实测导出）。
+[![版本](https://img.shields.io/badge/version-v1.23.0-2AA0B0)](https://github.com/meaning-infinite/comsol-export-cli/releases) · 运行环境：Windows PowerShell 5.1，面向 COMSOL 6.1–6.4（6.2、6.4 已实测导出）。
 
 ## 快速开始
 
 1. 下载并解压本仓库，在工具文件夹旁创建 `models/`，放入 `.mph` 模型。
-2. 双击工具文件夹里的 `run.bat`，选择「求解并导出」或「导出模式」，再选择模型和配方。最后在「执行？」菜单选择 CPU 组分配方式。
-3. 完成后，打开与工具文件夹同级的 `output/`，按模型名称取回结果。运行日志在 `output/<对应结果文件夹>/log/`。
-
-<p align="center"><img src="assets/progress-compact.png" alt="控制台显示各模型的求解进度与预计剩余时间" width="780"></p>
+2. 双击 `run.bat`。按 `M` 切换「求解并导出」「仅求解」「仅导出」。
+3. 用 `↑` `↓` 或 `W` `S` 移动，空格多选。按 `Tab` 切换模型、配方和 CPU 组，在 CPU 组按 `Enter` 启动。仅求解会跳过配方。
+4. 按 `P` 看进度，`N` 新建作业。按 `Q` 关闭界面后，已提交的作业继续运行。
+5. 已求解模型在 `models/solved/`，导出结果在 `output/`，运行日志在 `output/<模型名>/log/`。
 
 公共电脑验证自动选组，双击 `CPU-Check.bat`。自检使用短时探针，无需模型或 COMSOL 许可证。
 
