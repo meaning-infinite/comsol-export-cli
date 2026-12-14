@@ -4,7 +4,7 @@
 
 在 Windows 终端里批量求解 COMSOL 模型，导出数据表、光谱和场图。可以只求解并保存模型，也可以直接导出已有解。
 
-[![版本](https://img.shields.io/badge/version-v1.24.0-2AA0B0)](https://github.com/meaning-infinite/comsol-export-cli/releases) · 运行环境：Windows PowerShell 5.1，面向 COMSOL 6.1–6.4（6.2、6.4 已实测导出）。
+[![版本](https://img.shields.io/badge/version-v2.0.0-2AA0B0)](https://github.com/meaning-infinite/comsol-export-cli/releases) · 运行环境：Windows PowerShell 5.1，面向 COMSOL 6.1–6.4（6.2、6.4 已实测导出）。
 
 ## 快速开始
 
