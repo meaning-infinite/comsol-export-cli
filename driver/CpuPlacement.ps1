@@ -1,8 +1,13 @@
 ﻿#requires -Version 5.1
-function Import-CliRuntime {
+function Import-CliRuntime([switch]$Desktop) {
     if ('ComsolCli.CpuGroups' -as [type]) { return }
     $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'CpuGroups.cs')) + [Environment]::NewLine +
         [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ConsoleUi.cs'))
+    $refs = @('System.dll','System.Core.dll')
+    if ($Desktop) {
+        $source += [Environment]::NewLine + [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'TerminalWindow.cs'))
+        $refs += 'System.Drawing.dll','System.Windows.Forms.dll'
+    }
     # Compile once per source revision. Loading the bytes leaves the cache file unlocked.
     if ($StateDir -and $PSVersionTable.PSEdition -eq 'Desktop') {
         $hash = [Security.Cryptography.SHA256]::Create()
@@ -22,7 +27,7 @@ function Import-CliRuntime {
             $options = [CodeDom.Compiler.CompilerParameters]::new()
             $options.OutputAssembly = $temp
             $options.CompilerOptions = '/optimize+'
-            $options.ReferencedAssemblies.AddRange([string[]]@('System.dll','System.Core.dll'))
+            $options.ReferencedAssemblies.AddRange([string[]]$refs)
             $compiler = [Microsoft.CSharp.CSharpCodeProvider]::new()
             try { $build = $compiler.CompileAssemblyFromSource($options, [string[]]@($source)) }
             finally { $compiler.Dispose() }
@@ -36,7 +41,8 @@ function Import-CliRuntime {
         } catch { Write-Verbose $_.Exception.Message }
         finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
     }
-    Add-Type -TypeDefinition $source
+    if ($Desktop) { Add-Type -TypeDefinition $source -ReferencedAssemblies $refs }
+    else { Add-Type -TypeDefinition $source }
 }
 
 function Initialize-CpuGroups([switch]$Refresh) {

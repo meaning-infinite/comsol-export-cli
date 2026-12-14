@@ -11,6 +11,7 @@ param(
     [switch]$SkipOnline,
     [switch]$SkipOffline,
     [switch]$TerminalUpdate,
+    [switch]$PreferMirror,
     [string]$Commit,
     [version]$ExpectedVersion     # 自动选包后，在安装前核对包内版本
 )
@@ -61,8 +62,7 @@ function Find-OfflinePackage([string]$dist, [switch]$Optional) {
     return $latest
 }
 
-# The TUI checks in a background runspace. Never prompt for credentials or use
-# third-party mirrors. An available local package short-circuits all network I/O.
+# Check versions directly with GitHub. An available local package short-circuits all network I/O.
 function Get-AvailableUpdate {
     $installed = Get-CliVersion ([IO.File]::ReadAllText((Join-Path $ScriptDir 'cli.ps1')))
     $result = [pscustomobject]@{ Version=''; Offline=''; Commit=''; RepoState='未检测'; Message='已是最新版' }
@@ -240,24 +240,86 @@ if ($isGit -and $git -and -not $Offline -and -not $Source -and -not $TerminalUpd
 $tok = $env:GITHUB_TOKEN
 if (-not $TerminalUpdate -and -not $tok -and (Test-Path -LiteralPath $tokFile)) { $tok = (Get-Content -LiteralPath $tokFile -Raw).Trim() }
 
+if (-not $PSBoundParameters.ContainsKey('PreferMirror')) {
+    $settings = Join-Path $StateDir 'tui-settings.json'
+    if ([IO.File]::Exists($settings)) {
+        try {
+            $value = ([IO.File]::ReadAllText($settings) | ConvertFrom-Json).PreferMirror
+            $PreferMirror = $value -is [bool] -and $value
+        } catch { Write-Verbose $_.Exception.Message }
+    }
+}
+
+# GitHub supplies the commit and the file identities. A mirror only supplies
+# the archive bytes. Validate those bytes before extraction or reading its scripts.
+function Test-CommitArchive([string]$path, [string]$sha, $tree) {
+    if ($tree.truncated -or -not $tree.tree) { return $false }
+    $blobs = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($item in $tree.tree) {
+        if ($item.type -eq 'tree') { continue }
+        if ($item.type -ne 'blob' -or $item.mode -notin '100644','100755') { return $false }
+        $blobs.Add([string]$item.path,$item)
+    }
+    $prefix = $Repo.Split('/')[-1] + '-' + $sha + '/'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($path)
+    $hash = [Security.Cryptography.SHA1]::Create()
+    try {
+        foreach ($entry in $archive.Entries) {
+            if (-not $entry.FullName.StartsWith($prefix,[StringComparison]::Ordinal)) { return $false }
+            $rel = $entry.FullName.Substring($prefix.Length)
+            if ($rel -match '[:\\]|(^|/)\.\.?(/|$)') { return $false }
+            if (-not $entry.Name) { if ($entry.Length) { return $false }; continue }
+            if (-not $blobs.ContainsKey($rel)) { return $false }
+            $item = $blobs[$rel]
+            if ($entry.Length -ne $item.size) { return $false }
+            # The Git blob ID hashes its type, length, a null byte and the original bytes.
+            $header = [Text.Encoding]::ASCII.GetBytes('blob ' + $entry.Length + [char]0)
+            [void]$hash.TransformBlock($header,0,$header.Length,$header,0)
+            $stream = $entry.Open()
+            try { $actual = [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','') }
+            finally { $stream.Dispose() }
+            if ($actual -ne $item.sha) { return $false }
+            [void]$blobs.Remove($rel)
+        }
+        return $blobs.Count -eq 0
+    } finally { $hash.Dispose(); $archive.Dispose() }
+}
+
+function Get-MirrorPackage([string]$zip, [string]$sha) {
+    $headers = @{ 'User-Agent'='comsol-export-update' }
+    try {
+        if (-not $sha) {
+            $head = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/commits/$Branch" -Headers $headers -UseBasicParsing -TimeoutSec 6
+            $sha = $head.sha
+        }
+        if ($sha -notmatch '^[0-9a-f]{40}$') { return $false }
+        $tree = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/git/trees/${sha}?recursive=1" -Headers $headers -UseBasicParsing -TimeoutSec 8
+    } catch { return $false }
+    foreach ($mirror in 'https://ghfast.top/', 'https://ghproxy.net/') {
+        try {
+            $url = $mirror + "https://github.com/$Repo/archive/$sha.zip"
+            Invoke-WebRequest -Uri $url -Headers $headers -OutFile $zip -UseBasicParsing -TimeoutSec 12
+            if (Test-CommitArchive $zip $sha $tree) { return $true }
+        } catch { Write-Verbose $_.Exception.Message }
+        [IO.File]::Delete($zip)
+    }
+    return $false
+}
+
 function Get-Package([string]$token) {
-    $stamp = Get-Date -Format 'yyyyMMddHHmmss'
-    $zip = Join-Path $env:TEMP ('comsol-export-' + $stamp + '.zip')
+    $zip = Join-Path $env:TEMP ('TEMP_comsol_online_' + [guid]::NewGuid().ToString('N') + '.zip')
+    if ($PreferMirror -and -not $Source -and (Get-MirrorPackage $zip '')) { return $zip }
     $direct = @(
         ('https://codeload.github.com/' + $Repo + '/zip/refs/heads/' + $Branch),
         ('https://api.github.com/repos/' + $Repo + '/zipball/' + $Branch),
         ('https://github.com/' + $Repo + '/archive/refs/heads/' + $Branch + '.zip')
     )
-    # 公共电脑常连不上 github：依次尝试国内可用镜像
-    $mirrors = @('https://ghfast.top/', 'https://ghproxy.net/', 'https://gh-proxy.com/', 'https://mirror.ghproxy.com/')
-    $urls = @()
-    if ($Source) { $urls += $Source }
-    foreach ($m in $mirrors) { $urls += ($m + 'https://github.com/' + $Repo + '/archive/refs/heads/' + $Branch + '.zip') }
-    $urls += $direct
-    $hdr = @{ 'User-Agent' = 'comsol-export-update' }
-    if ($token) { $hdr['Authorization'] = 'token ' + $token }
+    $urls = if ($Source) { @($Source) + $direct } else { $direct }
     $lastErr = ''
     foreach ($url in $urls) {
+        $hdr = @{ 'User-Agent' = 'comsol-export-update' }
+        if ($token -and $direct -contains $url) { $hdr['Authorization'] = 'token ' + $token }
         try {
             Invoke-WebRequest -Uri $url -Headers $hdr -OutFile $zip -UseBasicParsing -TimeoutSec 30
             if ((Test-Path -LiteralPath $zip) -and (Get-Item -LiteralPath $zip).Length -gt 1000) { return $zip }
@@ -275,7 +337,9 @@ function Get-Package([string]$token) {
 if ($TerminalUpdate -and -not $Offline) {
     $res = Join-Path $env:TEMP ('TEMP_comsol_online_' + [guid]::NewGuid().ToString('N') + '.zip')
     try {
-        Invoke-WebRequest -Uri $Source -OutFile $res -UseBasicParsing -TimeoutSec 60 -Headers @{'User-Agent'='comsol-export-update'}
+        if (-not $PreferMirror -or -not (Get-MirrorPackage $res $Commit)) {
+            Invoke-WebRequest -Uri $Source -OutFile $res -UseBasicParsing -TimeoutSec 60 -Headers @{'User-Agent'='comsol-export-update'}
+        }
     } catch {
         [IO.File]::Delete($res)
         throw '下载失败，请检查 GitHub 连接'
@@ -285,7 +349,8 @@ if ($TerminalUpdate -and -not $Offline) {
     Write-Host ('[1/3] 使用离线包：' + $Offline) -ForegroundColor Cyan
     $res = (Resolve-Path -LiteralPath $Offline).Path
 } else {
-    Write-Host '[1/3] 下载最新版（先试镜像，再直连）...' -ForegroundColor Cyan
+    $route = if ($Source) { '指定来源' } elseif ($PreferMirror) { '镜像优先' } else { 'GitHub 直连' }
+    Write-Host ("[1/3] 下载最新版（$route）...") -ForegroundColor Cyan
     $res = Get-Package $tok
 }
 if ($res -eq 'AUTH') {

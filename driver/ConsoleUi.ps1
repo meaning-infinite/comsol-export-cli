@@ -98,7 +98,7 @@ function Start-BatchController([string]$id) {
     [Diagnostics.Process]::Start($si)
 }
 
-function Submit-Terminal($TuiRequest, $catalog, $terminalSession) {
+function Submit-Terminal($TuiRequest, $catalog, $terminalSession, $ui) {
     $Stamp = Get-Date -Format 'yyyyMMddHHmm'
     $solveOnly = $TuiRequest.Mode -eq 1
     $doSolve = $TuiRequest.Mode -ne 2
@@ -125,9 +125,11 @@ function Submit-Terminal($TuiRequest, $catalog, $terminalSession) {
     if (-not $publishReady) { throw '已取消' }
     $pinnedDriver = Get-TerminalWorkerFiles $driverDir $solveOnly
     $jobs = @(Publish-JobBatch -TerminalSession $terminalSession)
-    try { $controller = Start-BatchController $jobs[0].cpuBatchId }
-    catch { throw '已入队，未启动。请运行 run.bat -Resume' }
-    [pscustomobject]@{ Controller=$controller; Dirs=[string[]]$jobs.jobDir }
+    # Once queued, the jobs are resumable even if Windows refuses to start the controller.
+    $terminalSession.Dirs.UnionWith([string[]]$jobs.jobDir)
+    $ui.Submitted($jobs[0].jobDir)
+    try { Start-BatchController $jobs[0].cpuBatchId }
+    catch { $ui.Notify('已入队，未启动。请运行 run.bat -Resume 续跑') }
 }
 
 function Stop-TerminalJob([string]$dir, $tracked) {
@@ -148,6 +150,14 @@ function Stop-TerminalJob([string]$dir, $tracked) {
 function Start-Terminal {
     $comsolBatch = Resolve-Comsol $ComsolPath
     $Models = Resolve-ModelsFolder $Models
+    # Keep the console path for SSH, explicit sizing and hosts without a desktop.
+    $window = [Environment]::UserInteractive -and $PSVersionTable.PSEdition -eq 'Desktop' -and
+        -not ($Console -or $WinWidth -or $WinDebug -or $env:SSH_CONNECTION -or $env:SSH_TTY -or
+            $env:COMSOL_EXPORT_NORESIZE -eq '1' -or $env:TERM_PROGRAM)
+    if ($window) {
+        try { Import-CliRuntime -Desktop }
+        catch { $window = $false; Write-Verbose $_.Exception.Message }
+    }
     Initialize-CpuGroups
     $ui = [ComsolCli.Terminal]::new($script:CliVersion, [ComsolCli.CpuGroups]::Topology())
     $controllers = [Collections.ArrayList]::new()
@@ -156,7 +166,11 @@ function Start-Terminal {
     $restart = $env:COMSOL_EXPORT_RESTORE
     $env:COMSOL_EXPORT_RESTORE = $null
     try {
-        if (-not $ui.Start()) { $script:UseTerminal = $false; return }
+        $opened = $false
+        if ($window -and $ui.PSObject.Methods['StartWindow']) {
+            try { $opened = $ui.StartWindow() } catch { Write-Verbose $_.Exception.Message }
+        }
+        if (-not $opened -and -not $ui.Start()) { $script:UseTerminal = $false; return }
         $catalog = Get-TerminalCatalog $Models
         Set-TerminalCatalog $ui $catalog
         $updates = New-TerminalUpdater
@@ -181,11 +195,9 @@ function Start-Terminal {
                         }
                         'Submit' {
                             $guard = Open-QueueGuard
-                            try { $batch = Submit-Terminal $request $catalog $session 3>$null }
+                            try { $controller = Submit-Terminal $request $catalog $session $ui 3>$null }
                             finally { $guard.Dispose() }
-                            [void]$controllers.Add($batch.Controller)
-                            $session.Dirs.UnionWith($batch.Dirs)
-                            $ui.Submitted($batch.Dirs[0])
+                            if ($controller) { [void]$controllers.Add($controller) }
                         }
                         'History' { $ui.SetHistory([ComsolCli.UiJob[]]@(Get-TerminalHistory 3>$null)) }
                         'Toggle' {
@@ -250,6 +262,7 @@ function Start-Terminal {
         $env:COMSOL_EXPORT_RESTORE = $saveName
         $options = @('-Models',$Models,'-ComsolPath',$comsolBatch,'-Cores',$Cores)
         if ($Heap) { $options += @('-Heap',$Heap) }
+        if ($Console) { $options += '-Console' }
         try {
             & (Join-Path $PSHOME 'powershell.exe') -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir 'cli.ps1') @options
             $script:CliExit = $LASTEXITCODE

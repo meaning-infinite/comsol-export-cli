@@ -296,27 +296,21 @@ try {
     $request = $ui.Next(100)
     if ($request.Kind -ne 'Submit' -or $request.Mode -ne 1 -or $request.Groups[0] -ne 0) { throw 'Key bindings' }
     $guard = Open-QueueGuard
-    try { $batch = Submit-Terminal $request $catalog $session } finally { $guard.Dispose() }
-    $tracked.UnionWith($batch.Dirs)
-    $ui.Submitted($batch.Dirs[0])
-    $child = $batch.Controller
+    try { $child = Submit-Terminal $request $catalog $session $ui } finally { $guard.Dispose() }
     if (-not $child.WaitForExit(40000) -or $child.ExitCode -ne 0) { throw 'Background controller failed or timed out' }
     $rows = (Get-TerminalSnapshot $tracked).Rows
     $ui.SetJobs($rows)
-    if ($rows.Count -ne 1 -or $rows[0].Dir -ne $batch.Dirs[0] -or $rows[0].Stage -ne '求解完成' -or $rows[0].Detail -ne 'solved/I.mph') { throw 'Missing solve-only handoff' }
+    if ($rows.Count -ne 1 -or -not $tracked.Contains($rows[0].Dir) -or $rows[0].Stage -ne '求解完成' -or $rows[0].Detail -ne 'solved/I.mph') { throw 'Missing solve-only handoff' }
     $child.Dispose()
     $java = Join-Path $Root 'installation/java/win64/jre/bin/java.exe'
     [IO.File]::Move($java+'.disabled',$java)
     $catalog = Get-TerminalCatalog $Models
     Set-TerminalCatalog $ui $catalog
-    foreach ($key in 'N','M','Tab','Tab','Enter') { $ui.Key($key,0,$false,$false) }
+    foreach ($key in 'N','M','Spacebar','Tab','Tab','Enter') { $ui.Key($key,0,$false,$false) }
     $request = $ui.Next(100)
     if ($request.Mode -ne 2 -or $request.Recipes.Count -ne 1) { throw 'Export keys' }
     $guard = Open-QueueGuard
-    try { $batch = Submit-Terminal $request $catalog $session } finally { $guard.Dispose() }
-    $tracked.UnionWith($batch.Dirs)
-    $ui.Submitted($batch.Dirs[0])
-    $child = $batch.Controller
+    try { $child = Submit-Terminal $request $catalog $session $ui } finally { $guard.Dispose() }
     if (-not $child.WaitForExit(40000) -or $child.ExitCode -ne 0) { throw 'Terminal export failed or timed out' }
     $child.Dispose()
     $exportJob = @(Get-Queue)[-1]
@@ -334,6 +328,23 @@ try {
     if (-not $exportJob.tui -or $exportJob.model -ne $catalog.Solved[0].FullName -or $exportJob.status -ne 'done' -or
         $exportJob.mode -ne 'export' -or [IO.File]::Exists((Join-Path $exportJob.jobDir 'launch-solve.txt')) -or
         -not [IO.File]::Exists((Join-Path $exportJob.jobDir 'exported'))) { throw 'Saved model was not exported directly' }
+
+    # Force the post-publication failure without starting a third worker.
+    function Start-BatchController { throw 'simulated controller launch failure' }
+    foreach ($key in 'N','M','M','Spacebar') { $ui.Key($key,0,$false,$false) }
+    $ui.Key('Enter',0,$false,$true)
+    $request = $ui.Next(100)
+    if ($request.Mode -ne 1) { throw 'Expected a solve-only request' }
+    $guard = Open-QueueGuard
+    try { $child = Submit-Terminal $request $catalog $session $ui } finally { $guard.Dispose() }
+    $lastJob = @(Get-Queue)[-1]
+    $ui.SetJobs((Get-TerminalSnapshot $tracked).Rows)
+    $page = ($ui.Frame(90,24) -replace '\x1b\[[0-9;]+m','') -join ''
+    if ($child -or $lastJob.status -ne 'pending' -or -not $tracked.Contains($lastJob.jobDir) -or
+        $page -notmatch 'run.bat -Resume' -or -not $ui.Watching) { throw 'Lost a queued job after launch failure' }
+    $ui.Key('N',0,$false,$false)
+    $ui.Key('Enter',0,$false,$true)
+    if ($ui.Next(0)) { throw 'Model still selected after a queued submission' }
 } finally { $ui.Dispose(); foreach ($lease in $session.Leases.Values) { $lease.Dispose() } }
 '@
     [IO.File]::WriteAllText((Join-Path $scriptDir 'TEMP_submit.ps1'),$entry,[Text.Encoding]::UTF8)
@@ -344,7 +355,7 @@ try {
     Wait-ExitCode $terminal 0
     if ($ji.requestedCpuGroup -ne 0 -or [IO.File]::Exists((Join-Path $ji.jobDir 'launch.txt')) -or
         [IO.File]::ReadAllText((Join-Path $ji.resultDir 'EXPORT_MANIFEST.md')) -notmatch '导出 未请求') { throw 'Terminal solve-only handoff' }
-    Write-Output 'PASS terminal selection, manual G0, hidden controller, solve-only and export in one session, local dismissal'
+    Write-Output 'PASS terminal selection, manual G0, hidden controller, solve-only and export in one session, local dismissal and queued launch failure'
     $success = $true
 } finally {
     # Release any fixture worker on assertion failure without touching other processes.

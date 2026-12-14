@@ -1,6 +1,8 @@
 @echo off
 chcp 65001 >nul
 setlocal
+rem Windows PowerShell must find its own modules first when started from PowerShell 7.
+if defined PSModulePath set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules;%PSModulePath%"
 cd /d "%~dp0"
 title COMSOL Export CLI - Update
 if not exist "update.ps1" (

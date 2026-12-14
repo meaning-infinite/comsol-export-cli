@@ -21,6 +21,7 @@ param(
     [int]$WinWidth = 0,
     [switch]$WinDebug,
     [switch]$Classic,
+    [switch]$Console,
     [string]$DispatchBatch = '',
     [switch]$Setup,
     [switch]$Modules,
@@ -172,7 +173,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v2.0.0'
+$script:CliVersion = 'v2.1.0'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -827,7 +828,8 @@ function Show-Help {
     Write-Host '    -ProgressStyle 1|2|3  进度样式：1 单行 / 2 方框仪表 / 3 阶段链'
     Write-Host '    -Cores <n>       指定每作业核数（默认由 COMSOL/JVM 管理）'
     Write-Host '    -Heap <6g>       指定导出 Java 堆上限（默认由 JVM 管理）'
-    Write-Host '    -WinWidth <n>    手动调整窗口宽度（列），默认沿用已有窗口'
+    Write-Host '    -Console         在当前终端使用纯字符界面'
+    Write-Host '    -WinWidth <n>    为纯终端指定窗口宽度（列）'
     Write-Host '    -WinDebug        打印窗口实际尺寸（排查“窗口没铺满”）'
     Write-Host '    -Resume          接管未完成作业，启动资源足够的待办'
     Write-Host '    -KillJob <ID>    终止指定活动作业，也接受队列历史序号'

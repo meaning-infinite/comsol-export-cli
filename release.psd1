@@ -8,7 +8,7 @@
         '示例-全导出.psd1' = '2c8bbbf71fed98fe6c86f7b5a2497307f4d20bb0a95216cb3625dd3dc434b17d'
         '示例-模块.psd1' = '401771f546640ba5823c66074eb191b203d549c429bca7a23eb39c355d2448b9'
     }
-    Required = @('driver/Start-Cli.ps1','driver/ConsoleUi.cs','driver/ConsoleUi.ps1','driver/TerminalState.ps1','driver/TerminalUpdates.ps1','driver/Submission.ps1','driver/CpuGroups.cs','driver/CpuPlacement.ps1','driver/SweepProgress.cs','driver/terminal-profile.json','driver/Invoke-BatchSolve.ps1','driver/ExportDriver.java','driver/ExportDriver.class','driver/ExportDriver$Handler.class',
+    Required = @('driver/Start-Cli.ps1','driver/ConsoleUi.cs','driver/TerminalWindow.cs','driver/ConsoleUi.ps1','driver/TerminalState.ps1','driver/TerminalUpdates.ps1','driver/Submission.ps1','driver/CpuGroups.cs','driver/CpuPlacement.ps1','driver/SweepProgress.cs','driver/terminal-profile.json','driver/Invoke-BatchSolve.ps1','driver/ExportDriver.java','driver/ExportDriver.class','driver/ExportDriver$Handler.class',
         'driver/ExportDriver$Job.class','driver/ExportDriver$SolUse.class','driver/ExportDriver$CsvStream.class',
         'driver/ExportDriver$SliceSink.class','driver/ExportDriver$JobFailure.class',
         'modules/table.psd1','modules/spectrum.psd1','modules/bigtable.psd1','modules/image.psd1',

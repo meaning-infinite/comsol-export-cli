@@ -20,7 +20,7 @@ try {
     $ui.SetCatalog($names,@('solved/A.mph'),@('配方一','配方二','配方三'))
     $ui.SetSample($groups)
     $first = Frame
-    Assert ($first -match '(?m)█▀▀.*v9\.8\.7\r?$' -and $first -match '总占用 63%' -and
+    Assert ($first -match 'COMSOL TUI' -and $first -match '(?m)v9\.8\.7\r?$' -and $first -match '总占用 63%' -and
         $first -match 'G0 16核 .*50%' -and $first -match 'G1 8核 .*88%') 'raised title, version and weighted CPU levels'
     Assert ($first -match 'N +新建作业 +P +作业进度' -and (Frame 42 12) -match 'N +新建 +P +进度') 'spacious tabs with compact labels in narrow consoles'
     Press P
@@ -87,6 +87,12 @@ try {
     Assert ($ui.Next(0).Kind -eq 'Check') 'manual check is the default action'
     $ui.Notify('')
     Press W; Press Spacebar
+    $route = $ui.Next(0)
+    Assert ($route.Kind -eq 'Toggle' -and $route.Mode -eq 3 -and (Frame) -match 'GitHub 直连') 'mirror preference occupies a separate settings row'
+    $ui.SetUpdates($false,$true,$true,'未检测','','',$false,$false,$true)
+    $ui.Notify('')
+    Assert ((Frame) -match '镜像优先') 'settings report the selected download route'
+    Press W; Press Spacebar
     $toggle = $ui.Next(0)
     Assert ($toggle.Kind -eq 'Toggle' -and $toggle.Mode -eq 2) 'toggle offline checks by keyboard'
     $ui.Notify('')
@@ -144,7 +150,11 @@ try {
     Press Delete; Press K; Press Y
     Assert ((Frame) -match '模拟报错' -and $null -eq $ui.Next(0)) 'failed jobs retain diagnostics without offering removal or kill'
     Press N
+    Assert ((Frame) -match '模型 +已选 0' -and (Frame) -match '配方 +已选 2') 'new submission clears only model selections'
+    Press Enter; Press Enter -Ctrl
+    Assert ($null -eq $ui.Next(0) -and (Frame) -match '请重新选择模型') 'Enter and Ctrl+Enter cannot repeat a submission'
     Press M
+    Press Spacebar
     Press Tab
     Assert ((Frame) -notmatch '配方' -and (Frame) -match 'CPU 组' -and (Frame) -match '› G1') 'solve-only skips recipes with Tab'
     Press Enter
@@ -154,6 +164,8 @@ try {
     Press N
     Press M
     Assert ((Frame) -match 'solved/A.mph') 'saved models first for export only'
+    Press Enter -Ctrl
+    Assert ($null -eq $ui.Next(0)) 'switching to export does not reuse the submitted model'
     Press D1 '1'
     Press OemComma ','
     Press D3 '3'
@@ -164,6 +176,18 @@ try {
     Assert ($cmd.Mode -eq 2 -and ($cmd.Models -join ',') -eq '0,2' -and ($cmd.Recipes -join ',') -eq '0,1,2') 'number lists, select all, direct submit'
     $ui.Submitted('next')
     Press N
+    $ui.SetCatalog(@('same.mph'),@(),@('配方'))
+    Press Enter -Ctrl
+    Assert ($null -eq $ui.Next(0) -and (Frame) -match '模型 +已选 0') 'refresh after submission cannot rearm a model'
+    Press Spacebar
+    Press Enter -Ctrl
+    $firstTry = $ui.Next(100)
+    $ui.Notify('模拟提交失败')
+    Press Enter -Ctrl
+    $retry = $ui.Next(100)
+    Assert ($firstTry.Kind -eq 'Submit' -and $retry.Kind -eq 'Submit' -and
+        ($retry.Models -join ',') -eq '0') 'failed submission keeps the selection for retry'
+    $ui.Notify('')
     $ui.SetCatalog(@(),@(),@())
     Press Enter -Ctrl
     Assert ($null -eq $ui.Next(0) -and (Frame 47 13) -match '没有可用模型') 'empty list cannot submit at narrow width'

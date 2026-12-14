@@ -2,7 +2,7 @@
 # Background checks and installation share one worker. No installer is run on the input thread.
 function New-TerminalUpdater {
     $file = Join-Path $StateDir 'tui-settings.json'
-    $prefs = [ordered]@{ AutoInstall=$false; CheckOnline=$true; CheckOffline=$true }
+    $prefs = [ordered]@{ AutoInstall=$false; CheckOnline=$true; CheckOffline=$true; PreferMirror=$false }
     if ([IO.File]::Exists($file)) {
         try {
             $saved = [IO.File]::ReadAllText($file) | ConvertFrom-Json
@@ -19,7 +19,7 @@ function New-TerminalUpdater {
 function Show-TerminalUpdate($state, $ui) {
     $prefs = $state.Prefs
     $ui.SetUpdates($prefs.AutoInstall,$prefs.CheckOnline,$prefs.CheckOffline,$state.Repo,
-        [string]$state.Candidate.Version,$state.Message,($null -ne $state.Worker),$state.Install)
+        [string]$state.Candidate.Version,$state.Message,($null -ne $state.Worker),$state.Install,$prefs.PreferMirror)
 }
 
 function Start-TerminalUpdate($state, $ui, [switch]$Manual, [switch]$Install) {
@@ -28,7 +28,7 @@ function Start-TerminalUpdate($state, $ui, [switch]$Manual, [switch]$Install) {
     $state.Next = [datetime]::UtcNow.AddMinutes(15)
     $worker = [powershell]::Create()
     try {
-        $null = $worker.AddCommand((Join-Path $ScriptDir 'update.ps1'))
+        $null = $worker.AddCommand((Join-Path $ScriptDir 'update.ps1')).AddParameter('PreferMirror',$prefs.PreferMirror)
         if ($Install) {
             $candidate = $state.Candidate
             if (-not $candidate.Version) { throw '请先检查更新' }
@@ -56,7 +56,7 @@ function Start-TerminalUpdate($state, $ui, [switch]$Manual, [switch]$Install) {
 }
 
 function Update-TerminalPreference($state, $ui, [int]$index) {
-    $key = @('AutoInstall','CheckOnline','CheckOffline')[$index]
+    $key = @('AutoInstall','CheckOnline','CheckOffline','PreferMirror')[$index]
     $lock = Enter-StateWrite 'tui-settings.lock'
     try {
         $prefs = (New-TerminalUpdater).Prefs

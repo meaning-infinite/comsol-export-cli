@@ -26,15 +26,25 @@ namespace ComsolCli
     public sealed class ChoiceList
     {
         public readonly string[] Items;
+        public readonly int Widest;
         public int Index, Top;
         public string Numbers = "";
+        bool currentSelected = true;
+        public void ClearSelection() {
+            marks.Clear();
+            Numbers = "";
+            currentSelected = false;
+        }
         readonly SortedSet<int> marks = new SortedSet<int>();
-        public ChoiceList(string[] items) { Items = items ?? new string[0]; }
+        public ChoiceList(string[] items) {
+            Items = items ?? new string[0];
+            foreach (string item in Items) Widest = Math.Max(Widest, Terminal.Width(item ?? ""));
+        }
         public bool HasMarks { get { return marks.Count > 0; } }
-        public bool Marked(int i) { return marks.Count == 0 ? i == Index : marks.Contains(i); }
-        public int Count { get { return marks.Count == 0 ? Math.Min(1, Items.Length) : marks.Count; } }
+        public bool Marked(int i) { return marks.Count == 0 ? currentSelected && i == Index : marks.Contains(i); }
+        public int Count { get { return marks.Count == 0 && currentSelected ? Math.Min(1, Items.Length) : marks.Count; } }
         public int[] Selected() {
-            if (marks.Count == 0) return Items.Length == 0 ? new int[0] : new int[] { Index };
+            if (marks.Count == 0) return Count == 0 ? new int[0] : new int[] { Index };
             var ids = new int[marks.Count];
             marks.CopyTo(ids);
             return ids;
@@ -45,16 +55,22 @@ namespace ComsolCli
         }
         public void Move(int step) {
             Numbers = "";
-            Index = Terminal.Wrap(Index + step, Items.Length);
+            SetIndex(Terminal.Wrap(Index + step, Items.Length));
         }
         public void Page(int step) {
             Numbers = "";
-            Index = Math.Max(0, Math.Min(Items.Length - 1, Index + step));
+            SetIndex(Math.Max(0, Math.Min(Items.Length - 1, Index + step)));
+        }
+        void SetIndex(int next) {
+            if (next != Index && !HasMarks) currentSelected = true;
+            Index = next;
         }
         public void Toggle() {
+            currentSelected = false;
             if (Items.Length != 0 && !marks.Remove(Index)) marks.Add(Index);
         }
         public void All() {
+            currentSelected = false;
             bool clear = marks.Count == Items.Length;
             marks.Clear();
             if (!clear) for (int i = 0; i < Items.Length; i++) marks.Add(i);
@@ -74,13 +90,14 @@ namespace ComsolCli
         }
         public void CommitNumbers() {
             if (Numbers.Length == 0) return;
+            currentSelected = false;
             marks.Clear();
             foreach (string s in Numbers.TrimEnd(',').Split(',')) marks.Add(int.Parse(s) - 1);
             Numbers = "";
         }
     }
 
-    public sealed class Terminal : IDisposable
+    public sealed partial class Terminal : IDisposable
     {
         const string Esc = "\x1b[", Reset = "\x1b[0m";
         // Small areas of colour carry meaning. Headers use blue, the cursor uses mint,
@@ -97,11 +114,8 @@ namespace ComsolCli
             Pick = Paint(Teal, MarkBg), Panel = Paint(Ink, Surface), Subtle = Paint(Quiet, Surface),
             Gold = Paint(Amber, Canvas), Red = Paint(Coral, Canvas, true);
         static readonly string[] Modes = { "求解并导出", "仅求解", "仅导出" };
-        static readonly string[] Wordmark = {
-            "█▀▀  █▀█  █▀▄▀█  █▀▀  █▀█  █  ",
-            "█    █ █  █ ▀ █  ▀▀█  █ █  █  ",
-            "▀▀▀  ▀▀▀  ▀   ▀  ▀▀▀  ▀▀▀  ▀▀▀"
-        };
+        const string Product = "COMSOL TUI";
+        int logoCols;
         readonly object sync = new object();
         readonly BlockingCollection<UiCommand> commands = new BlockingCollection<UiCommand>();
         readonly ManualResetEvent stop = new ManualResetEvent(false);
@@ -122,19 +136,19 @@ namespace ComsolCli
         int inset, inner, navX, navY, navWidth, navHeight, navGap;
         int modeY, panelY, itemsY, leftWidth, cpuY, jobY;
         int cpuStart, cpuFirst, cpuLast, cpuWidth, cpuAuto, cpuAutoWidth;
-        bool monitor, busy, ready, invalidNumber, dirty = true, blocks = true;
+        bool monitor, busy, ready, submitted, invalidNumber, dirty = true, blocks = true;
         string notice = "", killDir, killName;
         string tick = "✓", pointer = "›", rule = "━", ellipsis = "…";
-        readonly bool[] switches = new bool[3];
-        static readonly string[] options = { "自动更新", "自动检测在线更新", "自动检测离线更新", "立即检查", "安装并重启" };
+        readonly bool[] switches = new bool[4];
+        static readonly string[] options = { "自动更新", "自动检测在线更新", "自动检测离线更新", "下载线路", "立即检查", "安装并重启" };
         bool settings, checking, installing, history;
         string repository = "未检测", updateVersion = "", updateMessage = "";
         int setting, settingY, settingStep, badgeX, badgeY, record, recordY, recordCount;
         UiJob[] records = new UiJob[0];
         public void SetUpdates(bool auto, bool online, bool offline, string repo, string available,
-                               string message, bool working, bool updating) {
+                               string message, bool working, bool updating, bool mirror = false) {
             lock (sync) {
-                switches[0] = auto; switches[1] = online; switches[2] = offline;
+                switches[0] = auto; switches[1] = online; switches[2] = offline; switches[3] = mirror;
                 repository = repo ?? "";
                 updateVersion = available ?? "";
                 updateMessage = message ?? "";
@@ -166,14 +180,14 @@ namespace ComsolCli
         void ToggleSettings() {
             if (busy || installing) return;
             settings = !settings;
-            setting = updateVersion.Length != 0 ? 4 : 3;
+            setting = SettingCount - 1;
             notice = "";
             dirty = true;
         }
         void SettingAction() {
             if (busy || installing) return;
-            if (setting < 3) Send(new UiCommand { Kind = "Toggle", Mode = setting });
-            else if (!checking && setting == 4 && updateVersion.Length != 0) Send(new UiCommand { Kind = "Install" });
+            if (setting < switches.Length) Send(new UiCommand { Kind = "Toggle", Mode = setting });
+            else if (!checking && setting == switches.Length + 1 && updateVersion.Length != 0) Send(new UiCommand { Kind = "Install" });
             else if (!checking) Send(new UiCommand { Kind = "Check" });
         }
         void ToggleHistory() {
@@ -196,6 +210,7 @@ namespace ComsolCli
                 var all = new List<string>(solved ?? new string[0]);
                 all.AddRange(models.Items);
                 exports = new ChoiceList(all.ToArray());
+                if (submitted) { models.ClearSelection(); exports.ClearSelection(); }
                 recipes = new ChoiceList(choices);
                 ready = dirty = true;
             }
@@ -232,6 +247,11 @@ namespace ComsolCli
         public void Submitted(string firstDir) {
             lock (sync) {
                 busy = false;
+                // A previous submission must never arm a second one, even across modes or F5.
+                models.ClearSelection();
+                exports.ClearSelection();
+                invalidNumber = false;
+                submitted = true;
                 submittedDir = firstDir;
                 pane = 0;
                 Page(true);
@@ -255,8 +275,12 @@ namespace ComsolCli
         void Submit() {
             Models.CommitNumbers();
             recipes.CommitNumbers();
-            if (Models.Count == 0) { pane = 0; notice = "没有可用模型"; return; }
-            if (mode != 1 && recipes.Count == 0) { pane = 1; notice = "没有可用配方"; return; }
+            if (Models.Count == 0) {
+                pane = 0;
+                notice = Models.Items.Length == 0 ? "没有可用模型" : "请重新选择模型   空格选中当前行";
+                return;
+            }
+            if (mode != 1 && recipes.Count == 0) { pane = 1; notice = recipes.Items.Length == 0 ? "没有可用配方" : "请选择配方"; return; }
             Send(new UiCommand {
                 Kind = "Submit", Mode = mode, Models = Models.Selected(),
                 Recipes = mode == 1 ? new int[0] : recipes.Selected(),
@@ -348,7 +372,7 @@ namespace ComsolCli
                 }
                 if (key == ConsoleKey.Tab || key == ConsoleKey.Enter) {
                     Current.CommitNumbers();
-                    if (key == ConsoleKey.Enter && (ctrl || pane == 2)) Submit();
+                    if (key == ConsoleKey.Enter && (ctrl || pane == 2 || (pane == 0 && Models.Count == 0))) Submit();
                     else SwitchPane(shift ? -1 : 1);
                     return;
                 }
@@ -382,7 +406,7 @@ namespace ComsolCli
                 (c >= 0xfe10 && c <= 0xfe6f) || (c >= 0xff01 && c <= 0xff60) ||
                 (c >= 0xffe0 && c <= 0xffe6)) ? 2 : 1;
         }
-        static int Width(string s) {
+        internal static int Width(string s) {
             int w = 0;
             foreach (char c in s) w += Cells(c);
             return w;
@@ -447,13 +471,13 @@ namespace ComsolCli
             string label = navWidth >= 14 ? (progress ? "作业进度" : "新建作业") : (progress ? "进度" : "新建");
             int padding = (navWidth - Width(label) - 3) / 2;
             return Paint(current ? Blue : Quiet, bg, true) + Spaces(padding) + (progress ? "P" : "N") +
-                Paint(current ? Ink : Quiet, bg, current) + "  " + label + Spaces(navWidth - padding - Width(label) - 3);
+                Paint(current ? Ink : Quiet, bg, true) + "  " + label + Spaces(navWidth - padding - Width(label) - 3);
         }
         void Header(List<string> lines, int h) {
             if (h >= 23) lines.Add("");
             bool tall = h >= 17;
-            bool logo = blocks && tall && inner >= 66;
-            int reserve = logo ? Wordmark[0].Length : 11;
+            logoCols = tall && inner >= 66 ? Math.Min(27, inner - version.Length - 34) : Product.Length;
+            int reserve = logoCols;
             int room = inner - reserve - version.Length;
             navGap = room >= 35 ? 2 : 1;
             navWidth = Math.Min(22, (room - navGap - 2) / 2);
@@ -461,10 +485,8 @@ namespace ComsolCli
             navX = reserve + (room - width) / 2;
             navY = lines.Count;
             navHeight = tall ? 3 : 1;
-            string[] shades = { "218;234;255", "157;196;246", "115;161;222" };
             for (int i = tall ? 0 : 1; i <= (tall ? 2 : 1); i++) {
-                string title = logo ? Paint(shades[i], Canvas, true) + Wordmark[i] :
-                    (i == 1 ? Accent + "C O M S O L" : Spaces(reserve));
+                string title = i == 1 ? Accent + Fit(Product, reserve) : Spaces(reserve);
                 title += Base + Spaces(navX - reserve) + TabLabel(false, i) + Base + Spaces(navGap) + TabLabel(true, i);
                 if (i == (tall ? 0 : 1)) title += Muted + Spaces(inner - navX - width - version.Length) + version;
                 lines.Add(title);
@@ -481,7 +503,7 @@ namespace ComsolCli
             if (line == -1) {
                 string range = (list.Items.Length == 0 ? 0 : list.Index + 1) + "/" + list.Items.Length;
                 if (list.Numbers.Length > 0) label += "  " + list.Numbers;
-                else if (list.HasMarks) label += "  已选 " + list.Count;
+                else if (list.HasMarks || (list.Count == 0 && list.Items.Length > 0)) label += "  已选 " + list.Count;
                 return Section(focused, label, range, w);
             }
             int i = list.Top + line;
@@ -491,7 +513,7 @@ namespace ComsolCli
             } else {
                 bool here = i == list.Index && focused;
                 bool chosen = (!focused || list.HasMarks) && list.Marked(i);
-                string bg = here ? CursorBg : chosen ? MarkBg : Surface;
+                string bg = here ? (list.Count == 0 ? Heading : CursorBg) : chosen ? MarkBg : Surface;
                 string num = (i + 1).ToString().PadLeft(Math.Min(4, Math.Max(2, list.Items.Length.ToString().Length)));
                 // Pointer, ordinal, check mark and name keep their columns when the focus moves.
                 body = Paint(Teal, bg, true) + (here ? " " + pointer : "  ") +
@@ -575,13 +597,14 @@ namespace ComsolCli
             panelY = lines.Count;
             itemsY = panelY + 1;
             int cpuLines = layout.Length == 1 ? 1 : 2;
-            int space = h >= 22 ? 2 : 1;
-            int available = h - lines.Count - 1 - space - cpuLines - 2;
-            int useful = Math.Max(Models.Items.Length, mode == 1 ? 0 : recipes.Items.Length);
-            rows = Math.Max(1, Math.Min(available, Math.Max(6, useful)));
+            // Reserve a name line and pin CPU usage to the footer, regardless of list length.
+            int footerGap = h >= 21 ? 1 : 0;
+            rows = Math.Max(1, h - lines.Count - 1 - 1 - cpuLines - footerGap - 2);
             Models.Scroll(rows);
             recipes.Scroll(rows);
-            leftWidth = mode == 1 ? inner : (inner - 2) * 55 / 100;
+            int split = inner - 2;
+            leftWidth = mode == 1 ? inner : Math.Max(split * 55 / 100,
+                Math.Min(Models.Widest + 10, split * 64 / 100));
             for (int i = -1; i < rows; i++) {
                 string line = PaneLine(Models, pane == 0, "模型", leftWidth, i);
                 if (mode != 1) line += Base + "  " + PaneLine(recipes, pane == 1, "配方", inner - leftWidth - 2, i);
@@ -595,8 +618,8 @@ namespace ComsolCli
                     detail = Name(name, inner - 2);
             }
             lines.Add(Muted + "  " + detail);
-            if (space > 1) lines.Add("");
             CpuRows(lines);
+            if (footerGap > 0) lines.Add("");
         }
 
         string JobMeter(int percent, int size, bool export) {
@@ -709,13 +732,14 @@ namespace ComsolCli
             lines.Add(Section(true, "设置", status, inner));
             if (h >= 15) lines.Add("");
             settingY = lines.Count;
-            settingStep = h >= 20 ? 2 : 1;
+            settingStep = h >= 21 ? 2 : 1;
             for (int i = 0; i < SettingCount; i++) {
                 string value = i < 3 ? (switches[i] ? "开" : "关") :
-                    i == 3 ? (checking && !installing ? "检查中…" : "Enter") :
+                    i == 3 ? (switches[3] ? "镜像优先" : "GitHub 直连") :
+                    i == 4 ? (checking && !installing ? "检查中…" : "Enter") :
                     installing ? "更新中…" : updateVersion.Length != 0 ? "v" + updateVersion : "--";
                 string bg = i == setting ? CursorBg : Surface;
-                string color = i < 3 ? (switches[i] ? Teal : Quiet) : i == 4 && updateVersion.Length != 0 ? Amber : Blue;
+                string color = i < 3 ? (switches[i] ? Teal : Quiet) : i == 5 && updateVersion.Length != 0 ? Amber : Blue;
                 lines.Add(Paint(Teal, bg, true) + (i == setting ? " " + pointer + " " : "   ") +
                     Paint(Ink, bg, i == setting) + Fit(options[i], inner - Width(value) - 5) +
                     Paint(color, bg, true) + value + "  ");
@@ -743,7 +767,7 @@ namespace ComsolCli
             for (int i = 0; i < pairs.Length; i += 2) {
                 int size = Width(pairs[i]) + Width(pairs[i+1]) + 4;
                 if (used + size > badgeX) continue;
-                result += Paint(Ink, Heading, true) + " " + pairs[i] + " " + Muted + " " + pairs[i+1] + " ";
+                result += Paint(Ink, Heading, true) + " " + pairs[i] + " " + Paint(Ink, Canvas, true) + " " + pairs[i+1] + " ";
                 used += size;
             }
             return result + Base + Spaces(badgeX - used) +
@@ -751,9 +775,10 @@ namespace ComsolCli
         }
         public string[] Frame(int w, int h) {
             lock (sync) {
+                width = w; height = h;
                 dirty = false;
                 if (w < 42 || h < 12)
-                    return new string[] { Accent + Fit("COMSOL " + version, w), Base + Fit("请放大窗口至 43 列、12 行", w) };
+                    return new string[] { Accent + Fit(Product + " " + version, w), Base + Fit("请放大窗口至 43 列、12 行", w) };
                 inset = w >= 72 ? 2 : 1;
                 inner = w - inset * 2;
                 var lines = new List<string>();
@@ -853,7 +878,6 @@ namespace ComsolCli
             }
             if (buffer.Length > 0) Console.Write(buffer.ToString());
             previous = next;
-            width = w; height = h;
         }
         void Mouse(Input e) {
             lock (sync) {
@@ -958,25 +982,20 @@ namespace ComsolCli
             }
             PositionConsole();
             Console.Write(Esc + "?1049h" + Esc + "?25l");
-            // A few CJK console fonts render the UI glyphs in two cells. Probe once in
-            // the alternate screen, then use fixed-width ASCII if the row would drift.
-            Console.Write(Esc + "H" + Paint(Canvas, Canvas) + "█▀▄✓›━…");
-            try { blocks = Console.CursorLeft == 7; }
-            catch (IOException) { blocks = false; }
-            if (!blocks) {
-                tick = "+"; pointer = ">"; rule = "-"; ellipsis = "~";
-                // A double-width check mark does not necessarily rule out the three-line title.
-                Console.Write(Esc + "H█▀▄");
-                try { blocks = Console.CursorLeft == 3; } catch (IOException) { }
-            }
+            // A one-cell advance does not guarantee that a raster font has the glyph.
+            // Plain console hosts use ASCII indicators and background-colour progress bars.
+            blocks = false;
+            tick = "+"; pointer = ">"; rule = "-"; ellipsis = "~";
             input = new Thread(EventLoop) { IsBackground = true };
             sampler = new Thread(SampleLoop) { IsBackground = true };
             input.Start();
             sampler.Start();
             return true;
         }
+        partial void CloseWindow();
         public void Dispose() {
             stop.Set();
+            CloseWindow();
             if (sampler != null) sampler.Join();
             if (input != null) {
                 input.Join();

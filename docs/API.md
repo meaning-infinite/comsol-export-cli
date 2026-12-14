@@ -1,6 +1,6 @@
-# COMSOL 导出 CLI · API 文档
+# COMSOL TUI · 命令行与 API
 
-> 最后更新：2026-12-15 · 对应 v2.0.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
+> 最后更新：2026-12-15 · 对应 v2.1.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
 > 接口与内部约定的参考手册，随版本持续更新。使用说明见 [README.md](../README.md)，配方写法见 [recipes/README.md](../recipes/README.md)。
 
 ## 1. 分层与调用链
@@ -14,7 +14,7 @@ run.bat  →  cli.ps1  →  job.properties  →  ExportDriver.java  →  handler
 | 层 | 文件 | 职责 | 不做什么 |
 |---|---|---|---|
 | 入口 | `run.bat` | `chcp 65001` + 调 `cli.ps1` | — |
-| 同屏终端 | `driver/ConsoleUi.cs`、`driver/ConsoleUi.ps1`、`driver/TerminalState.ps1`、`driver/TerminalUpdates.ps1` | 处理按键、滚动、CPU 采样与队列快照 | 不直接运行模型 |
+| 同屏终端 | `driver/ConsoleUi.cs`、`driver/TerminalWindow.cs`、`driver/ConsoleUi.ps1`、`driver/TerminalState.ps1`、`driver/TerminalUpdates.ps1` | 处理按键、滚动、CPU 采样与队列快照 | 不直接运行模型 |
 | 作业准备 | `driver/Submission.ps1` | 共用模型、配方、输出名和选组校验 | 不写队列 |
 | 编排 | `cli.ps1` | 选模型/配方、写作业文件、调度队列、画界面、核对进程身份 | 不碰模型内容 |
 | 作业约定 | `job.properties` | 一次求解 + 若干导出块 | 不含逻辑 |
@@ -23,7 +23,9 @@ run.bat  →  cli.ps1  →  job.properties  →  ExportDriver.java  →  handler
 
 ## 2. CLI 接口（cli.ps1）
 
-双击 `run.bat` 进入同屏终端。点击顶部「新建作业」「作业进度」标签或按 `N`、`P` 切页，右上角显示版本。普通启动时，将可识别的控制台或 Windows Terminal 窗口移到所在屏幕工作区的左上角，保留宽高。最大化、最小化、SSH 和 `COMSOL_EXPORT_NORESIZE=1` 时跳过定位。旧宿主不支持终端颜色控制时自动使用经典菜单。管道、重定向和已有的命令行调用继续使用原来的参数和编号。
+双击 `run.bat` 打开 COMSOL TUI。点击顶部「新建作业」「作业进度」或按 `N`、`P` 切页，右上角显示版本。Windows 桌面窗口从所在屏幕工作区左上角打开，初始宽高约占可用区域的 90% 和 94%，小屏分别可到 97% 和 98%。文字、行高和底色按屏幕缩放比例与可用空间绘制。
+
+SSH、内嵌终端、`-Console`、`-WinWidth`、`-WinDebug` 或 `COMSOL_EXPORT_NORESIZE=1` 使用纯终端。桌面窗口不可用时也会尝试纯终端，宿主不支持终端颜色控制时回到经典菜单。管道、重定向和已有命令行调用继续使用原来的参数和编号。
 
 ### 2.1 参数
 
@@ -43,6 +45,7 @@ run.bat  →  cli.ps1  →  job.properties  →  ExportDriver.java  →  handler
 | `-CpuCheck` | switch | 按 2 秒采样选组，一次编译探针，并行验证各组的求解子进程及直接导出进程。首轮限时 15 秒，仅超时项重试一次（30 秒），最终列出所有组的结果。PASS 表示实测组号、掩码和运行位置均匹配。无需 COMSOL 或模型。 |
 | `-Cores <n>` | int | 默认使用 COMSOL 和 JVM 的核数设置。指定正整数时，求解传 `-np`，导出传 `-XX:ActiveProcessorCount`。 |
 | `-Heap <6g>` | string | 指定导出 JVM 的最大堆，可用环境变量 `COMSOL_EXPORT_XMX`。两者均未设置时采用 JVM 默认值。 |
+| `-Console` | switch | 在当前终端内运行同屏界面，保留键盘操作。字体、行高由宿主决定 |
 | `-WinWidth <n>` | int | 显式调整控制台宽度（列），经典菜单默认 `88`；高度自动按屏幕工作区占满。环境变量 `COMSOL_EXPORT_COLS` 覆盖；`COMSOL_EXPORT_NORESIZE=1` 关掉自动设尺寸 |
 | `-Help` | switch | 帮助 |
 
@@ -72,7 +75,7 @@ run.bat  →  cli.ps1  →  job.properties  →  ExportDriver.java  →  handler
 | `Tab` / `Shift+Tab` | 在同一屏切换分区。仅求解跳过配方 |
 | `↑` `↓` / `W` `S` | 上下移动，首尾循环。模型、配方、CPU 组和进度作业通用 |
 | `PgUp` `PgDn` / `Home` `End` | 翻页或直接到首尾。支持鼠标滚轮 |
-| 空格 / `A` | 切换当前条目标记，或全选和清空。无标记时取当前行。模型和配方可分别多选 |
+| 空格 / `A` | 切换当前条目标记，或全选和清空。模型和配方可分别多选。清空后选中数为零 |
 | 数字、逗号 / `Backspace` | 例如输入 `1,3`，按回车或 Tab 应用。越界时先修正 |
 | `Enter` / `Ctrl+Enter` | 下一分区，CPU 组中直接提交。Ctrl+Enter 在任意分区提交 |
 | `F5` | 重读列表并重置选择。新求解的文件在「仅导出」列表前面，带 `solved/` 前缀 |
@@ -82,6 +85,8 @@ run.bat  →  cli.ps1  →  job.properties  →  ExportDriver.java  →  handler
 | `Del` / `U` | 仅移除选中的成功完成项 / 撤销最近一次移除。只改变本页显示，保留结果文件、日志和队列 |
 | `K` 后按 `Y` | 只终止当前运行作业。其他键取消，队列刷新不会改变终止目标 |
 | `Q` | 关闭界面。已提交批次由后台独立调度，异常中断后可用 `run.bat -Resume` 接续 |
+
+新建页的 CPU 组固定在快捷键上方，模型和配方列表随窗口增高而扩展，缩小时保留光标并滚动。首次打开默认选中当前行。作业入队后清空原始模型与已求解模型的选择，保留配方与 CPU 组。入队前报错则保留选择。若已入队但调度器启动失败，可用 `run.bat -Resume` 续跑。切页、切模式、刷新或连按回车都不会再次提交。移动至另一行、按空格、点选或输入编号可重新选中模型。
 
 进度页列出本窗口提交的批次。普通重开时，自动接回当前安装中已关闭窗口留下的运行项和排队项。其他窗口仍在监视的批次留在原窗口。旧版 v1.23 没有 `tui` 来源标记，只接回能从运行中的 `-DispatchBatch` 进程确认来源的作业。接回监视不会重新发起求解。新批次提交后自动选中该批第一项。运行项显示进度条，完成项收为一行，选中后显示已保存的模型文件名或导出配方。失败项选中后显示错误。其它窗口和命令行提交的作业可用 `run.bat -Mode watch` 查看。
 
@@ -439,15 +444,20 @@ static void exportFoo(Job j, int i) throws Exception {
 
 安装前将有变动的原文件备份至 `_backup/`，安装失败时回滚。指定 ZIP 仍可用 `update.ps1 -Offline <zip>`，从其他目录部署时加 `-InstallDir <安装目录>`。在线更新入口为 `update.bat`。
 
+v1.18.2 及更早版本首次离线更新时，先将新版的 `update-offline.bat` 和 `update.ps1` 复制到旧工具文件夹，替换旧脚本。之后只需将发布 ZIP 原样放进 `dist/`，双击 `update-offline.bat`。
+
 ### 6.8 同屏终端的设置与重启
 
 `F2` 页右上角显示最近一次仓库检测状态。开关保存在本机 `%LOCALAPPDATA%\comsol-export\state\tui-settings.json`，单击或按回车后立即保存。
 
-| 开关 | 配置字段 | 默认值 | 行为 |
+| 设置 | 配置字段 | 默认值 | 行为 |
 |---|---|---|---|
 | 自动更新 | `AutoInstall` | 关 | 开启后发现新版就安装并重启界面。关闭时只高亮右下角，按 `F2` 选择「安装并重启」 |
 | 自动检测在线更新 | `CheckOnline` | 开 | 查询 GitHub 默认仓库的 `master`，下载时锁定检查到的提交 |
 | 自动检测离线更新 | `CheckOffline` | 开 | 优先查 `dist/`。发现高于当前版本的包就跳过联网 |
+| 下载线路 | `PreferMirror` | GitHub 直连 | 选择「镜像优先」时，先试 `ghfast.top` 和 `ghproxy.net`，下载或校验失败后直连 GitHub |
+
+下载线路适用于同屏终端和 `update.bat` 的在线 ZIP 更新，配置文件用布尔值保存，`true` 表示镜像优先。也可运行 `update.ps1 -PreferMirror` 单次启用。版本查询和文件清单仍直连 GitHub。镜像只接收公开仓库的下载地址，解压前逐项核对文件路径、大小和 Git 对象标识。指定 `-Source`、本地离线包和 Git 拉取沿用各自的来源。
 
 启动后在后台检查，之后每 15 分钟检查一次。关闭两种自动检测后仍可点击「立即检查」，手动检查两种来源，离线优先。联网失败不影响提交和监视。终端安装走备份和校验流程，离线包需来自可信来源。发现本地 Git 工作区有已跟踪文件改动时停止安装并保留改动。
 
@@ -457,6 +467,7 @@ static void exportFoo(Job j, int i) throws Exception {
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| v2.1.0 | 2026-12-15 | Windows 窗口适配屏幕缩放，更新 COMSOL TUI 字标、标签和快捷键。列表随窗口伸缩，CPU 组固定在新建页底部。提交后清空模型，避免重复提交。新增下载线路选择和 `-Console`。 |
 | v2.0.0 | 2026-12-15 | 进度按窗口保留作业，重开接回未完成项，`H` 查看历史，`Del` 移除、`U` 撤销。新增 `F2` 设置、离线优先更新及重启恢复。加宽切页标签，启动定位到左上角。 |
 | v1.23.1 | 2026-12-14 | 进度页分开当前队列和最近记录，新增 H 快捷键。重排标题、CPU 组和快捷键提示，区分分区、光标和已选项。 |
 | v1.23.0 | 2026-12-14 | 默认同屏终端，模型和配方支持滚动、循环和多选。新增仅求解、后台调度、实时 CPU 占用和本机分组缓存。统一时间单位，两页显示版本号。同步配方改名，停用旧反向端口配方。 |
