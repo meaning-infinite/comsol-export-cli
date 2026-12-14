@@ -174,11 +174,14 @@ function Start-Terminal {
                 $changed = $last -ne $stampNow
                 if ($changed) {
                     $queue = @(Get-Queue 3>$null)
-                    $live = @($queue | Where-Object status -eq 'running').Count
+                    # A log tick needs only the live workers. Rebuild other rows on queue changes.
+                    $workers = @($queue | Where-Object status -eq 'running')
+                    $otherRows = @(Get-TerminalJobs @($queue | Where-Object status -ne 'running'))
                     $last = $stampNow
                 }
-                if ($live -or $changed -or -not $watching) {
-                    $ui.SetJobs([ComsolCli.UiJob[]]@(Get-TerminalJobs $queue))
+                if ($workers.Count -or $changed -or -not $watching) {
+                    $rows = @(Get-TerminalJobs $workers) + $otherRows
+                    $ui.SetJobs([ComsolCli.UiJob[]]$rows)
                 }
             } catch { $ui.Notify($_.Exception.Message, $false) }
             $watching = $true

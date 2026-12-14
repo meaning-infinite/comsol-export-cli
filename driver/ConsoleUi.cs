@@ -83,27 +83,45 @@ namespace ComsolCli
     public sealed class Terminal : IDisposable
     {
         const string Esc = "\x1b[", Reset = "\x1b[0m";
-        const string Base = "\x1b[0;38;2;209;223;228;48;2;13;21;25m";
-        const string Mint = "\x1b[1;38;2;87;238;205;48;2;13;21;25m";
-        const string Muted = "\x1b[0;38;2;142;167;177;48;2;13;21;25m";
-        const string Focus = "\x1b[1;38;2;5;29;28;48;2;87;238;205m";
-        const string Pick = "\x1b[1;38;2;225;255;250;48;2;23;86;82m";
-        const string Gold = "\x1b[1;38;2;255;192;82;48;2;13;21;25m";
-        const string Red = "\x1b[1;38;2;255;137;115;48;2;13;21;25m";
+        // Small areas of colour carry meaning. Headers use blue, the cursor uses mint,
+        // while a check mark persists when focus leaves a list.
+        const string Canvas = "13;18;26", Surface = "20;28;40", Heading = "26;36;50";
+        const string Ink = "223;231;240", Quiet = "148;165;186", Teal = "121;225;197";
+        const string Blue = "145;189;255", Amber = "242;190;112", Coral = "255;147;147";
+        const string CursorBg = "27;65;64", MarkBg = "21;43;48", HeaderBg = "29;44;67";
+        static string Paint(string fg, string bg, bool bold = false) {
+            return Esc + (bold ? "1;" : "22;") + "38;2;" + fg + ";48;2;" + bg + "m";
+        }
+        static readonly string Base = Paint(Ink, Canvas), Muted = Paint(Quiet, Canvas),
+            Accent = Paint(Blue, Canvas, true), Cursor = Paint(Teal, CursorBg, true),
+            Pick = Paint(Teal, MarkBg), Panel = Paint(Ink, Surface), Subtle = Paint(Quiet, Surface),
+            Gold = Paint(Amber, Canvas), Red = Paint(Coral, Canvas, true);
         static readonly string[] Modes = { "求解并导出", "仅求解", "仅导出" };
+        static readonly string[] Wordmark = {
+            "█▀▀  █▀█  █▀▄▀█  █▀▀  █▀█  █  ",
+            "█    █ █  █ ▀ █  ▀▀█  █ █  █  ",
+            "▀▀▀  ▀▀▀  ▀   ▀  ▀▀▀  ▀▀▀  ▀▀▀"
+        };
         readonly object sync = new object();
         readonly BlockingCollection<UiCommand> commands = new BlockingCollection<UiCommand>();
         readonly ManualResetEvent stop = new ManualResetEvent(false);
         readonly string version;
         readonly CpuGroup[] layout;
         CpuGroup[] sample;
-        UiJob[] jobs = new UiJob[0];
+        UiJob[] active = new UiJob[0], recent = new UiJob[0];
+        UiJob[] Jobs { get { return history ? recent : active; } }
+        UiJob lastResult;
+        string liveSelection;
         ChoiceList models, exports, recipes;
         ChoiceList Models { get { return mode == 2 ? exports : models; } }
         ChoiceList Current { get { return pane == 1 ? recipes : Models; } }
         int mode, pane, cpu, job, rows = 6, cards = 1, cpuPageSize = 1;
-        bool monitor, busy, ready, invalidNumber, dirty = true;
+        // The painter records the exact screen coordinates for native mouse input.
+        int inset, inner, navX, navY, modeY, panelY, itemsY, leftWidth, cpuY, jobY, jobHeight, switchY, switchX;
+        int cpuStart, cpuFirst, cpuLast, cpuWidth, cpuAuto, cpuAutoWidth;
+        bool monitor, history, busy, ready, haveSnapshot, invalidNumber, dirty = true, blocks = true;
         string notice = "", killDir, killName;
+        string tick = "✓", pointer = "›", rule = "━", ellipsis = "…";
         Thread input, sampler;
         public Terminal(string cliVersion, CpuGroup[] groups) {
             version = cliVersion;
@@ -124,18 +142,49 @@ namespace ComsolCli
         }
         public void SetJobs(UiJob[] next) {
             lock (sync) {
-                string dir = job < jobs.Length ? jobs[job].Dir : null;
-                jobs = next ?? new UiJob[0];
-                job = Math.Max(0, Array.FindIndex(jobs, j => j.Dir == dir));
+                haveSnapshot = true;
+                string dir = job < Jobs.Length ? Jobs[job].Dir : null;
+                var live = new List<UiJob>();
+                var finished = new List<UiJob>();
+                foreach (UiJob row in next ?? new UiJob[0]) {
+                    if (row.Status == "running" || row.Status == "pending") live.Add(row);
+                    else finished.Add(row);
+                }
+                // An idle screen may acknowledge a job we just watched. Never promote
+                // a stale job from an earlier session to the active view on opening.
+                if (live.Count != 0) lastResult = null;
+                else if (active.Length != 0) {
+                    lastResult = finished.Find(j => Array.Exists(active, previous => previous.Dir == j.Dir));
+                }
+                active = live.ToArray();
+                recent = finished.ToArray();
+                job = Math.Max(0, Array.FindIndex(Jobs, j => j.Dir == dir));
                 if (monitor) dirty = true;
             }
+        }
+        void Page(bool progress, bool showHistory) {
+            if (history != showHistory) {
+                if (showHistory) {
+                    liveSelection = job < active.Length ? active[job].Dir : null;
+                    job = 0;
+                } else job = Math.Max(0, Array.FindIndex(active, j => j.Dir == liveSelection));
+            }
+            history = showHistory;
+            monitor = progress;
+            dirty = true;
         }
         public void SetSample(CpuGroup[] next) { lock (sync) { sample = next; dirty = true; } }
         public void Notify(string message, bool submitted) {
             lock (sync) {
                 busy = false;
                 notice = message ?? "";
-                if (submitted) { monitor = true; jobs = new UiJob[0]; job = 0; pane = 0; }
+                if (submitted) {
+                    Page(true, false);
+                    active = new UiJob[0];
+                    haveSnapshot = false;
+                    lastResult = null;
+                    job = pane = 0;
+                }
                 dirty = true;
             }
         }
@@ -179,20 +228,23 @@ namespace ComsolCli
                     if (!busy) commands.Add(new UiCommand { Kind = "Quit" });
                     return;
                 }
-                if (key == ConsoleKey.P) { monitor = true; return; }
-                if (key == ConsoleKey.N || (monitor && key == ConsoleKey.Escape)) { monitor = false; return; }
+                if (key == ConsoleKey.P) { Page(true, false); return; }
+                if (monitor && (key == ConsoleKey.H || (history && key == ConsoleKey.Escape))) {
+                    Page(true, !history); return;
+                }
+                if (key == ConsoleKey.N || (monitor && key == ConsoleKey.Escape)) { Page(false, false); return; }
                 int step = key == ConsoleKey.UpArrow || key == ConsoleKey.LeftArrow || key == ConsoleKey.W ? -1 :
                     key == ConsoleKey.DownArrow || key == ConsoleKey.RightArrow || key == ConsoleKey.S ? 1 : 0;
                 int pg = key == ConsoleKey.PageUp ? -1 : key == ConsoleKey.PageDown ? 1 : 0;
                 if (monitor) {
-                    if (jobs.Length == 0) return;
+                    if (Jobs.Length == 0) return;
                     if (key == ConsoleKey.Tab) step = shift ? -1 : 1;
-                    if (step != 0) job = Wrap(job + step, jobs.Length);
-                    if (pg != 0) job = Math.Max(0, Math.Min(jobs.Length - 1, job + pg * cards));
+                    if (step != 0) job = Wrap(job + step, Jobs.Length);
+                    if (pg != 0) job = Math.Max(0, Math.Min(Jobs.Length - 1, job + pg * cards));
                     if (key == ConsoleKey.Home) job = 0;
-                    if (key == ConsoleKey.End) job = jobs.Length - 1;
-                    if (!busy && key == ConsoleKey.K && jobs[job].Status == "running") {
-                        killDir = jobs[job].Dir; killName = jobs[job].Name;
+                    if (key == ConsoleKey.End) job = Jobs.Length - 1;
+                    if (!history && !busy && key == ConsoleKey.K && Jobs[job].Status == "running") {
+                        killDir = Jobs[job].Dir; killName = Jobs[job].Name;
                     }
                     return;
                 }
@@ -226,7 +278,10 @@ namespace ComsolCli
                 }
                 if (pane == 2) {
                     if (step != 0) cpu = Wrap(cpu + step, layout.Length + 1);
-                    if (pg != 0) cpu = Math.Max(0, Math.Min(layout.Length, cpu + pg * cpuPageSize));
+                    if (pg != 0) {
+                        int target = cpu == 0 && pg > 0 ? cpuPageSize + 1 : cpu + pg * cpuPageSize;
+                        cpu = Math.Max(0, Math.Min(layout.Length, target));
+                    }
                     if (key == ConsoleKey.Home) cpu = 0;
                     if (key == ConsoleKey.End) cpu = layout.Length;
                     return;
@@ -257,7 +312,7 @@ namespace ComsolCli
             return w;
         }
         // File names and log lines are data. Never pass embedded terminal controls through.
-        static string Fit(string s, int size) {
+        string Fit(string s, int size) {
             if (size < 1) return "";
             if (s == null) return Spaces(size);
             var b = new StringBuilder();
@@ -265,18 +320,13 @@ namespace ComsolCli
             foreach (char c in s) {
                 if (used + Cells(c) > size) {
                     while (used >= size && b.Length != 0) { used -= Cells(b[b.Length - 1]); b.Length--; }
-                    b.Append('…'); used++;
+                    b.Append(ellipsis); used++;
                     break;
                 }
                 b.Append(char.IsControl(c) || char.IsSurrogate(c) ? ' ' : c);
                 used += Cells(c);
             }
             return b.Append(Spaces(size - used)).ToString();
-        }
-        static string Meter(int pct, int size, bool gold) {
-            int done = (int)Math.Round(Math.Max(0, Math.Min(100, pct)) / 100.0 * size);
-            return (gold ? Esc + "48;2;255;192;82m" : Esc + "48;2;73;220;199m") + Spaces(done) +
-                Esc + "48;2;44;63;72m" + Spaces(size - done) + Base;
         }
         public static string Duration(double seconds) {
             if (seconds < 0) return "--";
@@ -304,125 +354,292 @@ namespace ComsolCli
             return count == 0 ? -1 : (int)Math.Round(100 * (1 - idle / count), MidpointRounding.AwayFromZero);
         }
         string Usage(int i) { int n = Load(i); return n < 0 ? "--%" : n + "%"; }
-        string PaneLine(ChoiceList list, bool active, string label, int w, int line) {
-            string edge = active ? Mint : Muted;
-            int inner = w - 2;
-            if (line == -1) {
-                string range = " " + (list.Items.Length == 0 ? 0 : list.Index + 1) + "/" + list.Items.Length + " ";
-                string title = (active ? " > " : "   ") + label;
-                if (list.Numbers.Length > 0) title += "  " + list.Numbers;
-                else if (list.HasMarks) title += "  已选 " + list.Count;
-                return edge + "|" + (active ? Focus : Pick) + Fit(title, inner - range.Length) + range + edge + "|";
+        // Pad/truncate at terminal cell boundaries; keep identifying suffixes of long model names.
+        string Name(string text, int size) {
+            if (size < 13 || Width(text ?? "") <= size) return Fit(text, size);
+            int from = text.Length, suffix = 0;
+            while (from > 0 && suffix + Cells(text[from - 1]) <= size / 2 - 1)
+                suffix += Cells(text[--from]);
+            return Fit(text, size - suffix) + Fit(text.Substring(from), suffix);
+        }
+
+        // The title owns its own vertical band. Keep a compact text version for small windows.
+        void Header(List<string> lines, int h) {
+            if (h >= 23) lines.Add("");
+            bool tall = h >= 17;
+            bool logo = blocks && tall && inner >= 66;
+            int reserve = logo ? Wordmark[0].Length : 11;
+            navX = reserve + (inner - reserve - 21 - version.Length) / 2;
+            navY = lines.Count + (tall ? 1 : 0);
+            string[] shades = { "218;234;255", "157;196;246", "115;161;222" };
+            for (int i = tall ? 0 : 1; i <= (tall ? 2 : 1); i++) {
+                string title = logo ? Paint(shades[i], Canvas, true) + Wordmark[i] :
+                    (i == 1 ? Accent + "C O M S O L" : Spaces(reserve));
+                if (i == 1) {
+                    title += Base + Spaces(navX - reserve) +
+                        (monitor ? Muted : Paint(Ink, HeaderBg, true)) + "  N 新建  " + Base + " " +
+                        (monitor ? Paint(Ink, HeaderBg, true) : Muted) + "  P 进度  ";
+                }
+                if (i == (tall ? 0 : 1)) {
+                    int used = tall ? reserve : navX + 21;
+                    title += Muted + Spaces(inner - used - version.Length) + version;
+                }
+                lines.Add(title);
             }
-            if (line == rows) return edge + "+" + new string('-', inner) + "+";
+            if (h >= 15) lines.Add("");
+        }
+        string Section(bool focused, string label, string right, int size) {
+            string bg = focused ? HeaderBg : Heading;
+            string bar = focused ? Paint(Blue, "112;158;222") : Paint(Quiet, Heading);
+            return bar + " " + Paint(focused ? Blue : Quiet, bg, true) +
+                Fit(" " + label, size - Width(right) - 2) + Paint(Quiet, bg) + right + " ";
+        }
+        string PaneLine(ChoiceList list, bool focused, string label, int w, int line) {
+            if (line == -1) {
+                string range = (list.Items.Length == 0 ? 0 : list.Index + 1) + "/" + list.Items.Length;
+                if (list.Numbers.Length > 0) label += "  " + list.Numbers;
+                else if (list.HasMarks) label += "  已选 " + list.Count;
+                return Section(focused, label, range, w);
+            }
             int i = list.Top + line;
-            bool here = i == list.Index && active;
-            bool selected = i < list.Items.Length && (!active || list.HasMarks) && list.Marked(i);
-            string body = "";
-            if (i < list.Items.Length)
-                body = (here ? ">" : " ") + (selected ? "* " : "  ") + (i + 1).ToString().PadLeft(2) + "  " + list.Items[i];
-            else if (line == 0) body = ready ? "   暂无" : "   读取中…";
+            string body;
+            if (i >= list.Items.Length) {
+                body = Subtle + Fit(line == 0 ? (ready ? "   暂无" : "   读取中…") : "", w - 1);
+            } else {
+                bool here = i == list.Index && focused;
+                bool chosen = (!focused || list.HasMarks) && list.Marked(i);
+                string bg = here ? CursorBg : chosen ? MarkBg : Surface;
+                string num = (i + 1).ToString().PadLeft(Math.Min(4, Math.Max(2, list.Items.Length.ToString().Length)));
+                // Pointer, ordinal, check mark and name keep their columns when the focus moves.
+                body = Paint(Teal, bg, true) + (here ? " " + pointer : "  ") +
+                    Paint(here || chosen ? Teal : Quiet, bg) + " " + num + " " +
+                    (chosen ? tick : " ") + " " + Paint(Ink, bg, here) + Name(list.Items[i], w - num.Length - 7);
+            }
             int thumb = Math.Max(1, rows * rows / Math.Max(1, list.Items.Length));
             int start = (rows - thumb) * list.Top / Math.Max(1, list.Items.Length - rows);
             bool scroll = list.Items.Length > rows && line >= start && line < start + thumb;
-            return edge + "|" + (here ? Focus : selected ? Pick : Base) + Fit(body, inner) + (scroll ? Focus + " " : edge + "|");
+            return body + (scroll ? Paint(Quiet, focused ? "85;126;184" : "66;83;106") : Panel) + " ";
         }
-        void CpuRows(List<string> lines, int w) {
-            bool active = !monitor && pane == 2;
-            int items = layout.Length + 1;
-            bool compact = items * 17 > w;
-            cpuPageSize = Math.Max(2, w / (compact ? 10 : 17));
-            int first = monitor ? 0 : cpu / cpuPageSize * cpuPageSize;
-            int last = Math.Min(items, first + cpuPageSize);
-            int cell = w / (last - first);
-            string cap = monitor ? " CPU" : active ? " > CPU 组 " : "   CPU 组 ";
-            string usage = " 总占用 " + Usage(-1) + " ";
-            if (last - first < items) usage = (first + 1) + "-" + last + "/" + items + usage;
-            lines.Add((active ? Focus : Mint) + Fit(cap, w - Width(usage)) + usage);
-            string text = "", bar = "";
-            for (int i = first; i < last; i++) {
-                int idx = i - 1;
-                string label = i == 0 ? (monitor ? "总计" : "自动") : "G" + layout[idx].Id + (compact ? "" : " " + layout[idx].Count + "核");
-                string percent = i == 0 && !monitor ? "" : Usage(idx);
-                bool selected = !monitor && cpu == i;
-                text += (selected ? active ? Focus : Pick : Base) + Fit((selected ? "* " : "  ") + label, cell - 2 - percent.Length) + percent + Base + "  ";
-                bar += i == 0 && !monitor ? Base + Spaces(cell) : Meter(Load(idx), cell - 2, false) + "  ";
+
+        string MiniMeter(int percent, int n, string bg) {
+            int done = (int)Math.Round(Math.Max(0, Math.Min(100, percent)) * n / 100.0);
+            if (percent > 0) done = Math.Max(1, done);
+            string color = percent >= 90 ? Amber : Teal;
+            return Paint(color, bg) + new string(rule[0], done) + Paint("65;83;102", bg) + new string(rule[0], n - done);
+        }
+        string Group(int index, int size) {
+            bool selected = !monitor && cpu == index + 1;
+            bool focused = selected && pane == 2;
+            string bg = focused ? CursorBg : selected ? MarkBg : Surface;
+            string mark = monitor ? " " : selected ? (focused ? pointer : tick) + " " : "  ";
+            string id = "G" + layout[index].Id;
+            string cores = " " + layout[index].Count + "核";
+            string percent = Usage(index).PadLeft(4);
+            int spare = size - mark.Length - id.Length - percent.Length - 1;
+            if (Width(cores) + 1 > spare) cores = "";
+            spare -= Width(cores);
+            string meter = spare >= 5 ? " " + MiniMeter(Load(index), spare - 2, bg) + " " : Spaces(spare);
+            return Paint(Teal, bg, true) + mark + Paint(selected ? Teal : Ink, bg, true) + id +
+                Paint(Quiet, bg) + cores + meter + Paint(Ink, bg) + percent + " ";
+        }
+        // Auto is a small control, never a fictitious CPU group with its own load meter.
+        void CpuRows(List<string> lines) {
+            bool focused = !monitor && pane == 2;
+            bool single = layout.Length == 1;
+            string total = single ? "" : "总占用 " + Usage(-1);
+            string auto = monitor ? "" : " " + (cpu == 0 ? (focused ? pointer : tick) : " ") + " 自动 ";
+            cpuAutoWidth = Width(auto);
+            int gap = inner >= 66 ? 2 : 1;
+            int prefix = single ? 12 : 0;
+            cpuAuto = prefix;
+            cpuStart = prefix + (monitor ? 0 : cpuAutoWidth + gap);
+            int room = inner - cpuStart;
+            int n = layout.Length;
+            int perPage = Math.Max(1, (room + gap) / (12 + gap));
+            cpuPageSize = perPage;
+            int anchor = monitor ? (job < Jobs.Length ? Jobs[job].Group : 0) : cpu - 1;
+            if (anchor < 0 || anchor >= n) anchor = 0;
+            cpuFirst = (anchor / perPage) * perPage;
+            cpuLast = Math.Min(n, cpuFirst + perPage);
+            int count = Math.Max(1, cpuLast - cpuFirst);
+            cpuWidth = Math.Min(30 + gap, (room + gap) / count);
+            string label = monitor ? "CPU" : "CPU 组";
+            if (!single) {
+                if (cpuLast - cpuFirst < n) total = (cpuFirst + 1) + "-" + cpuLast + "/" + n + "   " + total;
+                lines.Add(Section(focused, label, total, inner));
             }
-            lines.Add(text);
-            lines.Add(bar);
+            cpuY = lines.Count;
+            string line = single ? Section(focused, label, "", prefix - gap) + Base + Spaces(gap) : "";
+            if (!monitor) line += (cpu == 0 ? (focused ? Cursor : Pick) : Subtle) + auto + Base + Spaces(gap);
+            for (int i = cpuFirst; i < cpuLast; i++) {
+                if (i > cpuFirst) line += Base + Spaces(gap);
+                line += Group(i, cpuWidth - gap);
+            }
+            lines.Add(line);
         }
-        void EditPage(List<string> lines, int w, int h) {
+        void EditPage(List<string> lines, int h) {
+            modeY = lines.Count;
             string tabs = Muted + " M ";
             int len = 3;
             for (int i = 0; i < Modes.Length; i++) {
-                tabs += (mode == i ? Focus : Base) + " " + Modes[i] + " " + Base + " ";
+                tabs += (mode == i ? Paint(Blue, HeaderBg, true) : Muted) + " " + Modes[i] + " " + Base + " ";
                 len += Width(Modes[i]) + 3;
             }
             string summary = Models.Count + " 模型" + (mode == 1 ? "  .mph" : "  " + recipes.Count + " 配方");
-            lines.Add(tabs + (w > len + Width(summary) ? Muted + Spaces(w - len - Width(summary)) + summary : ""));
-            rows = Math.Max(1, h - 11);
+            lines.Add(tabs + (inner > len + Width(summary) ? Muted + Spaces(inner - len - Width(summary)) + summary : ""));
+            if (h >= 18) lines.Add("");
+
+            panelY = lines.Count;
+            itemsY = panelY + 1;
+            int cpuLines = layout.Length == 1 ? 1 : 2;
+            int space = h >= 22 ? 2 : 1;
+            int available = h - lines.Count - 1 - space - cpuLines - 2;
+            int useful = Math.Max(Models.Items.Length, mode == 1 ? 0 : recipes.Items.Length);
+            rows = Math.Max(1, Math.Min(available, Math.Max(6, useful)));
             Models.Scroll(rows);
             recipes.Scroll(rows);
-            int left = mode == 1 ? w : (w - 2) * 55 / 100;
-            for (int i = -1; i <= rows; i++) {
-                string line = PaneLine(Models, pane == 0, "模型", left, i);
-                if (mode != 1) line += Base + "  " + PaneLine(recipes, pane == 1, "配方", w - left - 2, i);
+            leftWidth = mode == 1 ? inner : (inner - 2) * 55 / 100;
+            for (int i = -1; i < rows; i++) {
+                string line = PaneLine(Models, pane == 0, "模型", leftWidth, i);
+                if (mode != 1) line += Base + "  " + PaneLine(recipes, pane == 1, "配方", inner - leftWidth - 2, i);
                 lines.Add(line);
             }
-            int number = Models.Index + 1;
-            string fullName = Models.Items.Length == 0 ? "" : Models.Items[number - 1];
-            if (pane == 1 && recipes.Items.Length != 0) fullName = recipes.Items[recipes.Index];
-            if (Width(fullName) > w - 2) {
-                int end = fullName.Length, size = 0;
-                while (end > 0 && size + Cells(fullName[end-1]) <= w / 2 - 2) size += Cells(fullName[--end]);
-                fullName = Fit(fullName, w - size - 2) + fullName.Substring(end);
+            string detail = "";
+            if (pane != 2 && Current.Items.Length != 0) {
+                string name = Current.Items[Current.Index];
+                int size = pane == 0 ? leftWidth : inner - leftWidth - 2;
+                if (Width(name) > size - 7 - Math.Max(2, Current.Items.Length.ToString().Length))
+                    detail = Name(name, inner - 2);
             }
-            lines.Add(Muted + Fit("  " + fullName, w));
-            CpuRows(lines, w);
+            lines.Add(Muted + "  " + detail);
+            if (space > 1) lines.Add("");
+            CpuRows(lines);
         }
 
-        void Progress(List<string> lines, int w, int h) {
-            CpuRows(lines, w);
-            int live = Array.FindAll(jobs, j => j.Status == "running").Length;
-            int pending = Array.FindAll(jobs, j => j.Status == "pending").Length;
-            lines.Add(Muted + Fit("  运行 " + live + "    排队 " + pending + (jobs.Length > 0 ? "    " + (job + 1) + "/" + jobs.Length : ""), w));
-            if (jobs.Length == 0) { lines.Add(Base + "  暂无作业"); return; }
-            cards = Math.Max(1, (h - 7) / 4);
-            int first = job / cards * cards;
-            for (int i = first; i < Math.Min(jobs.Length, first + cards); i++) {
-                UiJob j = jobs[i];
-                string accent = j.Status == "failed" ? Red : j.Export || j.Status == "done" ? Mint : Gold;
-                string group = j.Group < 0 ? "" : " G" + j.Group + "  " + Usage(j.Group) + " ";
-                string title = " " + j.Stage + "   " + j.Name;
-                lines.Add((i == job ? Pick : Base) + (i == job ? ">" : " ") + Fit(title, w - 1 - group.Length) + group);
+        string JobMeter(int percent, int size, bool export) {
+            int done = (int)Math.Round(Math.Max(0, Math.Min(100, percent)) / 100.0 * size);
+            if (percent > 0) done = Math.Max(1, done);
+            if (percent < 100) done = Math.Min(size - 1, done);
+            string color = export ? Teal : Amber;
+            string track = "46;60;79";
+            if (!blocks) return Paint(Ink, color) + Spaces(done) + Paint(Ink, track) + Spaces(size - done);
+            return Paint(color, Canvas) + new string('▄', done) + Paint(track, Canvas) + new string('▄', size - done);
+        }
+        static string StatusColor(UiJob j) {
+            if (j.Status == "failed") return Coral;
+            if (j.Status == "done" || j.Export) return Teal;
+            return j.Status == "running" ? Amber : Quiet;
+        }
+        string Record(UiJob j, bool here) {
+            string bg = here ? CursorBg : Surface;
+            string spent = j.Elapsed < 0 ? "" : Duration(j.Elapsed) + " ";
+            string stage = " " + j.Stage + "  ";
+            return Paint(Teal, bg, true) + (here ? " " + pointer : "  ") +
+                Paint(StatusColor(j), bg, true) + stage + Paint(Ink, bg) +
+                Name(j.Name, inner - 2 - Width(stage) - spent.Length) + Paint(Quiet, bg) + spent;
+        }
+        void JobCard(List<string> lines, UiJob j, bool here) {
+            string color = StatusColor(j);
+            string mark = here ? " " + pointer : "  ";
+            string stage = " " + j.Stage + "  ";
+            string group = j.Group < 0 ? "" : "  G" + j.Group + "  " + Usage(j.Group) + " ";
+            string bg = here ? CursorBg : Surface;
+            lines.Add(Paint(Teal, bg, true) + mark + Paint(color, bg, true) + stage +
+                Paint(Ink, bg, here) + Name(j.Name, inner - 2 - Width(stage) - group.Length) + Paint(Quiet, bg) + group);
+            if (j.Status == "pending") {
+                lines.Add(Muted + Fit("   " + j.Detail, inner));
+                lines.Add("");
+            } else {
                 string pct = j.Pct < 0 ? "  --" : (j.Pct + "%").PadLeft(4);
-                lines.Add("  " + Meter(j.Pct, w - 9, !j.Export && j.Status != "done") + accent + "  " + pct);
-                string time = j.Elapsed < 0 ? "" : "+" + Duration(j.Elapsed);
-                if (j.Status == "running") time += "  ~" + Duration(j.Eta) + "  " + Due(j.At, j.Eta);
-                lines.Add(Muted + Fit("  " + j.Detail, w - Width(time) - 1) + accent + time);
-                lines.Add(Base);
+                lines.Add("  " + JobMeter(j.Pct, inner - 9, j.Export) + Paint(color, Canvas, true) + "  " + pct);
+                string clocks = "+" + Duration(j.Elapsed) + "  ~" + Duration(j.Eta) + "  ";
+                string due = Due(j.At, j.Eta);
+                int space = inner - clocks.Length - Width(due) - 1;
+                lines.Add(Muted + Fit(space < 9 ? "" : "  " + j.Detail, space - 2) + "  " +
+                    Base + clocks + Paint(color, Canvas, true) + due);
             }
+        }
+        void Progress(List<string> lines, int h) {
+            CpuRows(lines);
+            if (h >= 18) lines.Add("");
+            if (!haveSnapshot) {
+                switchY = -1;
+                jobY = h;
+                lines.Add(Muted + "  读取队列…");
+                return;
+            }
+            int live = Array.FindAll(active, j => j.Status == "running").Length;
+            string queue = "运行 " + live + "    排队 " + (active.Length - live);
+            string records = "最近记录 " + recent.Length;
+            string action = history ? " H  返回进度 " : " H  " + records + " ";
+            switchX = inner - Width(action);
+            switchY = lines.Count;
+            jobHeight = history ? 1 : h >= 16 ? 4 : 3;
+            int reserve = history ? 3 : 2;
+            int gap = h >= 19 ? 1 : 0;
+            cards = Math.Max(1, (h - lines.Count - 1 - gap - reserve) / jobHeight);
+            int first = job / cards * cards;
+            string title = history ? records : queue;
+            string page = Jobs.Length > cards ? "   " + (job + 1) + "/" + Jobs.Length : "";
+            lines.Add(Accent + Fit(title + page, switchX) + Paint(Blue, HeaderBg) + action);
+            if (gap != 0) lines.Add("");
+            jobY = lines.Count;
+            if (Jobs.Length == 0) {
+                lines.Add(Muted + (history ? "  暂无历史记录" : "  当前没有运行或排队的作业"));
+                if (!history && lastResult != null && lines.Count + 2 <= h - 2) {
+                    lines.Add("");
+                    lines.Add(Record(lastResult, false));
+                    if (lastResult.Status == "failed" && lines.Count < h - 2)
+                        lines.Add(Red + Fit("  " + lastResult.Detail, inner));
+                }
+                return;
+            }
+            for (int i = first; i < Math.Min(Jobs.Length, first + cards); i++) {
+                if (history) lines.Add(Record(Jobs[i], i == job));
+                else {
+                    JobCard(lines, Jobs[i], i == job);
+                    if (jobHeight == 4) lines.Add("");
+                }
+            }
+            if (history) lines.Add(Muted + Fit("  " + Jobs[job].Detail, inner));
+        }
+        string Hints(params string[] pairs) {
+            string result = "";
+            int used = 0;
+            for (int i = 0; i < pairs.Length; i += 2) {
+                int size = Width(pairs[i]) + Width(pairs[i+1]) + 4;
+                if (used + size > inner) continue;
+                result += Paint(Ink, Heading, true) + " " + pairs[i] + " " + Muted + " " + pairs[i+1] + " ";
+                used += size;
+            }
+            return result;
         }
         public string[] Frame(int w, int h) {
             lock (sync) {
                 dirty = false;
                 if (w < 42 || h < 12)
-                    return new string[] { Mint + Fit("COMSOL " + version, w), Base + Fit("请放大窗口至 43 列、12 行", w) };
+                    return new string[] { Accent + Fit("COMSOL " + version, w), Base + Fit("请放大窗口至 43 列、12 行", w) };
+                inset = w >= 72 ? 2 : 1;
+                inner = w - inset * 2;
                 var lines = new List<string>();
-                lines.Add(Mint + " COMSOL  " + (monitor ? Base : Focus) + " N 新建 " + (monitor ? Focus : Base) +
-                    " P 进度 " + Muted + Spaces(w - 25 - version.Length) + version);
-                if (monitor) Progress(lines, w, h);
-                else EditPage(lines, w, h);
-                while (lines.Count < h - 2) lines.Add(Base);
-                string status = monitor ? " W/S 切换   PgUp/PgDn 翻页   K 终止" :
-                    " W/S 移动   空格 多选   A 全选   1,3 编号   PgUp/PgDn 翻页   F5 刷新";
-                string keys = monitor ? " N 新建    Q 退出界面" : pane == 2 ?
-                    " Tab 切换   Enter 提交   Shift+Tab 返回   Q 退出" :
-                    " Tab 切换   Enter 下一项   Ctrl+Enter 提交   Q 退出";
-                if (killDir != null) lines.Add(Red + Fit(" Y 确认终止 / 其他键取消   " + killName, w));
-                else if (notice.Length != 0) lines.Add(Gold + Fit(" " + notice, w));
-                else lines.Add(Muted + Fit(status, w));
-                lines.Add(Mint + Fit(keys, w));
+                Header(lines, h);
+                if (monitor) Progress(lines, h);
+                else EditPage(lines, h);
+                while (lines.Count < h - 2) lines.Add("");
+                bool padBottom = h >= 17 && killDir == null && notice.Length == 0;
+                if (killDir != null) lines.Add(Red + Fit(" Y 确认终止 / 其他键取消   " + killName, inner));
+                else if (notice.Length != 0) lines.Add(Gold + Fit(" " + notice, inner));
+                else if (!padBottom) lines.Add("");
+                if (monitor) {
+                    if (Jobs.Length == 0) lines.Add(Hints("N","新建","Q","退出"));
+                    else if (history) lines.Add(Hints("W/S","移动","PgUp/Dn","翻页","Q","退出"));
+                    else if (Jobs[job].Status == "running")
+                        lines.Add(Hints("N","新建","Q","退出","K","终止","W/S","移动","PgUp/Dn","翻页"));
+                    else lines.Add(Hints("N","新建","Q","退出","W/S","移动","PgUp/Dn","翻页"));
+                } else if (pane == 2) lines.Add(Hints("Enter","提交","Tab","切区","Q","退出","W/S","选组","Shift+Tab","返回"));
+                else lines.Add(Hints("Tab","切区","空格","多选","Q","退出","W/S","移动","A","全选","Enter","下一项","F5","刷新"));
+                if (padBottom) lines.Add("");
+                for (int i = 0; i < lines.Count; i++) lines[i] = Spaces(inset) + lines[i];
                 return lines.ToArray();
             }
         }
@@ -468,36 +685,42 @@ namespace ComsolCli
         void Mouse(Input e) {
             lock (sync) {
                 if (busy || !ready || killDir != null || invalidNumber || width < 42 || height < 12) return;
-                int x = e.MouseX, y = e.MouseY;
+                int x = e.MouseX - inset, y = e.MouseY;
+                if (x < 0 || x >= inner) return;
                 bool wheel = (e.Control & 4) != 0;
                 if (!wheel && (e.Control != 0 || (e.Repeat & 1) == 0)) return;
-                if (!wheel && y == 0) {
-                    if (x >= 9 && x < 25) { monitor = x >= 17; dirty = true; }
+                if (!wheel && y == navY) {
+                    if (x >= navX && x < navX + 10) Page(false, false);
+                    if (x >= navX + 11 && x < navX + 21) Page(true, false);
                     return;
                 }
                 if (monitor) {
                     if (wheel) Key(e.Wheel > 0 ? ConsoleKey.UpArrow : ConsoleKey.DownArrow, '\0', false, false);
-                    else if (y >= 5 && y < height - 2) {
-                        int target = job / cards * cards + (y - 5) / 4;
-                        if (target < jobs.Length) { job = target; dirty = true; }
+                    else if (y == switchY && x >= switchX) Page(true, !history);
+                    else if (y >= jobY && y < height - 2 && y < jobY + cards * jobHeight) {
+                        int target = job / cards * cards + (y - jobY) / jobHeight;
+                        if (target < Jobs.Length) { job = target; dirty = true; }
                     }
                     return;
                 }
                 Current.CommitNumbers();
-                if (y >= 2 && y < 3 + rows) {
-                    pane = mode == 1 || x < (width - 2) * 55 / 100 ? 0 : 1;
+                if (y >= panelY && y < itemsY + rows) {
+                    if (mode != 1 && x >= leftWidth && x < leftWidth + 2) return;
+                    pane = x < leftWidth ? 0 : 1;
                     if (wheel) Current.Move(e.Wheel > 0 ? -1 : 1);
-                    else if (y >= 3) {
-                        int idx = Current.Top + y - 3;
+                    else if (y >= itemsY) {
+                        int idx = Current.Top + y - itemsY;
                         if (idx < Current.Items.Length) { Current.Index = idx; Current.Toggle(); }
                     }
-                } else if (y >= 5 + rows && y <= 7 + rows) {
+                } else if (y == cpuY || (layout.Length != 1 && y == cpuY - 1)) {
                     pane = 2;
-                    int first = cpu / cpuPageSize * cpuPageSize;
-                    int count = Math.Min(layout.Length + 1 - first, cpuPageSize);
                     if (wheel) cpu = Wrap(cpu + (e.Wheel > 0 ? -1 : 1), layout.Length + 1);
-                    else if (y > 5 + rows) cpu = first + Math.Min(count - 1, x / (width / count));
-                } else if (!wheel && y == 1) {
+                    else if (y == cpuY) {
+                        if (x >= cpuAuto && x < cpuAuto + cpuAutoWidth) cpu = 0;
+                        if (x >= cpuStart && x < cpuStart + (cpuLast - cpuFirst) * cpuWidth)
+                            cpu = cpuFirst + 1 + (x - cpuStart) / cpuWidth;
+                    }
+                } else if (!wheel && y == modeY) {
                     int from = 3;
                     for (int i = 0; i < Modes.Length; i++) {
                         int next = from + Width(Modes[i]) + 3;
@@ -540,6 +763,17 @@ namespace ComsolCli
                 SetConsoleMode(stdout, oldOut); return false;
             }
             Console.Write(Esc + "?1049h" + Esc + "?25l");
+            // A few CJK console fonts render the UI glyphs in two cells. Probe once in
+            // the alternate screen, then use fixed-width ASCII if the row would drift.
+            Console.Write(Esc + "H" + Paint(Canvas, Canvas) + "█▀▄✓›━…");
+            try { blocks = Console.CursorLeft == 7; }
+            catch (IOException) { blocks = false; }
+            if (!blocks) {
+                tick = "+"; pointer = ">"; rule = "-"; ellipsis = "~";
+                // A double-width check mark does not necessarily rule out the three-line title.
+                Console.Write(Esc + "H█▀▄");
+                try { blocks = Console.CursorLeft == 3; } catch (IOException) { }
+            }
             input = new Thread(EventLoop) { IsBackground = true };
             sampler = new Thread(SampleLoop) { IsBackground = true };
             input.Start();
