@@ -5,7 +5,9 @@ function Import-CliRuntime([switch]$Desktop) {
         [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ConsoleUi.cs'))
     $refs = @('System.dll','System.Core.dll')
     if ($Desktop) {
-        $source += [Environment]::NewLine + [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'TerminalWindow.cs'))
+        foreach ($file in 'TerminalTheme.cs','TerminalWindow.cs') {
+            $source += [Environment]::NewLine + [IO.File]::ReadAllText((Join-Path $PSScriptRoot $file))
+        }
         $refs += 'System.Drawing.dll','System.Windows.Forms.dll'
     }
     # Compile once per source revision. Loading the bytes leaves the cache file unlocked.

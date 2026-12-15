@@ -9,6 +9,7 @@ namespace ComsolCli
     {
         public string Kind, Policy, JobDir;
         public int Mode;
+        public bool StayOnCreate;
         public int[] Models, Recipes, Groups;
         public CpuGroup[] Sample;
     }
@@ -115,7 +116,10 @@ namespace ComsolCli
             Gold = Paint(Amber, Canvas), Red = Paint(Coral, Canvas, true);
         static readonly string[] Modes = { "求解并导出", "仅求解", "仅导出" };
         const string Product = "COMSOL TUI";
-        int logoCols;
+        string[] footerHints;
+        string badgeText, summaryTitle, summaryIndex;
+        int summaryY;
+        int settingsX, settingsWidth;
         readonly object sync = new object();
         readonly BlockingCollection<UiCommand> commands = new BlockingCollection<UiCommand>();
         readonly ManualResetEvent stop = new ManualResetEvent(false);
@@ -138,7 +142,7 @@ namespace ComsolCli
         int cpuStart, cpuFirst, cpuLast, cpuWidth, cpuAuto, cpuAutoWidth;
         bool monitor, busy, ready, submitted, invalidNumber, dirty = true, blocks = true;
         string windowHint = "";
-        string notice = "", killDir, killName;
+        string notice = "", confirmation = "", killDir, killName;
         string tick = "✓", pointer = "›", rule = "━", ellipsis = "…";
         readonly bool[] switches = new bool[4];
         static readonly string[] options = { "自动更新", "自动检测在线更新", "自动检测离线更新", "下载线路", "立即检查", "安装并重启" };
@@ -167,7 +171,7 @@ namespace ComsolCli
             }
         }
         int SettingCount { get { return updateVersion.Length != 0 ? options.Length : options.Length - 1; } }
-        public string SelectedDir { get { lock (sync) return job < jobs.Length ? jobs[job].Dir : ""; } }
+        public string SelectedDir { get { lock (sync) return submittedDir ?? (job < jobs.Length ? jobs[job].Dir : ""); } }
         public string[] Dismissed() { lock (sync) return new List<string>(dismissed).ToArray(); }
         public void SetHistory(UiJob[] rows) {
             lock (sync) {
@@ -232,7 +236,7 @@ namespace ComsolCli
             }
         }
         void Page(bool progress) {
-            if (!busy) notice = "";
+            if (!busy) notice = confirmation = "";
             settings = history = false;
             monitor = progress;
             dirty = true;
@@ -242,10 +246,11 @@ namespace ComsolCli
             lock (sync) {
                 busy = false;
                 notice = message ?? "";
+                confirmation = "";
                 dirty = true;
             }
         }
-        public void Submitted(string firstDir) {
+        public void Submitted(string firstDir, bool stayOnCreate = false, int count = 1) {
             lock (sync) {
                 busy = false;
                 // A previous submission must never arm a second one, even across modes or F5.
@@ -255,7 +260,8 @@ namespace ComsolCli
                 submitted = true;
                 submittedDir = firstDir;
                 pane = 0;
-                Page(true);
+                Page(!stayOnCreate);
+                if (stayOnCreate) confirmation = "已提交 " + count + " 个作业    P 查看进度";
             }
         }
         public bool Watching { get { lock (sync) return monitor; } }
@@ -273,7 +279,7 @@ namespace ComsolCli
             notice = cmd.Kind == "Submit" ? "正在提交…" : "正在处理…";
             commands.Add(cmd);
         }
-        void Submit() {
+        void Submit(bool stayOnCreate) {
             Models.CommitNumbers();
             recipes.CommitNumbers();
             if (Models.Count == 0) {
@@ -283,7 +289,7 @@ namespace ComsolCli
             }
             if (mode != 1 && recipes.Count == 0) { pane = 1; notice = recipes.Items.Length == 0 ? "没有可用配方" : "请选择配方"; return; }
             Send(new UiCommand {
-                Kind = "Submit", Mode = mode, Models = Models.Selected(),
+                Kind = "Submit", StayOnCreate = stayOnCreate, Mode = mode, Models = Models.Selected(),
                 Recipes = mode == 1 ? new int[0] : recipes.Selected(),
                 Policy = cpu != 0 ? "batch-manual" : Models.Count > 1 ? "initial-auto" : "legacy-auto",
                 Groups = cpu == 0 ? new int[0] : new int[] { layout[cpu - 1].Id }, Sample = sample
@@ -297,7 +303,7 @@ namespace ComsolCli
                     killDir = null;
                     return;
                 }
-                if (!busy) notice = "";
+                if (!busy) notice = confirmation = "";
                 if (key == ConsoleKey.Q || (ctrl && key == ConsoleKey.C)) {
                     if (!busy && !installing) commands.Add(new UiCommand { Kind = "Quit" });
                     return;
@@ -371,10 +377,10 @@ namespace ComsolCli
                     if (mode == 1 && pane == 1) pane = 2;
                     return;
                 }
-                if (key == ConsoleKey.Tab || key == ConsoleKey.Enter) {
+                if (key == ConsoleKey.Enter) { Submit(ctrl); return; }
+                if (key == ConsoleKey.Tab) {
                     Current.CommitNumbers();
-                    if (key == ConsoleKey.Enter && (ctrl || pane == 2 || (pane == 0 && Models.Count == 0))) Submit();
-                    else SwitchPane(shift ? -1 : 1);
+                    SwitchPane(shift ? -1 : 1);
                     return;
                 }
                 if (pane == 2) {
@@ -464,34 +470,28 @@ namespace ComsolCli
             return Fit(text, size - suffix) + Fit(text.Substring(from), suffix);
         }
 
-        string TabLabel(bool progress, int line) {
+        // The console and desktop use the same geometry for tab labels and pointer hits.
+        string TabLabel(bool progress) {
             bool current = !settings && monitor == progress;
-            string bg = current ? "31;49;76" : Surface;
-            if (line == 0) return Paint(Ink, bg) + Spaces(navWidth);
-            if (line == 2) return Paint(Blue, bg) + (current ? new string(rule[0], navWidth) : Spaces(navWidth));
             string label = navWidth >= 14 ? (progress ? "作业进度" : "新建作业") : (progress ? "进度" : "新建");
             int padding = (navWidth - Width(label) - 3) / 2;
-            return Paint(current ? Blue : Quiet, bg, true) + Spaces(padding) + (progress ? "P" : "N") +
-                Paint(current ? Ink : Quiet, bg, true) + "  " + label + Spaces(navWidth - padding - Width(label) - 3);
+            string bg = current ? HeaderBg : Canvas;
+            return Paint(current ? Blue : Quiet,bg,true) + Spaces(padding) + (progress ? "P" : "N") +
+                Paint(current ? Ink : Quiet,bg,true) + "  " + label + Spaces(navWidth - padding - Width(label) - 3);
         }
         void Header(List<string> lines, int h) {
-            if (h >= 23) lines.Add("");
-            bool tall = h >= 17;
-            logoCols = tall && inner >= 66 ? Math.Min(27, inner - version.Length - 34) : Product.Length;
-            int reserve = logoCols;
+            int reserve = inner >= 84 ? 22 : inner >= 66 ? 17 : Product.Length;
             int room = inner - reserve - version.Length;
-            navGap = room >= 35 ? 2 : 1;
-            navWidth = Math.Min(22, (room - navGap - 2) / 2);
-            int width = 2 * navWidth + navGap;
-            navX = reserve + (room - width) / 2;
+            navGap = room >= 35 ? 1 : 0;
+            navWidth = Math.Min(18, (room - navGap - 2) / 2);
+            int span = 2 * navWidth + navGap;
+            navX = Math.Max(reserve+1, (inner-span)/2);
             navY = lines.Count;
-            navHeight = tall ? 3 : 1;
-            for (int i = tall ? 0 : 1; i <= (tall ? 2 : 1); i++) {
-                string title = i == 1 ? Accent + Fit(Product, reserve) : Spaces(reserve);
-                title += Base + Spaces(navX - reserve) + TabLabel(false, i) + Base + Spaces(navGap) + TabLabel(true, i);
-                if (i == (tall ? 0 : 1)) title += Muted + Spaces(inner - navX - width - version.Length) + version;
-                lines.Add(title);
-            }
+            navHeight = h >= 17 ? 3 : 1;
+            if (navHeight == 3) lines.Add("");
+            lines.Add(Accent + Product + Base + Spaces(navX-Product.Length) + TabLabel(false) +
+                Base + Spaces(navGap) + TabLabel(true) + Muted + Spaces(inner-navX-span-version.Length) + version);
+            if (navHeight == 3) lines.Add("");
             if (h >= 15) lines.Add("");
         }
         string Section(bool focused, string label, string right, int size) {
@@ -568,7 +568,7 @@ namespace ComsolCli
             cpuFirst = (anchor / perPage) * perPage;
             cpuLast = Math.Min(n, cpuFirst + perPage);
             int count = Math.Max(1, cpuLast - cpuFirst);
-            cpuWidth = Math.Min(30 + gap, (room + gap) / count);
+            cpuWidth = count == 1 ? Math.Min(30 + gap, room + gap) : (room + gap) / count;
             string label = monitor ? "CPU" : "CPU 组";
             if (!single) {
                 if (cpuLast - cpuFirst < n) total = (cpuFirst + 1) + "-" + cpuLast + "/" + n + "   " + total;
@@ -618,7 +618,7 @@ namespace ComsolCli
                 if (Width(name) > size - 7 - Math.Max(2, Current.Items.Length.ToString().Length))
                     detail = Name(name, inner - 2);
             }
-            lines.Add(Muted + "  " + detail);
+            lines.Add(confirmation.Length == 0 ? Muted + "  " + detail : Paint(Teal,Canvas,true) + "  " + confirmation);
             CpuRows(lines);
             if (footerGap > 0) lines.Add("");
         }
@@ -685,7 +685,9 @@ namespace ComsolCli
         void Progress(List<string> lines, int h) {
             CpuRows(lines);
             if (h >= 18) lines.Add("");
+            jobY = lines.Count;
             jobHits.Clear();
+            summaryY = -1;
             if (jobs.Length == 0) {
                 lines.Add(Muted + (submittedDir != null ? "  读取进度…" : "  本窗口暂无作业"));
                 return;
@@ -704,6 +706,9 @@ namespace ComsolCli
             if (failed > 0) title += "   失败 " + failed;
             if (stopped > 0) title += "   终止 " + stopped;
             string index = "  " + (job + 1) + "/" + jobs.Length;
+            summaryY = lines.Count;
+            summaryTitle = title;
+            summaryIndex = index.Trim();
             lines.Add(Accent + Fit(title, inner - index.Length) + Muted + index);
             int gap = h >= 19 ? 1 : 0;
             if (gap != 0) lines.Add("");
@@ -729,6 +734,8 @@ namespace ComsolCli
             }
         }
         void Settings(List<string> lines, int h) {
+            settingsWidth = windowHint.Length == 0 ? inner : Math.Min(82,inner);
+            settingsX = (inner-settingsWidth)/2;
             string status = "GitHub  " + repository + " ";
             lines.Add(Section(true, "设置", status, inner));
             if (h >= 15) lines.Add("");
@@ -750,7 +757,10 @@ namespace ComsolCli
         }
         void History(List<string> lines, int h) {
             string count = records.Length == 0 ? "0" : (record + 1) + "/" + records.Length;
-            lines.Add(Section(true, "历史记录", count, inner));
+            summaryY = lines.Count;
+            summaryTitle = "历史记录";
+            summaryIndex = count;
+            lines.Add(Section(true, summaryTitle, count, inner));
             if (h >= 18) lines.Add("");
             recordY = lines.Count;
             recordCount = Math.Max(1, h - 3 - recordY);
@@ -762,6 +772,8 @@ namespace ComsolCli
         }
         string Hints(params string[] pairs) {
             string badge = installing ? " 更新中… " : updateVersion.Length != 0 ? " F2 更新 v" + updateVersion + " " : " F2 设置 ";
+            footerHints = pairs;
+            badgeText = badge.Trim();
             badgeX = inner - Width(badge);
             string result = "";
             int used = 0;
@@ -784,7 +796,7 @@ namespace ComsolCli
                 dirty = false;
                 if (w < 42 || h < 12)
                     return new string[] { Accent + Fit(Product + " " + version, w), Base + Fit("请放大窗口至 43 列、12 行", w) };
-                inset = w >= 72 ? 2 : 1;
+                inset = w >= 110 ? 3 : w >= 72 ? 2 : 1;
                 inner = w - inset * 2;
                 var lines = new List<string>();
                 Header(lines, h);
@@ -807,8 +819,11 @@ namespace ComsolCli
                     else if (jobs[job].Status == "running")
                         lines.Add(Hints("K","终止","H","历史","W/S","移动","Q","退出","PgUp/Dn","翻页"));
                     else lines.Add(Hints("H","历史","W/S","移动","Q","退出","PgUp/Dn","翻页"));
-                } else if (pane == 2) lines.Add(Hints("Enter","提交","Tab","切区","Q","退出","W/S","选组","Shift+Tab","返回"));
-                else lines.Add(Hints("Tab","切区","空格","多选","Q","退出","W/S","移动","A","全选","Enter","下一项","F5","刷新"));
+                } else {
+                    string stay = inner >= 65 ? "连续新建" : "连建";
+                    if (pane == 2) lines.Add(Hints("Enter","提交","Ctrl+Enter",stay,"Tab","切区","W/S","选组","Shift+Tab","返回","Q","退出"));
+                    else lines.Add(Hints("Enter","提交","Ctrl+Enter",stay,"Tab","切区","空格","多选","W/S","移动","A","全选","F5","刷新","Q","退出"));
+                }
                 if (padBottom) lines.Add("");
                 for (int i = 0; i < lines.Count; i++) lines[i] = Spaces(inset) + lines[i];
                 return lines.ToArray();
@@ -900,8 +915,8 @@ namespace ComsolCli
                 if (!wheel && y == badgeY && x >= badgeX) { ToggleSettings(); return; }
                 if (settings || history) {
                     if (wheel) Key(e.Wheel > 0 ? ConsoleKey.UpArrow : ConsoleKey.DownArrow, (char)0, false, false);
-                    else if (settings && settingStep > 0 && y >= settingY && (y - settingY) % settingStep == 0 &&
-                        (y - settingY) / settingStep < SettingCount) {
+                    else if (settings && settingStep > 0 && x >= settingsX && x < settingsX+settingsWidth && y >= settingY &&
+                        (windowHint.Length != 0 || (y - settingY) % settingStep == 0) && (y - settingY) / settingStep < SettingCount) {
                         setting = (y - settingY) / settingStep;
                         SettingAction();
                     } else if (history && !settings && y >= recordY && y < recordY + recordCount) {
@@ -918,6 +933,7 @@ namespace ComsolCli
                     }
                     return;
                 }
+                confirmation = "";
                 Current.CommitNumbers();
                 if (y >= panelY && y < itemsY + rows) {
                     if (mode != 1 && x >= leftWidth && x < leftWidth + 2) return;
@@ -948,7 +964,7 @@ namespace ComsolCli
         }
         void EventLoop() {
             var events = new Input[32];
-            bool deleteDown = false;
+            bool deleteDown = false, enterDown = false;
             try {
                 while (!stop.WaitOne(0)) {
                     Draw();
@@ -958,6 +974,12 @@ namespace ComsolCli
                     if (result != 0 || !ReadEvents(stdin, events, events.Length, out n)) throw new Win32Exception();
                     for (int i = 0; i < n; i++) {
                         var e = events[i];
+                        if (e.Type == 1 && e.Key == (ushort)ConsoleKey.Enter) {
+                            if (e.Down == 0) { enterDown = false; continue; }
+                            if (enterDown) continue;
+                            enterDown = true;
+                            e.Repeat = 1;
+                        }
                         if (e.Type == 1 && e.Key == (ushort)ConsoleKey.Delete) {
                             // Holding Delete must not walk through the results.
                             if (e.Down == 0) { deleteDown = false; continue; }

@@ -306,11 +306,14 @@ try {
     [IO.File]::Move($java+'.disabled',$java)
     $catalog = Get-TerminalCatalog $Models
     Set-TerminalCatalog $ui $catalog
-    foreach ($key in 'N','M','Spacebar','Tab','Tab','Enter') { $ui.Key($key,0,$false,$false) }
+    foreach ($key in 'N','M','Spacebar') { $ui.Key($key,0,$false,$false) }
+    $ui.Key('Enter',0,$false,$true)
     $request = $ui.Next(100)
     if ($request.Mode -ne 2 -or $request.Recipes.Count -ne 1) { throw 'Export keys' }
     $guard = Open-QueueGuard
     try { $child = Submit-Terminal $request $catalog $session $ui } finally { $guard.Dispose() }
+    if ($ui.Watching -or $ui.SelectedDir -eq $rows[0].Dir) { throw 'Continuous submission lost the new job or changed pages' }
+    $ui.Key('P',0,$false,$false)
     if (-not $child.WaitForExit(40000) -or $child.ExitCode -ne 0) { throw 'Terminal export failed or timed out' }
     $child.Dispose()
     $exportJob = @(Get-Queue)[-1]
@@ -332,7 +335,7 @@ try {
     # Force the post-publication failure without starting a third worker.
     function Start-BatchController { throw 'simulated controller launch failure' }
     foreach ($key in 'N','M','M','Spacebar') { $ui.Key($key,0,$false,$false) }
-    $ui.Key('Enter',0,$false,$true)
+    $ui.Key('Enter',0,$false,$false)
     $request = $ui.Next(100)
     if ($request.Mode -ne 1) { throw 'Expected a solve-only request' }
     $guard = Open-QueueGuard

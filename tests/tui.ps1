@@ -169,12 +169,25 @@ try {
     Press D1 '1'
     Press OemComma ','
     Press D3 '3'
-    Press Enter
+    Press Tab
     Press A
     Press Enter -Ctrl
     $cmd = $ui.Next(100)
     Assert ($cmd.Mode -eq 2 -and ($cmd.Models -join ',') -eq '0,2' -and ($cmd.Recipes -join ',') -eq '0,1,2') 'number lists, select all, direct submit'
-    $ui.Submitted('next')
+    Assert ($cmd.StayOnCreate) 'Ctrl+Enter tags the request to remain on the creation page'
+    $ui.Submitted('next',$cmd.StayOnCreate,2)
+    Assert (-not $ui.Watching -and (Frame) -match '已提交 2 个作业' -and (Frame) -match '模型 +已选 0' -and
+        (Frame) -match '配方 +已选 3' -and $ui.SelectedDir -eq 'next') 'stay on create, clear only the models and retain the last job for monitoring'
+    Press Enter; Press Enter -Ctrl
+    Assert ($null -eq $ui.Next(0)) 'neither submit key can reuse the previous selection'
+    Press S
+    Press Enter
+    Press Enter -Ctrl
+    $next = $ui.Next(100)
+    Assert ($next.Kind -eq 'Submit' -and -not $next.StayOnCreate -and $next.Recipes.Count -eq 3 -and
+        $next.Groups[0] -eq 1 -and $null -eq $ui.Next(0)) 'plain Enter submits from models with the same recipe and group, once'
+    $ui.Submitted('latest',$next.StayOnCreate,1)
+    Assert ($ui.Watching) 'plain Enter switches to progress after publication'
     Press N
     $ui.SetCatalog(@('same.mph'),@(),@('配方'))
     Press Enter -Ctrl
@@ -192,6 +205,32 @@ try {
     Press Enter -Ctrl
     Assert ($null -eq $ui.Next(0) -and (Frame 47 13) -match '没有可用模型') 'empty list cannot submit at narrow width'
 } finally { $ui.Dispose() }
+
+# Check each starting pane and number input before Tab commits the selection.
+foreach ($pane in 0,1,2) {
+    foreach ($stay in $false,$true) {
+        $ui = [ComsolCli.Terminal]::new('v9.8.7',$groups)
+        try {
+            $ui.SetCatalog(@('a.mph','b.mph'),@(),@('one','two'))
+            Press D2 '2'
+            if ($pane -gt 0) { Press Tab; Press D2 '2' }
+            if ($pane -eq 2) { Press Tab; Press S }
+            Assert ($null -eq $ui.Next(0)) 'Tab commits the typed selection without queueing'
+            Press Enter -Ctrl:$stay
+            $request = $ui.Next(100)
+            Assert ($request.Kind -eq 'Submit' -and $request.StayOnCreate -eq $stay -and
+                ($request.Models -join ',') -eq '1' -and $request.Recipes[0] -eq [int]($pane -gt 0) -and
+                $request.Groups.Count -eq [int]($pane -eq 2)) "Submit directly from pane $pane with Ctrl=$stay"
+            $ui.Submitted('job',$request.StayOnCreate,1)
+            if ($stay) {
+                Press S; Press Enter
+                $again = $ui.Next(100)
+                Assert ($again.Kind -eq 'Submit' -and $again.Models[0] -eq 0 -and
+                    $again.Recipes[0] -eq $request.Recipes[0]) 'Continuous submission returns focus to the model list'
+            } else { Assert $ui.Watching 'Enter opens progress' }
+        } finally { $ui.Dispose() }
+    }
+}
 
 # All frames must leave the last terminal column unused, including small remote windows.
 foreach ($set in @(@{Cpu=@([ComsolCli.CpuGroup]@{Id=0;Count=16;Idle=14.56})},

@@ -11,6 +11,16 @@ $groups = @([ComsolCli.CpuGroup]@{Id=0;Count=64;Idle=63},[ComsolCli.CpuGroup]@{I
 $ui = [ComsolCli.Terminal]::new('v9.8.7',$groups)
 function Lines([int]$cols,[int]$rows) { $ui.Frame($cols,$rows) -replace '\x1b\[[0-9;]+m','' }
 try {
+    $ico = Join-Path $repo 'assets/comsol-tui.ico'
+    $ui.LoadIcon($ico)
+    $iconStream = [IO.File]::Open($ico,'Open','Read','None')
+    $iconStream.Dispose()
+    foreach ($pixel in 16,20,24,32,40,48,64) {
+        $icon = [Drawing.Icon]::new($ico,$pixel,$pixel)
+        try { if ($icon.Width -ne $pixel -or $icon.Height -ne $pixel) { throw "No $pixel px taskbar icon" } }
+        finally { $icon.Dispose() }
+    }
+    Write-Output 'PASS small and large taskbar icons load without retaining a file lock'
     $ui.SetSample($groups)
     $ui.SetCatalog(@('L.mph'),@(),@('配方'))
     foreach ($rows in 12,15,18,21,24,32,50) {
@@ -57,6 +67,26 @@ try {
             Write-Output ("PASS {0}x{1} at {2}% = {3} columns x {4} rows, {5}px pitch" -f $case[0],$case[1],($case[2]/0.96),$cols,$rows,$grid.CellHeight)
         } finally { $grid.Dispose() }
     }
+    $grid = [ComsolCli.Terminal+Grid]::new(96,1280,720)
+    $bitmap = [Drawing.Bitmap]::new(112*$grid.CellWidth,24*$grid.CellHeight)
+    $g = [Drawing.Graphics]::FromImage($bitmap)
+    [string[]]$previous = $null
+    try {
+        $null = $grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        $change = $grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        if (-not $change.IsEmpty) { throw 'Idle frame changed' }
+        $groups[1].Idle=0
+        $ui.SetSample($groups)
+        $change = $grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        if ($change.Height -ne 2*$grid.CellHeight -or $change.Y -ne 19*$grid.CellHeight) { throw "CPU invalidation $change" }
+        Write-Output 'PASS idle frame skips drawing and updated CPU sample repaints only two rows'
+        foreach ($keyName in 'P','F2','Escape','N') {
+            $ui.Key($keyName,0,$false,$false)
+            $change = $grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+            if ($change.Height -ne $bitmap.Height) { throw "Stale page after $keyName" }
+        }
+        Write-Output 'PASS page changes repaint the full navigation and body'
+    } finally { $g.Dispose(); $bitmap.Dispose(); $grid.Dispose() }
     if ([Environment]::UserInteractive) {
         # Construct the real form without showing it or switching focus on the desktop.
         Add-Type -AssemblyName System.Windows.Forms
@@ -66,6 +96,11 @@ try {
         try {
             $form.Render()
             $key = $type.GetMethod('OnKeyDown',[Reflection.BindingFlags]'Instance,NonPublic')
+            $custom = $type.GetField('appIcon','Instance,NonPublic').GetValue($form)
+            if (-not $custom -or $form.Icon.Handle -ne $custom.Handle -or -not $form.ShowInTaskbar) {
+                throw 'The taskbar window must use the app icon'
+            }
+            Write-Output 'PASS taskbar window uses the custom icon'
             $f11 = [Windows.Forms.Keys]::F11
             for ($step = 0; $step -lt 3; $step++) {
                 if ($step) { $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new($f11))) }
@@ -77,6 +112,18 @@ try {
             }
             if ($ui.Next(0)) { throw 'F11 must never send a job command' }
             Write-Output 'PASS hidden native form starts full screen, restores and returns to full screen'
+            $enter = [Windows.Forms.Keys]::Return
+            $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new($enter -bor [Windows.Forms.Keys]::Control)))
+            $request = $ui.Next(0)
+            if ($request.Kind -ne 'Submit' -or -not $request.StayOnCreate) { throw 'Control key lost by the Windows form' }
+            $ui.Submitted('a',$true,1)
+            $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new($enter)))
+            if ($ui.Next(0) -or $ui.Watching) { throw 'Duplicate Windows form submit' }
+            $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new([Windows.Forms.Keys]::Space)))
+            $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new($enter)))
+            $request = $ui.Next(0)
+            if ($request.Kind -ne 'Submit' -or $request.StayOnCreate) { throw 'Enter did not submit' }
+            Write-Output 'PASS Windows Ctrl+Enter, repeat protection and Enter'
         } finally { $form.Dispose() }
     }
 } finally { $ui.Dispose() }

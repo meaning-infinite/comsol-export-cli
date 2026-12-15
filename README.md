@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.1.1" src="https://img.shields.io/badge/version-v2.1.1-70DCC5?style=flat-square"></a>
+  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.2.0" src="https://img.shields.io/badge/version-v2.2.0-70DCC5?style=flat-square"></a>
   <img alt="Windows PowerShell 5.1" src="https://img.shields.io/badge/Windows-PowerShell%205.1-87B7FA?style=flat-square">
   <img alt="COMSOL 6.1–6.4" src="https://img.shields.io/badge/COMSOL-6.1%E2%80%936.4-F2BE70?style=flat-square">
 </p>
@@ -26,8 +26,10 @@
 
 1. 解压下载的 ZIP。在工具文件夹的同级目录新建 `models/`，把 `.mph` 模型放进去。
 2. 双击工具文件夹里的 **`run.bat`**。按 `M` 切换「求解并导出」「仅求解」「仅导出」。
-3. 用 `↑` `↓` 或 `W` `S` 移动，空格多选。按 `Tab` 依次选模型、配方和 CPU 组。仅求解会跳过配方。
-4. 在 CPU 组按 **`Enter`** 提交，自动进入进度页。入队后清空已选模型，保留配方和 CPU 组。
+3. 用 `↑` `↓` 或 `W` `S` 移动，空格多选。按 `Tab` 切换模型、配方和 CPU 组。仅求解会跳过配方。
+4. 在任意分区按 **`Enter`** 提交并查看进度。要接着建下一批，按 **`Ctrl+Enter`** 提交并留在新建页。
+
+提交成功后，已选模型会清空，配方和 CPU 组保留。
 
 已求解模型保存在 `models/solved/`。工具旁会自动创建 `output/`，按模型名存放导出结果和日志。
 

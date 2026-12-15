@@ -127,7 +127,7 @@ function Submit-Terminal($TuiRequest, $catalog, $terminalSession, $ui) {
     $jobs = @(Publish-JobBatch -TerminalSession $terminalSession)
     # Once queued, the jobs are resumable even if Windows refuses to start the controller.
     $terminalSession.Dirs.UnionWith([string[]]$jobs.jobDir)
-    $ui.Submitted($jobs[0].jobDir)
+    $ui.Submitted($jobs[0].jobDir, $TuiRequest.StayOnCreate, $jobs.Count)
     try { Start-BatchController $jobs[0].cpuBatchId }
     catch { $ui.Notify('已入队，未启动。请运行 run.bat -Resume 续跑') }
 }
@@ -172,6 +172,7 @@ function Start-Terminal {
     try {
         $opened = $false
         if ($window -and $ui.PSObject.Methods['StartWindow']) {
+            try { $ui.LoadIcon((Join-Path $ScriptDir 'assets/comsol-tui.ico')) } catch { Write-Verbose $_.Exception.Message }
             try { $opened = $ui.StartWindow($legacyRestart) } catch { Write-Verbose $_.Exception.Message }
         }
         if (-not $opened -and -not $ui.Start()) { $script:UseTerminal = $false; return }
