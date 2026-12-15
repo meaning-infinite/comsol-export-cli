@@ -43,8 +43,7 @@ namespace ComsolCli
             Bitmap image;
             string[] lines;
             int offsetX, offsetY;
-            bool quitting, fullScreen = true;
-            Rectangle windowed;
+            bool quitting;
             public Window(Terminal owner, Screen screen, IntPtr hide) {
                 ui = owner; console = hide;
                 Text = Product;
@@ -56,9 +55,16 @@ namespace ComsolCli
                 BackColor = Color.FromArgb(13,18,26);
                 KeyPreview = true;
                 DoubleBuffered = true;
-                FormBorderStyle = FormBorderStyle.None;
-                Bounds = screen.Bounds;
+                // Let Windows maximize inside this monitor's work area, including
+                // after a restart. Set the normal bounds first for native Restore.
+                FormBorderStyle = FormBorderStyle.Sizable;
+                var work = screen.WorkingArea;
+                Bounds = new Rectangle(work.Location,WindowedSize(work.Size));
                 SetScale(CurrentDpi(),screen);
+                Rect frame;
+                if (DwmGetWindowAttribute(Handle,9,out frame,Marshal.SizeOf(typeof(Rect))) == 0 && frame.Right > frame.Left)
+                    Location = new Point(Left + work.Left - frame.Left,Top + work.Top - frame.Top);
+                WindowState = FormWindowState.Maximized;
                 timer.Interval = 32;
                 timer.Tick += delegate {
                     if (ui.stop.WaitOne(0)) { quitting = true; Close(); return; }
@@ -80,37 +86,16 @@ namespace ComsolCli
             }
             void SetScale(int dpi, Screen screen) {
                 Size client = SizeFromClientSize(Size.Empty);
-                Size target = fullScreen ? screen.Bounds.Size : WindowedSize(screen.WorkingArea.Size);
+                Size target = screen.WorkingArea.Size;
                 if (grid != null) grid.Dispose();
                 grid = new Grid(dpi,target.Width-client.Width,target.Height-client.Height);
                 MinimumSize = SizeFromClientSize(new Size(42*grid.CellWidth,12*grid.CellHeight));
-                lock (ui.sync) ui.windowHint = fullScreen ? "窗口" : "全屏";
                 lines = null;
             }
             static Rectangle FitToArea(Rectangle rect, Rectangle area) {
                 int w = Math.Min(rect.Width,area.Width), h = Math.Min(rect.Height,area.Height);
                 return new Rectangle(Math.Max(area.Left,Math.Min(rect.Left,area.Right-w)),
                     Math.Max(area.Top,Math.Min(rect.Top,area.Bottom-h)),w,h);
-            }
-            void ToggleFullScreen() {
-                var screen = Screen.FromHandle(Handle);
-                if (!fullScreen) windowed = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
-                WindowState = FormWindowState.Normal;
-                fullScreen = !fullScreen;
-                FormBorderStyle = fullScreen ? FormBorderStyle.None : FormBorderStyle.Sizable;
-                SetScale(CurrentDpi(),screen);
-                var work = screen.WorkingArea;
-                if (fullScreen) Bounds = screen.Bounds;
-                else if (windowed.IntersectsWith(work)) Bounds = FitToArea(windowed,work);
-                else {
-                    Bounds = new Rectangle(work.Location,WindowedSize(work.Size));
-                    // Compensate for the invisible resize border on the first restore.
-                    Rect frame;
-                    if (DwmGetWindowAttribute(Handle,9,out frame,Marshal.SizeOf(typeof(Rect))) == 0 && frame.Right > frame.Left)
-                        Location = new Point(Left + work.Left - frame.Left,Top + work.Top - frame.Top);
-                }
-                Render();
-                Invalidate();
             }
             protected override void OnShown(EventArgs e) {
                 // A successful start means the form has painted, not just that a thread exists.
@@ -127,15 +112,16 @@ namespace ComsolCli
                     var suggested = Rectangle.FromLTRB(next.Left,next.Top,next.Right,next.Bottom);
                     var screen = Screen.FromRectangle(suggested);
                     SetScale((int)(m.WParam.ToInt64() & 0xffff),screen);
-                    Bounds = fullScreen ? screen.Bounds : FitToArea(suggested,screen.WorkingArea);
+                    if (WindowState == FormWindowState.Normal) Bounds = FitToArea(suggested,screen.WorkingArea);
+                    else base.WndProc(ref m);
                     Invalidate();
                     return;
                 }
-                if (m.Msg == 0x007E && grid != null) { // WM_DISPLAYCHANGE, including remote desktop resize
+                // Remote desktop resolution changes and taskbar moves/resizes.
+                if (grid != null && (m.Msg == 0x007E || (m.Msg == 0x001A && m.WParam.ToInt64() == 0x002F))) {
                     base.WndProc(ref m);
                     var screen = Screen.FromHandle(Handle);
                     SetScale(CurrentDpi(),screen);
-                    if (fullScreen) Bounds = screen.Bounds;
                     Invalidate();
                     return;
                 }
@@ -161,7 +147,12 @@ namespace ComsolCli
                     offsetX = x; offsetY = y;
                     Invalidate();
                 }
-                lock (ui.sync) if (lines != null && !ui.dirty) return;
+                // Also follow changes made with the title bar or Windows shortcuts.
+                string hint = WindowState == FormWindowState.Maximized ? "还原" : "最大化";
+                lock (ui.sync) {
+                    if (lines != null && !ui.dirty && ui.windowHint == hint) return;
+                    ui.windowHint = hint;
+                }
                 Rectangle changed;
                 using (var g = Graphics.FromImage(image)) changed = grid.PaintFrame(ui,g,cols,rows,ref lines);
                 if (!changed.IsEmpty) { changed.Offset(offsetX,offsetY); Invalidate(changed); }
@@ -174,7 +165,9 @@ namespace ComsolCli
                 if (e.Alt) { base.OnKeyDown(e); return; }
                 if (e.KeyCode == Keys.F11) {
                     e.Handled = e.SuppressKeyPress = true;
-                    ToggleFullScreen();
+                    WindowState = WindowState == FormWindowState.Maximized
+                        ? FormWindowState.Normal : FormWindowState.Maximized;
+                    Render();
                     return;
                 }
                 char ch = (char)0;

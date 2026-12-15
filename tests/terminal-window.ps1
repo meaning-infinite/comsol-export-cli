@@ -102,16 +102,24 @@ try {
             }
             Write-Output 'PASS taskbar window uses the custom icon'
             $f11 = [Windows.Forms.Keys]::F11
+            $hint = $ui.GetType().GetField('windowHint','Instance,NonPublic')
             for ($step = 0; $step -lt 3; $step++) {
                 if ($step) { $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new($f11))) }
+                if ($form.FormBorderStyle -ne 'Sizable' -or -not $form.ControlBox) { throw 'Native window controls missing' }
                 if ($step -ne 1) {
-                    if ($form.FormBorderStyle -ne 'None' -or $form.Bounds -ne $screen.Bounds) { throw 'Expected full monitor bounds' }
-                } elseif ($form.FormBorderStyle -ne 'Sizable' -or $form.Width -ge $screen.Bounds.Width) {
+                    if ($form.WindowState -ne 'Maximized' -or $hint.GetValue($ui) -ne '还原') { throw 'Expected native maximize' }
+                } elseif ($form.WindowState -ne 'Normal' -or $form.Width -ge $screen.WorkingArea.Width -or
+                          $form.Height -ge $screen.WorkingArea.Height -or $hint.GetValue($ui) -ne '最大化') {
                     throw 'F11 did not restore the window'
                 }
             }
+            $form.WindowState = 'Normal'
+            $form.Render()
+            if ($hint.GetValue($ui) -ne '最大化') { throw 'Restore via title bar left stale F11 hint' }
+            $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new($f11)))
+            if ($form.WindowState -ne 'Maximized') { throw 'F11 ignored native window state' }
             if ($ui.Next(0)) { throw 'F11 must never send a job command' }
-            Write-Output 'PASS hidden native form starts full screen, restores and returns to full screen'
+            Write-Output 'PASS native maximize, F11 restore, title bar state and keyboard hints'
             $enter = [Windows.Forms.Keys]::Return
             $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new($enter -bor [Windows.Forms.Keys]::Control)))
             $request = $ui.Next(0)

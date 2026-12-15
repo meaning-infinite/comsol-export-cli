@@ -783,9 +783,10 @@ namespace ComsolCli
                 result += Paint(Ink, Heading, true) + " " + pairs[i] + " " + Paint(Ink, Canvas, true) + " " + pairs[i+1] + " ";
                 used += size;
             }
-            if (windowHint.Length != 0 && used + 11 <= badgeX) {
+            int windowSize = 7 + Width(windowHint);
+            if (windowHint.Length != 0 && used + windowSize <= badgeX) {
                 result += Paint(Ink, Heading, true) + " F11 " + Paint(Ink, Canvas, true) + " " + windowHint + " ";
-                used += 11;
+                used += windowSize;
             }
             return result + Base + Spaces(badgeX - used) +
                 (updateVersion.Length != 0 ? Paint(Canvas, Amber, true) : Paint(Blue, HeaderBg, true)) + badge;
