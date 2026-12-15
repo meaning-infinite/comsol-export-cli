@@ -137,6 +137,7 @@ namespace ComsolCli
         int modeY, panelY, itemsY, leftWidth, cpuY, jobY;
         int cpuStart, cpuFirst, cpuLast, cpuWidth, cpuAuto, cpuAutoWidth;
         bool monitor, busy, ready, submitted, invalidNumber, dirty = true, blocks = true;
+        string windowHint = "";
         string notice = "", killDir, killName;
         string tick = "✓", pointer = "›", rule = "━", ellipsis = "…";
         readonly bool[] switches = new bool[4];
@@ -769,6 +770,10 @@ namespace ComsolCli
                 if (used + size > badgeX) continue;
                 result += Paint(Ink, Heading, true) + " " + pairs[i] + " " + Paint(Ink, Canvas, true) + " " + pairs[i+1] + " ";
                 used += size;
+            }
+            if (windowHint.Length != 0 && used + 11 <= badgeX) {
+                result += Paint(Ink, Heading, true) + " F11 " + Paint(Ink, Canvas, true) + " " + windowHint + " ";
+                used += 11;
             }
             return result + Base + Spaces(badgeX - used) +
                 (updateVersion.Length != 0 ? Paint(Canvas, Amber, true) : Paint(Blue, HeaderBg, true)) + badge;

@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.1.0" src="https://img.shields.io/badge/version-v2.1.0-70DCC5?style=flat-square"></a>
+  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.1.1" src="https://img.shields.io/badge/version-v2.1.1-70DCC5?style=flat-square"></a>
   <img alt="Windows PowerShell 5.1" src="https://img.shields.io/badge/Windows-PowerShell%205.1-87B7FA?style=flat-square">
   <img alt="COMSOL 6.1–6.4" src="https://img.shields.io/badge/COMSOL-6.1%E2%80%936.4-F2BE70?style=flat-square">
 </p>
@@ -40,6 +40,6 @@
 | 关窗口，稍后再看 | `Q` 退出，后台继续计算。重开后自动接回未完成作业 |
 | 检查更新 | `F2` → 立即检查。优先用 `dist/` 里的离线更新包，联网默认直连 GitHub，可切换为镜像优先 |
 
-Windows 桌面窗口随屏幕缩放调整。纯终端用 `run.bat -Console`，公共电脑可双击 `CPU-Check.bat` 验证 CPU 分组。面向 COMSOL 6.1–6.4，已在 6.2 和 6.4 实测导出。
+Windows 桌面默认全屏打开，按 `F11` 切换全屏和窗口。纯终端用 `run.bat -Console`，公共电脑可双击 `CPU-Check.bat` 验证 CPU 分组。面向 COMSOL 6.1–6.4，已在 6.2 和 6.4 实测导出。
 
 [离线更新与安装](docs/API.md#67-结果交接与安装) · [全部快捷键](docs/API.md#23-交互键) · [更新记录](docs/API.md#7-变更记录)

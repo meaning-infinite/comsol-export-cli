@@ -148,6 +148,12 @@ function Stop-TerminalJob([string]$dir, $tracked) {
 }
 
 function Start-Terminal {
+    $restart = $env:COMSOL_EXPORT_RESTORE
+    $env:COMSOL_EXPORT_RESTORE = $null
+    $ticket = $env:COMSOL_TUI_LAUNCHER
+    $managed = $ticket -match '^[0-9a-f]{32}$'
+    $legacyRestart = -not $managed -and $restart -match '^[0-9a-f]{32}$'
+    if ($legacyRestart) { Write-Host '  COMSOL TUI   正在重新打开…' }
     $comsolBatch = Resolve-Comsol $ComsolPath
     $Models = Resolve-ModelsFolder $Models
     # Keep the console path for SSH, explicit sizing and hosts without a desktop.
@@ -163,12 +169,10 @@ function Start-Terminal {
     $controllers = [Collections.ArrayList]::new()
     $session = New-TerminalSession
     $updates = $null
-    $restart = $env:COMSOL_EXPORT_RESTORE
-    $env:COMSOL_EXPORT_RESTORE = $null
     try {
         $opened = $false
         if ($window -and $ui.PSObject.Methods['StartWindow']) {
-            try { $opened = $ui.StartWindow() } catch { Write-Verbose $_.Exception.Message }
+            try { $opened = $ui.StartWindow($legacyRestart) } catch { Write-Verbose $_.Exception.Message }
         }
         if (-not $opened -and -not $ui.Start()) { $script:UseTerminal = $false; return }
         $catalog = Get-TerminalCatalog $Models
@@ -246,7 +250,9 @@ function Start-Terminal {
             } catch { $ui.Notify($_.Exception.Message) }
             $watching = $true
         }
-        $saveName = if ($updates.Restart) { [guid]::NewGuid().ToString('N') } else { 'last' }
+        $saveName = if (-not $updates.Restart) { 'last' }
+                    elseif ($managed) { $ticket }
+                    else { [guid]::NewGuid().ToString('N') }
         Save-TerminalSession $session $ui $saveName
     } finally {
         $ui.Dispose()
@@ -258,7 +264,10 @@ function Start-Terminal {
         }
     }
     if ($updates.Restart) {
-        # A fresh CLR loads the new compiled UI. Controllers and model processes keep running.
+        # The batch launcher can replace this PowerShell process instead of nesting
+        # another console client. Jobs run in independent controller processes.
+        if ($managed) { $script:CliExit = 75; return }
+        # A direct cli.ps1 invocation (or a pre-2.1.1 launcher) has no restart loop.
         $env:COMSOL_EXPORT_RESTORE = $saveName
         $options = @('-Models',$Models,'-ComsolPath',$comsolBatch,'-Cores',$Cores)
         if ($Heap) { $options += @('-Heap',$Heap) }

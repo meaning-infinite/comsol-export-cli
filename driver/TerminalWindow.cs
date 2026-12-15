@@ -138,7 +138,7 @@ namespace ComsolCli
         [DllImport("kernel32")] static extern uint GetConsoleProcessList([Out] uint[] ids, uint count);
         [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out Rect value, int size);
 
-        public static Size InitialSize(Size area) {
+        public static Size WindowedSize(Size area) {
             int width = (int)Math.Round(area.Width * (area.Width < 1400 ? .97 : .90));
             int height = (int)Math.Round(area.Height * (area.Height < 800 ? .98 : .94));
             return new Size(width,height);
@@ -153,8 +153,9 @@ namespace ComsolCli
             Bitmap image;
             string[] lines;
             int offsetX, offsetY;
-            bool quitting;
-            public Window(Terminal owner, Rectangle area, IntPtr hide) {
+            bool quitting, fullScreen = true;
+            Rectangle windowed;
+            public Window(Terminal owner, Screen screen, IntPtr hide) {
                 ui = owner; console = hide;
                 Text = Product;
                 StartPosition = FormStartPosition.Manual;
@@ -163,11 +164,9 @@ namespace ComsolCli
                 BackColor = Color.FromArgb(13,18,26);
                 KeyPreview = true;
                 DoubleBuffered = true;
-                Bounds = new Rectangle(area.Location, InitialSize(area.Size));
-                int dpi;
-                try { dpi = (int)GetDpiForWindow(Handle); }
-                catch (EntryPointNotFoundException) { using (var g = CreateGraphics()) dpi = (int)g.DpiX; }
-                SetScale(dpi,area);
+                FormBorderStyle = FormBorderStyle.None;
+                Bounds = screen.Bounds;
+                SetScale(CurrentDpi(),screen);
                 timer.Interval = 32;
                 timer.Tick += delegate {
                     if (ui.stop.WaitOne(0)) { quitting = true; Close(); return; }
@@ -180,42 +179,78 @@ namespace ComsolCli
                     }
                 };
             }
-            void SetScale(int dpi, Rectangle work) {
+            int CurrentDpi() {
+                try {
+                    int dpi = (int)GetDpiForWindow(Handle);
+                    if (dpi > 0) return dpi;
+                } catch (EntryPointNotFoundException) { }
+                using (var g = CreateGraphics()) return (int)g.DpiX;
+            }
+            void SetScale(int dpi, Screen screen) {
+                Size client = SizeFromClientSize(Size.Empty);
+                Size target = fullScreen ? screen.Bounds.Size : WindowedSize(screen.WorkingArea.Size);
                 if (grid != null) grid.Dispose();
-                var client = SizeFromClientSize(Size.Empty);
-                Size initial = InitialSize(work.Size);
-                grid = new Grid(dpi,initial.Width-client.Width,initial.Height-client.Height);
+                grid = new Grid(dpi,target.Width-client.Width,target.Height-client.Height);
                 MinimumSize = SizeFromClientSize(new Size(42*grid.CellWidth,12*grid.CellHeight));
+                lock (ui.sync) ui.windowHint = fullScreen ? "窗口" : "全屏";
                 lines = null;
             }
+            static Rectangle FitToArea(Rectangle rect, Rectangle area) {
+                int w = Math.Min(rect.Width,area.Width), h = Math.Min(rect.Height,area.Height);
+                return new Rectangle(Math.Max(area.Left,Math.Min(rect.Left,area.Right-w)),
+                    Math.Max(area.Top,Math.Min(rect.Top,area.Bottom-h)),w,h);
+            }
+            void ToggleFullScreen() {
+                var screen = Screen.FromHandle(Handle);
+                if (!fullScreen) windowed = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+                WindowState = FormWindowState.Normal;
+                fullScreen = !fullScreen;
+                FormBorderStyle = fullScreen ? FormBorderStyle.None : FormBorderStyle.Sizable;
+                SetScale(CurrentDpi(),screen);
+                var work = screen.WorkingArea;
+                if (fullScreen) Bounds = screen.Bounds;
+                else if (windowed.IntersectsWith(work)) Bounds = FitToArea(windowed,work);
+                else {
+                    Bounds = new Rectangle(work.Location,WindowedSize(work.Size));
+                    // Compensate for the invisible resize border on the first restore.
+                    Rect frame;
+                    if (DwmGetWindowAttribute(Handle,9,out frame,Marshal.SizeOf(typeof(Rect))) == 0 && frame.Right > frame.Left)
+                        Location = new Point(Left + work.Left - frame.Left,Top + work.Top - frame.Top);
+                }
+                Render();
+                Invalidate();
+            }
             protected override void OnShown(EventArgs e) {
-                base.OnShown(e);
-                // The invisible resize border lies outside the visible frame on Windows.
-                Rect frame;
-                var work = Screen.FromHandle(Handle).WorkingArea;
-                if (DwmGetWindowAttribute(Handle,9,out frame,Marshal.SizeOf(typeof(Rect))) == 0 && frame.Right > frame.Left)
-                    Location = new Point(Left + work.Left - frame.Left, Top + work.Top - frame.Top);
+                // A successful start means the form has painted, not just that a thread exists.
+                Render();
+                Refresh();
                 if (console != IntPtr.Zero) ShowWindow(console,0);
                 timer.Start();
                 Activate();
+                base.OnShown(e);
             }
             protected override void WndProc(ref Message m) {
                 if (m.Msg == 0x02E0 && grid != null) { // WM_DPICHANGED
                     var next = (Rect)Marshal.PtrToStructure(m.LParam,typeof(Rect));
                     var suggested = Rectangle.FromLTRB(next.Left,next.Top,next.Right,next.Bottom);
-                    var area = Screen.FromRectangle(suggested).WorkingArea;
-                    SetScale((int)(m.WParam.ToInt64() & 0xffff),area);
-                    var w = Math.Min(suggested.Width,area.Width);
-                    var h = Math.Min(suggested.Height,area.Height);
-                    Bounds = new Rectangle(Math.Max(area.Left,Math.Min(next.Left,area.Right-w)),
-                        Math.Max(area.Top,Math.Min(next.Top,area.Bottom-h)),w,h);
+                    var screen = Screen.FromRectangle(suggested);
+                    SetScale((int)(m.WParam.ToInt64() & 0xffff),screen);
+                    Bounds = fullScreen ? screen.Bounds : FitToArea(suggested,screen.WorkingArea);
+                    Invalidate();
+                    return;
+                }
+                if (m.Msg == 0x007E && grid != null) { // WM_DISPLAYCHANGE, including remote desktop resize
+                    base.WndProc(ref m);
+                    var screen = Screen.FromHandle(Handle);
+                    SetScale(CurrentDpi(),screen);
+                    if (fullScreen) Bounds = screen.Bounds;
                     Invalidate();
                     return;
                 }
                 // Ignore typematic repeats of commands that change the model selection or submit work.
                 if (m.Msg == 0x0100 && (m.LParam.ToInt64() & (1L<<30)) != 0) {
                     var key = (Keys)m.WParam.ToInt32();
-                    if (key == Keys.Delete || key == Keys.Return || key == Keys.Space) return;
+                    if (key == Keys.Delete || key == Keys.Return || key == Keys.Space || key == Keys.F11) return;
                 }
                 base.WndProc(ref m);
             }
@@ -245,6 +280,11 @@ namespace ComsolCli
             protected override bool IsInputKey(Keys keyData) { return true; }
             protected override void OnKeyDown(KeyEventArgs e) {
                 if (e.Alt) { base.OnKeyDown(e); return; }
+                if (e.KeyCode == Keys.F11) {
+                    e.Handled = e.SuppressKeyPress = true;
+                    ToggleFullScreen();
+                    return;
+                }
                 char ch = (char)0;
                 if (e.KeyCode >= Keys.D0 && e.KeyCode <= Keys.D9) ch = (char)e.KeyValue;
                 if (e.KeyCode >= Keys.NumPad0 && e.KeyCode <= Keys.NumPad9) ch = (char)('0'+e.KeyValue-(int)Keys.NumPad0);
@@ -279,26 +319,31 @@ namespace ComsolCli
         }
 
         Thread windowThread;
-        public bool StartWindow() {
+        public bool StartWindow(bool legacyRestart) {
             IntPtr host = GetAncestor(GetConsoleWindow(),3);
-            if (host == IntPtr.Zero || !IsWindowVisible(host)) return false;
             var cls = new StringBuilder(128);
-            GetClassName(host,cls,cls.Capacity);
-            if (cls.ToString() != "ConsoleWindowClass" && cls.ToString() != "CASCADIA_HOSTING_WINDOW_CLASS") return false;
-            // Never hide a shared Windows Terminal or a console with another shell attached.
+            if (host != IntPtr.Zero) GetClassName(host,cls,cls.Capacity);
+            bool classic = cls.ToString() == "ConsoleWindowClass";
+            bool terminal = cls.ToString() == "CASCADIA_HOSTING_WINDOW_CLASS" ||
+                !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WT_SESSION"));
+            bool launcher = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("COMSOL_TUI_LAUNCHER"));
+            bool visible = host != IntPtr.Zero && IsWindowVisible(host);
+            // A relaunch may inherit an invisible console. The desktop form can open independently.
+            if (!launcher && !legacyRestart && !terminal && !(classic && visible)) return false;
+            // v2.0 and v2.1.0 relaunch inside the previous PowerShell. Only their
+            // dedicated console has the extra waiting process. Never hide a Terminal tab.
             IntPtr hide = IntPtr.Zero;
-            if (cls.ToString() == "ConsoleWindowClass" && GetConsoleProcessList(new uint[3],3) == 2 &&
-                Environment.GetEnvironmentVariable("COMSOL_TUI_LAUNCHER") == "1") hide = host;
+            if (visible && classic && !terminal && (legacyRestart || launcher) &&
+                GetConsoleProcessList(new uint[4],4) == (legacyRestart ? 3 : 2)) hide = host;
             bool opened = false;
             using (var started = new ManualResetEvent(false)) {
                 windowThread = new Thread(delegate() {
                     try {
                         try { SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { }
-                        var area = Screen.FromHandle(host).WorkingArea;
-                        using (var view = new Window(this,area,hide)) {
-                            view.Render();
-                            opened = true;
-                            started.Set();
+                        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException,true);
+                        var screen = visible ? Screen.FromHandle(host) : Screen.FromPoint(System.Windows.Forms.Cursor.Position);
+                        using (var view = new Window(this,screen,hide)) {
+                            view.Shown += delegate { opened = true; started.Set(); };
                             Application.Run(view);
                         }
                     } catch (Exception ex) {

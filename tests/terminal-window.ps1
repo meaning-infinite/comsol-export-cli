@@ -41,13 +41,13 @@ try {
     Write-Output 'PASS both lists expand by 16 rows and retain focus after resize'
     foreach ($case in @(@(1024,720,96),@(1366,728,120),@(1920,1040,96),@(1920,1040,120),
                        @(1920,1040,144),@(2560,1392,168),@(3840,2080,192))) {
-        $size = [ComsolCli.Terminal]::InitialSize([Drawing.Size]::new($case[0],$case[1]))
-        $w = $size.Width-20; $h = $size.Height-55
+        $size = [Drawing.Size]::new($case[0],$case[1])
+        $w = $size.Width; $h = $size.Height
         $grid = [ComsolCli.Terminal+Grid]::new($case[2],$w,$h)
         try {
             $cols = [int][math]::Floor($w/$grid.CellWidth)
             $rows = [int][math]::Floor($h/$grid.CellHeight)
-            if ($cols -lt 80 -or $rows -lt 20 -or $size.Width -gt $case[0] -or $size.Height -gt $case[1]) {throw "DPI fit $case"}
+            if ($cols -lt 80 -or $rows -lt 20) {throw "DPI fit $case"}
             $bitmap = $grid.Snapshot($ui,$cols,$rows)
             try {
                 if ($bitmap.Width -gt $w -or $bitmap.Height -gt $h) { throw 'Clipped frame' }
@@ -56,5 +56,27 @@ try {
             } finally { $bitmap.Dispose() }
             Write-Output ("PASS {0}x{1} at {2}% = {3} columns x {4} rows, {5}px pitch" -f $case[0],$case[1],($case[2]/0.96),$cols,$rows,$grid.CellHeight)
         } finally { $grid.Dispose() }
+    }
+    if ([Environment]::UserInteractive) {
+        # Construct the real form without showing it or switching focus on the desktop.
+        Add-Type -AssemblyName System.Windows.Forms
+        $screen = [Windows.Forms.Screen]::PrimaryScreen
+        $type = $ui.GetType().GetNestedType('Window','NonPublic')
+        $form = [Activator]::CreateInstance($type,@($ui,$screen,[IntPtr]::Zero))
+        try {
+            $form.Render()
+            $key = $type.GetMethod('OnKeyDown',[Reflection.BindingFlags]'Instance,NonPublic')
+            $f11 = [Windows.Forms.Keys]::F11
+            for ($step = 0; $step -lt 3; $step++) {
+                if ($step) { $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new($f11))) }
+                if ($step -ne 1) {
+                    if ($form.FormBorderStyle -ne 'None' -or $form.Bounds -ne $screen.Bounds) { throw 'Expected full monitor bounds' }
+                } elseif ($form.FormBorderStyle -ne 'Sizable' -or $form.Width -ge $screen.Bounds.Width) {
+                    throw 'F11 did not restore the window'
+                }
+            }
+            if ($ui.Next(0)) { throw 'F11 must never send a job command' }
+            Write-Output 'PASS hidden native form starts full screen, restores and returns to full screen'
+        } finally { $form.Dispose() }
     }
 } finally { $ui.Dispose() }
