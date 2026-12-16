@@ -108,6 +108,8 @@ namespace ComsolCli
         public bool Tracking { get { return !Invalid && (Done > 0 || started > 0 ||
             (active && windows[group].Count == 1)); } }
         public DateTime FirstSolver { get; private set; }
+        public DateTime LastCompletion { get; private set; }
+        private bool awaitingEnd;
 
         private static string Property(XmlElement step, string name, string attribute = "value")
         {
@@ -202,9 +204,21 @@ namespace ComsolCli
         private static readonly Regex Point = new Regex(@"^(?:参数|Parameter)\s+(lambda0|freq)\s*=\s*([+\-\d.Ee]+)");
         private static readonly Regex Finish = new Regex(@"^(?:求解时间|Solution time)\s*[:：]");
         private static readonly Regex Start = new Regex(@"^开始于\s+(\d+年\d+月\d+日 \d+:\d+:\d+)");
+        private static readonly Regex End = new Regex(@"^结束时间\s*[:：]\s*(\d+年\d+月\d+日 \d+:\d+:\d+)");
 
         private void Line(string line)
         {
+            // A resumed monitor may be minutes into the next point. Only use the
+            // end time belonging to this solver, never that of a later setup step.
+            if (awaitingEnd)
+            {
+                DateTime at;
+                if (DateTime.TryParseExact(End.Match(line).Groups[1].Value,
+                    "yyyy年M月d日 H:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out at))
+                    LastCompletion = at;
+                if (LastCompletion != DateTime.MinValue || line.StartsWith("<---") || line.StartsWith("----"))
+                    awaitingEnd = false;
+            }
             if (Solver.IsMatch(line))
             {
                 if (active || group >= windows.Count) { Invalid = true; return; }
@@ -229,12 +243,14 @@ namespace ComsolCli
                 double expected = w.First + started * w.Step;
                 if (m.Groups[1].Value != variable || started >= w.Count ||
                     Math.Abs(actual - expected) > Math.Abs(expected) * 1e-7) { Invalid = true; return; }
-                if (started++ > 0) Done++;
+                if (started++ > 0) { Done++; LastCompletion = DateTime.MinValue; }
             }
             if (Finish.IsMatch(line))
             {
                 if (started != w.Count && !(w.Count == 1 && started == 0)) { Invalid = true; return; }
                 Done++;
+                LastCompletion = DateTime.MinValue;
+                awaitingEnd = true;
                 active = false;
                 group++;
             }

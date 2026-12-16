@@ -313,7 +313,7 @@ namespace ComsolCli
                 Meter(g,left,cy+h,end-left-U(62),U(10),j.Pct,color);
                 Label(g,j.Pct<0?"--":j.Pct+"%",monoBold,color,end-U(55),y+h,U(55),h,StringAlignment.Far);
                 string due="预计 "+Due(j.At,j.Eta).TrimStart('@');
-                string clocks="已用 "+Duration(j.Elapsed)+"     剩余 "+Duration(j.Eta);
+                string clocks="已用 "+Duration(j.Elapsed)+(j.RoughEta?"     粗估剩余 ":"     剩余 ")+Duration(j.Eta);
                 int dw=(int)Math.Ceiling(g.MeasureString(due,strong,500,format).Width)+U(5);
                 int cw=(int)Math.Ceiling(g.MeasureString(clocks,small,600,format).Width)+U(5);
                 int top=y+2*h-U(2);

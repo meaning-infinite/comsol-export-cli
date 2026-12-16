@@ -95,9 +95,12 @@ function ConvertTo-TerminalRow($job) {
             $row.Pct = $info.Pct
             $row.Elapsed = $info.TotalElapsed
             $row.Eta = $info.Eta
+            $row.RoughEta = $info.RoughEta
             $row.At = $info.SampledAt
         }
-        'pending' { $row.Stage = '排队' }
+        'pending' {
+            $row.Stage = if ($job.waitReason) { $job.waitReason } else { '排队' }
+        }
         'done' {
             $row.Pct = 100
             if ($job.mode -eq 'solve-only') {

@@ -190,17 +190,21 @@ if (-not $DryRun) {
         $cpuMode = @{1='initial-auto';2='batch-auto';3='batch-manual';4='stagger-auto';5='stagger-manual'}[[int]$choice]
     }
     if (-not $cpuMode) { Write-Host '  已取消。' -ForegroundColor Yellow; return }
-    if ($cpuMode -in @('initial-auto','batch-auto')) {
+    $initialGroups = $null
+    if ($cpuMode -in @('initial-auto','batch-auto') -or
+        ($TuiRequest -and $cpuMode -eq 'legacy-auto' -and $sample.Count -gt 1 -and
+            @($sample | Where-Object { $_.Count -ge $Cores }).Count)) {
         Initialize-CpuGroups
         $groups = if ($TuiRequest -and $sample.Count) { $sample } else { [ComsolCli.CpuGroups]::Sample() }
-        if ($cpuMode -eq 'initial-auto') {
-            $assigned = @(Get-InitialCpuAssignments $groups $Cores $plans.Count)
-        } else {
+        if ($cpuMode -eq 'batch-auto') {
             $group = Select-CpuGroup $groups $Cores @{}
             if (-not $group) { throw '没有能容纳请求核数的 CPU 组。' }
-            $assigned = @(for ($i = 0; $i -lt $plans.Count; $i++) { [int]$group.Id })
+            foreach ($plan in $plans) { Set-JobProp $plan 'cpuGroup' ([int]$group.Id) }
+        } else {
+            # Sample outside the write lock. Rank against the latest queue inside it.
+            $cpuMode = 'initial-auto'
+            $initialGroups = $groups
         }
-        for ($i = 0; $i -lt $plans.Count; $i++) { Set-JobProp $plans[$i] 'cpuGroup' $assigned[$i] }
     }
     if ($cpuMode -eq 'batch-manual') {
         $group = if ($TuiRequest) { $TuiRequest.Groups[0] } else { Read-RequestedCpuGroup $Cores }

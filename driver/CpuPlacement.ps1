@@ -91,19 +91,46 @@ function Select-CpuGroup($groups, [int]$cores, $recent) {
     return ($near | Sort-Object $bySize,$byFree,Id | Select-Object -First 1).Group
 }
 
-function Get-InitialCpuAssignments($groups, [int]$cores, [int]$count) {
-    $largest = ($groups | Measure-Object Count -Maximum).Maximum
-    $eligible = @($groups | Where-Object { $_.Count -ge $cores -and $_.Count -eq $largest -and ($_.Idle / $_.Count) -gt 0.20 })
-    if (-not $eligible.Count) {
-        $eligible = @($groups | Where-Object { $_.Count -ge $cores -and $_.Count -lt $largest -and ($_.Idle / $_.Count) -gt 0.20 })
+function Get-CpuReservations($groups, $active, [string]$exclude) {
+    $reserved = @{}
+    $sizes = @{}
+    foreach ($g in $groups) { $sizes[[int]$g.Id] = $g.Count }
+    foreach ($other in $active) {
+        if ($other.status -notin @('pending','running') -or ($exclude -and $other.jobDir -eq $exclude)) { continue }
+        $id = $other.cpuGroup
+        if ($null -eq $id) { $id = $other.requestedCpuGroup }
+        if ($null -eq $id) { continue }
+        $id = [int]$id
+        if (-not $sizes.ContainsKey($id)) { continue }
+        $amount = if ($other.cores -gt 0) { $other.cores } else { $sizes[$id] }
+        $reserved[$id] += $amount
     }
+    return $reserved
+}
+
+function Get-InitialCpuAssignments($groups, [int]$cores, [int]$count, $active = @()) {
+    $largest = ($groups | Measure-Object Count -Maximum).Maximum
+    $eligible = @($groups | Where-Object { $_.Count -ge $cores -and ($_.Idle / $_.Count) -gt 0.20 })
     if (-not $eligible.Count) {
         # All groups are busy: use the largest groups on this machine.
         $eligible = @($groups | Where-Object { $_.Count -ge [math]::Max([int]$largest,$cores) })
     }
     if (-not $eligible.Count) { throw '没有能容纳请求核数的 CPU 组。' }
-    $ranked = @($eligible | Sort-Object @{Expression='Idle';Descending=$true},@{Expression='Count';Descending=$true},Id)
-    return @(for ($i = 0; $i -lt $count; $i++) { [int]$ranked[$i % $ranked.Count].Id })
+    # Loading a large model can take minutes with little CPU use. Prefer groups
+    # without a pending/running worker even when the sample still looks idle.
+    $reserved = Get-CpuReservations $groups $active
+    # Give each available group one worker before sharing the larger groups.
+    $ranked = @($eligible | Sort-Object @{Expression='Count';Descending=$true},@{Expression='Idle';Descending=$true},Id)
+    for ($i = 0; $i -lt $count; $i++) {
+        $bestLoad = [double]::PositiveInfinity
+        foreach ($g in $ranked) {
+            $load = [double]$reserved[[int]$g.Id] / $g.Count
+            if ($load -lt $bestLoad) { $best = $g; $bestLoad = $load }
+        }
+        $id = [int]$best.Id
+        $reserved[$id] += $(if ($cores) { $cores } else { $best.Count })
+        $id
+    }
 }
 
 function Read-RequestedCpuGroup([int]$cores, [string]$title = '选择本批作业的处理器组（选定即启动）') {
@@ -141,14 +168,7 @@ function Start-CpuWorker($job, $start, [string]$log, $active) {
             $label = 'G0 · 单组'
         } else {
             $groups = [ComsolCli.CpuGroups]::Sample()
-            $recent = @{}
-            foreach ($other in $active) {
-                if ($other.status -ne 'running' -or $other.jobDir -eq $job.jobDir -or $null -eq $other.cpuGroup -or
-                    -not $other.cpuBoundUtc -or [datetime]::UtcNow -gt ([datetimeoffset]::Parse($other.cpuBoundUtc)).UtcDateTime.AddSeconds(10)) { continue }
-                $id = [int]$other.cpuGroup
-                $amount = if ($other.cores -gt 0) { $other.cores } else { $groups[$id].Count }
-                $recent[$id] += $amount
-            }
+            $recent = Get-CpuReservations $groups $active $job.jobDir
             $group = Select-CpuGroup $groups $job.cores $recent
             if ($null -eq $group) {
                 if ($job.cpuMode -eq 'stagger-auto') { throw '没有符合规则的 CPU 组可供下一个作业使用' }
@@ -183,7 +203,11 @@ function Start-CpuWorker($job, $start, [string]$log, $active) {
     $id = if ($group -and -not $detail) { [int]$group.Id }
     Set-JobProp $job 'cpuGroup' $id
     Set-JobProp $job 'cpuBoundUtc' ([datetime]::UtcNow.ToString('o'))
-    try { [IO.File]::AppendAllText($log, ("`r`ncpu=" + $label + ' ' + $detail).TrimEnd() + "`r`n") }
+    try {
+        $lines = @('', ('cpu=' + $label + ' ' + $detail).TrimEnd(), ('workerStartUtc=' + $job.cpuBoundUtc))
+        if ($job.created) { $lines += 'submitted=' + $job.created }
+        [IO.File]::AppendAllLines($log, [string[]]$lines)
+    }
     catch { Write-Verbose $_.Exception.Message }
     return $worker
 }

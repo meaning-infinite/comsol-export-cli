@@ -139,6 +139,13 @@ class Worker {
     $controllers += $duplicate
     Wait-ExitCode $duplicate 1
     if (@(Read-Jobs).Count -ne 3) { throw 'Concurrent submissions were lost or duplicated' }
+    $limit = [datetime]::UtcNow.AddSeconds(10)
+    do {
+        $pending = Read-Jobs | Where-Object id -eq 'C'
+        if ($pending.waitReason) { break }
+        Start-Sleep -Milliseconds 100
+    } while ([datetime]::UtcNow -lt $limit)
+    if ($pending.waitReason -ne '等待核数') { throw 'Full CPU request did not report why it was queued' }
     Write-Output 'PASS two windows run different solve workers concurrently and a full-CPU request remains queued'
 
     $a.Proc.Kill(); $a.Proc.WaitForExit()
@@ -165,6 +172,10 @@ class Worker {
         $null -ne $jobs[1].requestedCpuGroup) { throw 'Wrong manual/automatic group persisted in queue' }
     foreach ($phase in 'solve','export') {
         $log = if ($phase -eq 'solve') { 'launch-solve.txt' } else { 'launch.txt' }
+        $launch = [IO.File]::ReadAllLines((Join-Path $manual.jobDir $log))
+        if ($launch -notcontains ('submitted=' + $manual.created) -or -not ($launch -match '^workerStartUtc=\d{4}-')) {
+            throw "Missing submission or worker launch timestamp for $phase"
+        }
         if ([IO.File]::ReadAllText((Join-Path $manual.jobDir ("TEMP_" + $phase + "_group"))) -ne '0' -or
             -not [IO.File]::ReadAllText((Join-Path $manual.jobDir $log)).Contains('G0 · 手动指定')) {
             throw "Manual group did not reach the $phase worker"
@@ -364,6 +375,19 @@ try {
     $ui.Key('N',0,$false,$false)
     $ui.Key('Enter',0,$false,$true)
     if ($ui.Next(0)) { throw 'Model still selected after a queued submission' }
+    # No hardware required: publish an automatic pair against the pending G0.
+    $request.Policy = 'initial-auto'
+    $request.Models = @(0..($catalog.Source.Count-1) | Where-Object {
+        $catalog.Source[$_].FullName -ne $lastJob.model
+    } | Select-Object -First 2)
+    $request.Sample = @([ComsolCli.CpuGroup]@{Id=0;Count=64;Idle=63},[ComsolCli.CpuGroup]@{Id=1;Count=24;Idle=22},
+                        [ComsolCli.CpuGroup]@{Id=2;Count=64;Idle=61})
+    $guard = Open-QueueGuard
+    try { $null = Submit-Terminal $request $catalog $session $ui } finally { $guard.Dispose() }
+    $pair = @(Get-Queue)[-2..-1]
+    if ($lastJob.requestedCpuGroup -ne 0 -or ($pair.requestedCpuGroup -join ',') -ne '2,1') {
+        throw ('Automatic pair reused a queued group: ' + ($pair.requestedCpuGroup -join ','))
+    }
 } finally { $ui.Dispose(); foreach ($lease in $session.Leases.Values) { $lease.Dispose() } }
 '@
     [IO.File]::WriteAllText((Join-Path $scriptDir 'TEMP_submit.ps1'),$entry,[Text.Encoding]::UTF8)
@@ -375,6 +399,7 @@ try {
     if ($ji.requestedCpuGroup -ne 0 -or [IO.File]::Exists((Join-Path $ji.jobDir 'launch.txt')) -or
         [IO.File]::ReadAllText((Join-Path $ji.resultDir 'EXPORT_MANIFEST.md')) -notmatch '导出 未请求') { throw 'Terminal solve-only handoff' }
     Write-Output 'PASS terminal selection, manual G0, hidden controller, solve-only and export in one session, local dismissal and queued launch failure'
+    Write-Output 'PASS real submission path ranks a simulated three-group sample against a pending manual G0'
     $success = $true
 } finally {
     # Release any fixture worker on assertion failure without touching other processes.

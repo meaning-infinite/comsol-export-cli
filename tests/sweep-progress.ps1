@@ -65,6 +65,12 @@ try {
     $info = Get-ProgressInfo $job
     $counter = $script:SweepCounters[$dir]
     Assert ($counter.Total -eq 16 -and $counter.Done -eq 0 -and $info.Eta -lt 0) '7+1+1+7 points, excluding disabled study, startup and unfinished first point'
+    [IO.File]::AppendAllLines($log,[string[]]@('当前进度: 35 % - 矩阵分解'))
+    $script:now = $clock.AddSeconds(5)
+    Assert ((Get-ProgressInfo $job).Eta -lt 0) 'first few seconds do not turn startup time into solver throughput'
+    $script:now = $clock.AddSeconds(35)
+    $info = Get-ProgressInfo $job
+    Assert ($info.Pct -eq 35 -and $info.RoughEta -and $info.Eta -eq 65 -and $counter.Done -eq 0) '35 percent plateau gets a rough ETA with no new log lines or completed point'
     [IO.File]::AppendAllText($log,'参数 lambda0 = 7.005')
     $counter.Read($log)
     Assert ($counter.Done -eq 0 -and !$counter.Invalid) 'partial line is held until its newline'
@@ -72,7 +78,7 @@ try {
         '参数 lambda0 = 7.02e-7。','参数 lambda0 = 7.025e-7。','参数 lambda0 = 7.03e-7。',$end,'当前进度: 25 % - 组装矩阵'))
     $script:now = $clock.AddSeconds(70)
     $info = Get-ProgressInfo $job
-    Assert ($info.Pct -eq 25 -and $counter.Done -eq 7 -and $info.Eta -eq 90) 'native percentage stays visible, ETA uses points since first solver'
+    Assert ($info.Pct -eq 25 -and $counter.Done -eq 7 -and $info.Eta -eq 90 -and !$info.RoughEta) 'native percentage stays visible and verified points take precedence over the initial rough ETA'
     $script:now = $clock.AddSeconds(74)
     Assert ((Get-ProgressInfo $job).Eta -eq 86 -and $counter.Done -eq 7) 'repeated read counts down without duplicate points'
     [IO.File]::AppendAllLines($log,[string[]]@($start,'求解时间：9 s。','<---- Stationary Solver 1','Solution time: 9 s.'))
@@ -85,12 +91,28 @@ try {
     Assert ($counter.Done -eq 9 -and $info.Eta -eq 70) 'resume reconstructs both singletons without parameter lines'
     [IO.File]::AppendAllLines($log,[string[]]@($start,'Parameter lambda0 = 7.3e-7.','Current progress: 80 % - Assembling'))
     $info = Get-ProgressInfo $job
-    Assert ($counter.Invalid -and $info.Pct -eq 80 -and $info.Eta -eq 45) 'unexpected wavelength disables point estimates and preserves elapsed fallback'
+    Assert ($counter.Invalid -and $info.Pct -eq 80 -and $info.Eta -eq 22.5 -and $info.RoughEta) 'unexpected wavelength falls back to study elapsed time without counting model load'
     $script:now = $clock.AddSeconds(100)
     $job.phase = 'export'
     [IO.File]::WriteAllLines((Join-Path $dir 'progress.txt'),[string[]]@('done=1','total=4','block=1','blocks=2'))
     $info = Get-ProgressInfo $job
     Assert ($info.Eta -lt 0 -and $info.Pct -eq 12) 'export starts fresh and keeps fractional block progress'
+    $script:ProgState = @{}
+    $first = Get-RecentEta $job sweep-points 1 3 $clock.AddSeconds(600) $clock
+    $during = Get-RecentEta $job sweep-points 1 3 $clock.AddSeconds(800) $clock
+    Assert ($first -eq 1200 -and $during -eq 1000) 'one measured point suffices and long points count down beyond two minutes'
+    $late = Get-RecentEta $job sweep-points 1 3 $clock.AddSeconds(1850) $clock
+    Assert ($late -gt 0) 'overdue point remains estimable without implying completion'
+    $script:ProgState = @{}
+    foreach ($point in 1..5) {
+        $second = @(0,600,1200,1500,1800,2100)[$point]
+        $eta = Get-RecentEta $job sweep-points $point 10 $clock.AddSeconds($second) $clock
+    }
+    Assert ($eta -eq 1687.5) 'three recent five-minute points update the forecast when throughput changes'
+    $eta = Get-RecentEta $job sweep-points 5 10 $clock.AddSeconds(2250) $clock
+    Assert ($eta -eq 1537.5) 'the long-point trend stays active between samples'
+    $null = Get-RecentEta $job 'export-blocks' 0.9 1 $clock.AddSeconds(90) $clock
+    Assert ((Get-RecentEta $job 'export-blocks' 0.9 1 $clock.AddSeconds(110) $clock) -gt 0) 'overdue export falls back to cumulative elapsed time'
     $counter = $null
     $unsupported = New-TestArchive ($xml.Replace('range(lo,delta,hi)','range(lo,unknown(i),hi)'))
     $kind = Get-StudyProgressKind $unsupported std1 ([ref]$counter)
@@ -110,6 +132,17 @@ try {
     [IO.File]::WriteAllLines($log,[string[]]@('<---- Stationary Solver 1','Parameter freq = 2e9.','Parameter freq = 1.5e9.','Parameter freq = 1e9.','Solution time: 35 s.'))
     $counter.Read($log)
     Assert (!$counter.Invalid -and $counter.Total -eq 12 -and $counter.Done -eq 3) 'descending frequency range validates log values in Hz'
+    $script:ProgState = @{}
+    $script:now = $clock.AddSeconds(800)
+    $job.phase = 'solve'
+    $job.model = New-TestArchive ($xml.Replace('range(lo,delta,hi)','range(700,1,700)'))
+    $script:SolveKinds = @{}
+    $script:SweepCounters = @{}
+    [IO.File]::WriteAllLines($log,[string[]]@($start,'开始于 2026年4月2日 10:00:00。','求解时间：600 s。',
+        '物理内存: 75 GB','结束时间：2026年4月2日 10:10:00。','----- 稳态求解器 --->',
+        '<---- 因变量 1','求解时间：0 s。','结束时间：2026年4月2日 10:10:05。',$start,'当前进度: 35 % - 矩阵分解'))
+    $info = Get-ProgressInfo $job
+    Assert ($info.Pct -eq 35 -and !$info.RoughEta -and $info.Eta -eq 1600) 'resume halfway through a slow point uses the previous solver end and discounts current work'
     $script:ProgState = @{}
     $null = Get-RecentEta $job sweep-points 1 100 $clock.AddSeconds(60) $clock
     $null = Get-RecentEta $job sweep-points 2 100 $clock.AddSeconds(70) $clock

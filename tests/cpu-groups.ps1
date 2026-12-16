@@ -62,11 +62,11 @@ Assert-Selection @(100,100,100) -1 65
 Write-Output 'PASS group ranking: large groups first, small group only when it alone is idle, ties and requested cores'
 
 $sizes = @(64,64,64)
-function Check-Initial([double[]]$idlePercent, [int[]]$expected, [int]$cores = 0) {
+function Check-Initial([double[]]$idlePercent, [int[]]$expected, [int]$cores = 0, $active = @()) {
     $groups = @(for ($i = 0; $i -lt $sizes.Count; $i++) {
         [pscustomobject]@{Id=$i;Count=$sizes[$i];Idle=$sizes[$i] * $idlePercent[$i] / 100.0}
     })
-    $actual = @(Get-InitialCpuAssignments $groups $cores $expected.Count)
+    $actual = @(Get-InitialCpuAssignments $groups $cores $expected.Count $active)
     if (($actual -join ',') -ne ($expected -join ',')) { throw "Initial plan $idlePercent yielded $actual, expected $expected" }
 }
 Check-Initial @(90,85,5) @(0,1,0,1)
@@ -76,6 +76,16 @@ $sizes = @(64,24,64)
 Check-Initial @(5,90,5) @(1,1)
 Check-Initial @(5,90,5) @(0,2) 32
 Check-Initial @(5,5,4) @(0,2,0)
+Check-Initial @(90,95,99) @(2,0,1,2)
+Check-Initial @(90,95,99) @(2,0,2) 32
+Check-Initial @(90,20,99) @(2,0,2)
+Check-Initial @(15,95,99) @(2,1,2)
+$loading = @{status='running';cpuGroup=2;cpuBoundUtc=[datetime]::UtcNow.AddMinutes(-2).ToString('o')}
+$queued = @{status='pending';requestedCpuGroup=0}
+Check-Initial @(90,95,99) @(0,1,2) 0 @($loading)
+Check-Initial @(90,95,99) @(1) 0 @($loading,$queued)
+Check-Initial @(90,95,99) @(2) 0 @(@{status='done';cpuGroup=2})
+Write-Output 'PASS mixed-size groups spread idle jobs, respect explicit cores and reserve queued or loading workers across windows'
 Write-Output 'PASS A/B/C initial placement, shared idle groups, sole idle small group and all-busy 64-processor fallback'
 
 # A real recorder launches a deliberately stalled child. The other phase must finish

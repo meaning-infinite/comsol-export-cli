@@ -85,6 +85,10 @@ try {
         $progress -match 'K +终止') 'mixed jobs keep the order of the snapshot, completed jobs have no progress bar'
     Assert ($progress -match '62%' -and $progress -match '1d 2h 2m' -and $progress -match '~2m  @00:01⁺¹' -and
         $progress -match 'v9\.8\.7' -and $progress -match 'G0 +50%' -and $progress -notmatch 'min') 'phase meter, d h m, midnight forecast, CPU and right-aligned version'
+    $running.RoughEta = $true
+    $ui.SetJobs($all)
+    Assert ((Frame 42 12) -match '粗估 2m  @00:01⁺¹') 'a rough estimate and its end time fit a narrow running card'
+    $running.RoughEta = $false
     Press Delete
     Press S
     Press Delete
@@ -330,14 +334,14 @@ function Get-Queue {
     [pscustomobject]@{jobDir='first'; cpuBatchId='a'; status='done'; mode='solve-only'; solvedFile='a.mph';created='2026-12-15T21:00:00+08:00'}
     [pscustomobject]@{jobDir='second'; cpuBatchId='a'; status='running';created='2026-12-16T12:00:00+08:00'}
     [pscustomobject]@{jobDir='other-window'; cpuBatchId='b'; status='pending'}
-    [pscustomobject]@{jobDir='third'; cpuBatchId='c'; status='pending';created='2026-12-16T02:00:00Z'}
+    [pscustomobject]@{jobDir='third'; cpuBatchId='c'; status='pending';waitReason='等待核数';created='2026-12-16T02:00:00Z'}
 }
 function Get-JobName($item) { '同名模型' }
 function Get-ProgressInfo($item) {
     if ($item.jobDir -ne 'second') { throw 'Foreign progress read' }
     $script:logReads++
     [pscustomobject]@{Phase='solve'; PhaseLabel='求解'; PhaseNo=1; PhaseAll=1; StageName='读取'; Pct=30
-        TotalElapsed=5; Eta=10; SampledAt=[datetime]::Now}
+        TotalElapsed=35; Eta=65; RoughEta=$true; SampledAt=[datetime]::Now}
 }
 $session = [Collections.Generic.HashSet[string]]::new()
 $empty = Get-TerminalSnapshot $session
@@ -345,6 +349,7 @@ Assert ($empty.Rows.Count -eq 0 -and $empty.Total -eq 6 -and $empty.Ended -eq 2 
 $session.UnionWith([string[]]@('first','second','third'))
 $snap = Get-TerminalSnapshot $session
 $snap = Get-TerminalSnapshot $session $snap
+Assert ($snap.Rows[0].RoughEta -and $snap.Rows[0].Eta -eq 65 -and $snap.Rows[1].Stage -eq '等待核数') 'live rows distinguish a rough ETA from a pending resource wait'
 Assert (($snap.Rows.Dir -join ',') -eq 'second,third,first' -and $script:logReads -eq 2 -and $snap.Total -eq 6 -and $snap.Ended -eq 2 -and
     $script:reads -eq 2) 'sort by absolute submission time before indexing live rows, reuse snapshots across ticks'
 $same = @([pscustomobject]@{id=0;created='bad'},[pscustomobject]@{id=1;created='2026-12-16T10:00:00Z'},

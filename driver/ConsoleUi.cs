@@ -17,7 +17,7 @@ namespace ComsolCli
     public sealed class UiJob
     {
         public string Dir, Name, Status, Stage, Detail, When;
-        public bool Export;
+        public bool Export, RoughEta;
         public string SourceName;
         public bool CanDismiss { get { return Status == "done" || Status == "killed"; } }
         public bool CanArchive { get { return !String.IsNullOrEmpty(SourceName) && (CanDismiss || Status == "failed"); } }
@@ -785,9 +785,9 @@ namespace ComsolCli
                 Paint(Ink, bg, here) + Name(j.Name, inner - 2 - Width(stage) - group.Length) + Paint(Quiet, bg) + group);
             string pct = j.Pct < 0 ? "  --" : (j.Pct + "%").PadLeft(4);
             lines.Add("  " + JobMeter(j.Pct, inner - 9, j.Export) + Paint(color, Canvas, true) + "  " + pct);
-            string clocks = "+" + Duration(j.Elapsed) + "  ~" + Duration(j.Eta) + "  ";
+            string clocks = "+" + Duration(j.Elapsed) + (j.RoughEta ? "  粗估 " : "  ~") + Duration(j.Eta) + "  ";
             string due = Due(j.At, j.Eta);
-            int space = inner - clocks.Length - Width(due) - 1;
+            int space = inner - Width(clocks) - Width(due) - 1;
             lines.Add(Muted + Fit(space < 9 ? "" : "  " + j.Detail, space - 2) + "  " +
                 Base + clocks + Paint(color, Canvas, true) + due);
         }

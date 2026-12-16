@@ -173,7 +173,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v2.4.0'
+$script:CliVersion = 'v2.4.1'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -1678,7 +1678,7 @@ function Get-JobPhase($job) {
     return 'solve'
 }
 
-function Read-FileTailText([string]$path, [int]$maxBytes = 65536, [switch]$Native) {
+function Read-FileTailText([string]$path, [int]$maxBytes = 65536, [switch]$Native, [switch]$FromStart) {
     # 读正在增长的文件末尾：必须用 FileShare.ReadWrite，否则会撞上写锁
     if (-not (Test-Path -LiteralPath $path)) { return '' }
     try {
@@ -1687,7 +1687,7 @@ function Read-FileTailText([string]$path, [int]$maxBytes = 65536, [switch]$Nativ
             $len = $fs.Length
             if ($len -le 0) { return '' }
             $room = [math]::Min([int64]$maxBytes, $len)
-            $fs.Seek(($len - $room), [System.IO.SeekOrigin]::Begin) | Out-Null
+            if (-not $FromStart) { $fs.Seek(($len - $room), [System.IO.SeekOrigin]::Begin) | Out-Null }
             $buf = New-Object byte[] ([int]$room)
             $got = $fs.Read($buf, 0, [int]$room)
             $text = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
@@ -1754,7 +1754,7 @@ function Get-StudyProgressKind([string]$modelPath, [string]$studyTag, [ref]$coun
             return 'sweep'
         }
     } catch {
-        # 旧格式、读锁或未知研究类型均退回阶段显示。
+        # 无法读取设置时只用日志内的进度。
     } finally {
         foreach ($resource in @($subtree,$reader,$stream,$archive,$file)) { if ($resource) { $resource.Dispose() } }
     }
@@ -1764,6 +1764,24 @@ function Get-StudyProgressKind([string]$modelPath, [string]$studyTag, [ref]$coun
 $script:SolveKinds = @{}
 $script:SweepCounters = @{}
 $script:SolveMessages = @{}
+$script:StudyStarts = @{}
+function Get-StudyStart([string]$dir, $phaseStart, [datetime]$now) {
+    # Loading the model is a one-time cost. Do not multiply it by 99 at 1%.
+    if (-not $script:StudyStarts) { $script:StudyStarts = @{} }
+    if (-not $script:StudyStarts.ContainsKey($dir)) {
+        $header = Read-FileTailText (Join-Path $dir 'solve.log') 8192 -FromStart
+        $at = [datetime]::MinValue
+        if ($header -match '(?m)^开始于\s+(\d+年\d+月\d+日 \d+:\d+:\d+)') {
+            [void][datetime]::TryParseExact($Matches[1], 'yyyy年M月d日 H:mm:ss',
+                [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$at)
+        }
+        $script:StudyStarts[$dir] = $at
+    }
+    $at = $script:StudyStarts[$dir]
+    if ($at -gt [datetime]::MinValue -and $at -le $now -and (-not $phaseStart -or $at -ge $phaseStart)) { return $at }
+    return $phaseStart
+}
+
 function Get-SolveLogState($job) {
     $o = @{ Pct = -1; Stage = ''; Param = ''; Eigen = $false; Iteration = ''; Opened = $false; Running = $false }
     $txt = Read-FileTailText (Join-Path $job.jobDir 'solve.log') 131072
@@ -1865,47 +1883,68 @@ function Get-ExportState($job) {
 }
 
 $script:ProgState = @{}
-# 速度只在进度增长时更新。两次增长之间倒计时，长时间停顿后重新按累计耗时估算。
-function Get-RecentEta($job, [string]$series, [double]$done, [double]$total, [datetime]$now, $phaseStart = $null) {
+# Separate the time of observation from the time of the last confirmed point.
+function Get-RecentEta($job, [string]$series, [double]$done, [double]$total, [datetime]$now, $phaseStart = $null, $completedAt = $null) {
     if ($done -lt 0 -or $total -le 0) { return -1 }
+    $points = $series -eq 'sweep-points'
+    $at = $now
+    if ($points -and $completedAt -and $completedAt -le $now -and $phaseStart -and $completedAt -gt $phaseStart) {
+        $at = $completedAt
+    }
     $key = [string]$job.jobDir
     $st = $script:ProgState[$key]
     $samePhase = $st -and $st.Series -eq $series -and $st.Start -eq $phaseStart
     if (-not $samePhase -or $st.Total -ne $total -or $done -lt $st.Last -or $now -lt $st.Changed) {
-        $baseAt = $now
+        $baseAt = $at
         $baseValue = $done
         # 连续监视从首点完成起计，去掉首次组装。中途打开窗口可复用首个求解器的日志时间。
-        if (-not $samePhase -and $phaseStart -and $phaseStart -le $now -and
-            ($series -ne 'sweep-points' -or $done -gt 1)) { $baseAt = $phaseStart; $baseValue = 0.0 }
+        if (-not $samePhase -and $phaseStart -and $phaseStart -le $at -and
+            (-not $points -or $done -gt 1)) { $baseAt = $phaseStart; $baseValue = 0.0 }
         $st = @{ Series=$series; Start=$phaseStart; Total=$total; Last=$done; BaseAt=$baseAt; BaseValue=$baseValue
-                 Recent=[Collections.Queue]::new(); Saved=$now; Changed=$now }
-        $st.Recent.Enqueue(@{At=$now; Value=$done})
+                 Recent=[Collections.Queue]::new(); Saved=$at; Changed=$at }
+        $st.Recent.Enqueue(@{At=$at; Value=$done})
         $script:ProgState[$key] = $st
     }
-    if ($done -gt $st.Last) { $st.Changed = $now }
+    if ($done -gt $st.Last) { $st.Changed = $at }
     $recent = $st.Recent
-    while ($recent.Count -and ($st.Changed - $recent.Peek().At).TotalSeconds -gt 120) { [void]$recent.Dequeue() }
-    if ($done -gt $st.Last -and ($now - $st.Saved).TotalSeconds -ge 5) {
-        $recent.Enqueue(@{At=$now; Value=$done})
-        $st.Saved = $now
+    if ($done -gt $st.Last -and ($at - $st.Saved).TotalSeconds -ge 5) {
+        $recent.Enqueue(@{At=$at; Value=$done})
+        $st.Saved = $at
     }
+    # Keep three full intervals for expensive points even if none fit in two minutes.
+    $retain = if ($points) { 4 } else { 0 }
+    while ($recent.Count -gt $retain -and ($st.Changed - $recent.Peek().At).TotalSeconds -gt 120) { [void]$recent.Dequeue() }
     $st.Last = $done
     if ($done -ge $total) { return 0 }
     $advance = $done - $st.BaseValue
     $wait = ($now - $st.Changed).TotalSeconds
     $span = ($st.Changed - $st.BaseAt).TotalSeconds
-    if ($advance -le 0 -or $span -lt 10) { return -1 }
+    # Use the measured first point until a second one gives a setup-free interval.
+    if ($points -and $done -eq 1 -and $phaseStart -and $phaseStart -lt $st.Changed) {
+        $advance = 1
+        $span = ($st.Changed - $phaseStart).TotalSeconds
+    }
+    if ($advance -le 0 -or $span + $wait -lt 10) { return -1 }
+    # A burst followed by a long factorization can cross the warm-up threshold
+    # without another progress event. Sample elapsed time on every poll.
+    if ($span -lt 10) { return ($total - $done) * ($span + $wait) / $advance }
     $rate = $span / $advance
-    if ($wait -gt 120) { return ($total - $done) * ($span + $wait) / $advance }
-    if ($recent.Count -ge 3) {
+    if ($recent.Count -ge 3 -and ($points -or $wait -le 120)) {
         $localSpan = ($st.Changed - $recent.Peek().At).TotalSeconds
         $localRate = $localSpan / ($done - $recent.Peek().Value)
-        # 扫描点已剔除模型打开时间，保留累计速度，降低短窗切换和单点组的影响。
-        if ($series -eq 'sweep-points') { $rate = 0.75 * $rate + 0.25 * $localRate }
+        # Native percentages often jump several times during assembly.
+        if ($points -and $localSpan -gt 120 -and $recent.Count -ge 4) { $rate = 0.5 * ($rate + $localRate) }
+        elseif ($points -or $series -eq 'solve') { $rate = 0.75 * $rate + 0.25 * $localRate }
         else { $rate = $localRate }
     }
+    if ($points) {
+        # A single point can take many minutes. Keep counting down instead of
+        # treating every second after 120 s as lost throughput on every point.
+        $credit = [math]::Min($wait, 0.9 * $rate)
+        return ($total - $done) * ($rate + ($wait - $credit) / $advance) - $credit
+    }
     $left = ($total - $done) * $rate - $wait
-    if ($left -le 0) { return -1 }
+    if ($wait -gt 120 -or $left -le 0) { return ($total - $done) * ($span + $wait) / $advance }
     return $left
 }
 
@@ -1953,7 +1992,7 @@ function Get-ProgressInfo($job) {
     $solDone = -1; $solTotal = -1
     $exportDone = -1.0; $exportTotal = 0.0
     $stageOnly = $false
-    $noEta = $false
+    $roughEta = $false
     $solveError = ''
     $phaseLabel = '导出'
     if ($phase -eq 'solve') {
@@ -1975,10 +2014,9 @@ function Get-ProgressInfo($job) {
         $kind = $script:SolveKinds[$key]
         $phaseLabel = '求解'
         if ($kind -eq 'eigen') { $phaseLabel = '特征求解' }
-        # COMSOL's cumulative percentage already includes every parameter combination.
-        $stageOnly = $kind -notin @('sweep','eigen')
-        $noEta = $kind -eq 'eigen'
-        if (-not $stageOnly) { $pct = $s.Pct }
+        # Use only COMSOL's percentage for an eigen solve. Nconv is not a denominator.
+        $pct = $s.Pct
+        $stageOnly = $pct -lt 0 -and $kind -notin @('sweep','eigen')
         if ($stageOnly -and $s.Stage) { $stageName = $s.Stage }
         if ($s.Running) { $detail = $stageName } elseif ($s.Opened) { $detail = '打开模型（大模型要几分钟）' } else { $detail = '启动 comsolbatch' }
         if ($s.Iteration) {
@@ -2032,21 +2070,30 @@ function Get-ProgressInfo($job) {
         }
     }
 
-    if ($stageOnly -or $noEta -or $solveError) { $eta = -1 }
+    if ($stageOnly -or $solveError) { $eta = -1 }
     elseif ($phase -eq 'solve') {
-        $counter = if ($script:SweepCounters) { $script:SweepCounters[$key] }
+        $counter = if ($kind -eq 'sweep' -and $script:SweepCounters) { $script:SweepCounters[$key] }
         if ($counter) {
             try { $counter.Read((Join-Path $key 'solve.log')) }
             catch { Write-Verbose $_.Exception.Message; $counter = $null }
         }
-        if ($counter -and $counter.Tracking -and $counter.Done -eq 0) { $eta = -1 }
-        elseif ($counter -and $counter.Tracking) {
+        $origin = $phaseStart
+        if ($pct -gt 0) { $origin = Get-StudyStart $key $phaseStart $now }
+        if ($counter -and $counter.Tracking -and $counter.Done -gt 0) {
             $origin = $counter.FirstSolver
             if ($origin -eq [datetime]::MinValue -or $origin -gt $now -or ($phaseStart -and $origin -lt $phaseStart.AddSeconds(-1))) {
                 $origin = $phaseStart
             }
-            $eta = Get-RecentEta $job 'sweep-points' $counter.Done $counter.Total $now $origin
-        } else { $eta = Get-RecentEta $job 'solve' $pct 100 $now $phaseStart }
+            $eta = Get-RecentEta $job 'sweep-points' $counter.Done $counter.Total $now $origin $counter.LastCompletion
+        } else {
+            $eta = Get-RecentEta $job 'solve' $pct 100 $now $origin
+            $roughEta = $eta -gt 0
+        }
+        # A counter reset or an incomplete point sample must not mask a usable percentage.
+        if ($eta -lt 0 -and $pct -gt 0 -and $pct -lt 100 -and $origin -and ($now - $origin).TotalSeconds -ge 10) {
+            $eta = ($now - $origin).TotalSeconds * (100 - $pct) / $pct
+            $roughEta = $true
+        }
     }
     else { $eta = Get-RecentEta $job 'export-blocks' $exportDone $exportTotal $now $phaseStart }
 
@@ -2061,7 +2108,7 @@ function Get-ProgressInfo($job) {
         PhaseLabel = $phaseLabel
         SolveError = $solveError
         StageOnly = $stageOnly
-        NoEta = $noEta
+        RoughEta = $roughEta
         PhaseNo = $phaseNo
         PhaseAll = $phaseAll
         Pct = $pct
@@ -2084,7 +2131,8 @@ function Get-ProgressInfo($job) {
 function Format-TimeLine($info) {
     # 只留剩余时间：已用/总时长由调用方各写一次，不再重复
     if ($info.SolveError) { return '等待求解进程退出' }
-    if ($info.StageOnly -or $info.NoEta) { return '剩余时间不可估' }
+    if ($info.StageOnly) { return '剩余时间不可估' }
+    if ($info.RoughEta) { return ('求解粗估剩 ' + (Format-Eta $info.Eta)) }
     if ($info.Phase -eq 'export') { return ('导出剩 ' + (Format-Eta $info.Eta)) }
     return ('求解剩 ' + (Format-Eta $info.Eta))
 }
@@ -2229,6 +2277,7 @@ function New-JobProgressPanel($job, [int]$ord, [int]$total, [string]$keys, [int]
         $accent = if ($info.Phase -eq 'solve') { 'Yellow' } else { 'Cyan' }
         $title = '{0} {1}/{2}' -f $info.PhaseLabel,$info.PhaseNo,$info.PhaseAll
         $stage = $info.StageName
+        if ($info.RoughEta) { $stage += ' · 粗估' }
         $detail = $info.StageDetail
         if ($job.cancelMessage) { $detail = ($job.cancelMessage + '  ' + $detail).Trim(); $accent = 'Yellow' }
         if ($info.SolveError) { $accent = $border = 'Red' }
@@ -2247,7 +2296,7 @@ function New-JobProgressPanel($job, [int]$ord, [int]$total, [string]$keys, [int]
             'done'   { $stage = '已完成'; $accent = 'Green'; $info.Pct = 100 }
             'failed' { $stage = '失败'; $detail = ("$($job.exitcode) $($job.solveError)").Trim(); $accent = 'Red' }
             'killed' { $stage = '已终止'; $accent = 'Yellow' }
-            default  { $stage = '等待调度' }
+            default  { $stage = '等待调度'; $detail = $job.waitReason }
         }
         $title = '作业状态'
         $border = $accent
@@ -3174,13 +3223,23 @@ function Invoke-Scheduler($submitted) {
                     }
                 }
                 foreach ($job in $waiting) {
-                    if (-not (Test-StaggeredCpuReady $job $q)) { continue }
-                    if ($job.cores -gt 0 -and $reservedCpu + $job.cores -gt $cpu) { continue }
+                    if (-not (Test-StaggeredCpuReady $job $q)) {
+                        Set-JobProp $job 'waitReason' '等待前项'
+                        continue
+                    }
+                    if ($job.cores -gt 0 -and $reservedCpu + $job.cores -gt $cpu) {
+                        Set-JobProp $job 'waitReason' '等待核数'
+                        continue
+                    }
                     if ($job.heapMB -gt 0) {
                         $capacity = Get-MemoryPool $occupied $pool
-                        if ($job.heapMB -gt $pool -or $reservedHeap + $job.heapMB -gt $capacity) { continue }
+                        if ($job.heapMB -gt $pool -or $reservedHeap + $job.heapMB -gt $capacity) {
+                            Set-JobProp $job 'waitReason' '等待内存'
+                            continue
+                        }
                         Set-JobProp $job 'memoryPoolMB' $capacity
                     }
+                    if ($job.waitReason) { $job.waitReason = '' }
                     Start-OneJob $job $q
                     if ($job.status -eq 'running') {
                         $occupied += $job
@@ -3365,6 +3424,10 @@ function Publish-JobBatch($TerminalSession = $null) {
         $queue = @(Get-Queue)
         Initialize-HandoffStates $queue
         $active = @($queue | Where-Object { $_.status -in @('pending','running') })
+        if ($cpuMode -eq 'initial-auto') {
+            $assigned = @(Get-InitialCpuAssignments $initialGroups $Cores $plans.Count $active)
+            for ($i = 0; $i -lt $plans.Count; $i++) { Set-JobProp $plans[$i] 'cpuGroup' $assigned[$i] }
+        }
         $reserved = @{}
         foreach ($existing in $queue) { $reserved[[string]$existing.jobDir] = $true }
         foreach ($existing in $active) {

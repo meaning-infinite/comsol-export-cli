@@ -134,13 +134,16 @@ try {
     $null=Get-RecentEta $job 'solve' 4 100 $clock.AddSeconds(1200) $clock
     $null=Get-RecentEta $job 'solve' 5 100 $clock.AddSeconds(1210) $clock
     $seconds=Get-RecentEta $job 'solve' 6 100 $clock.AddSeconds(1220) $clock
-    Assert ($seconds -eq 940) 'three recent distinct observations prefer the local rate'
+    Assert ([math]::Abs($seconds - 94 * (0.75 * 1220 / 6 + 0.25 * 10)) -lt 0.01) 'assembly bursts cannot replace the entire measured solve rate'
     $eigenJob = [pscustomobject]@{jobDir=$jobDir; phase='solve'; mode='solve'; solveKind='eigen'; started=$clock.ToString('o')}
     [IO.File]::WriteAllText((Join-Path $jobDir 'solve.log'),'Current progress: 4 % - active')
     $script:SolveKinds=@{}
     $eigenInfo=Get-ProgressInfo $eigenJob
-    Assert (-not $eigenInfo.StageOnly -and $eigenInfo.Pct -eq 4 -and $eigenInfo.NoEta -and
-        $eigenInfo.Eta -lt 0 -and (Format-TimeLine $eigenInfo) -eq '剩余时间不可估') 'eigen uses native cumulative percentage without an ETA'
+    Assert (-not $eigenInfo.StageOnly -and $eigenInfo.Pct -eq 4 -and $eigenInfo.RoughEta -and
+        $eigenInfo.Eta -gt 0 -and (Format-TimeLine $eigenInfo) -like '*粗估*') 'eigen reports a labelled estimate from the native cumulative percentage'
+    [IO.File]::WriteAllLines((Join-Path $jobDir 'solve.log'),@('Iter Nconv','1 35'))
+    $eigenInfo=Get-ProgressInfo $eigenJob
+    Assert ($eigenInfo.Pct -lt 0 -and $eigenInfo.Eta -lt 0) 'eigen never infers a percentage or ETA from Nconv'
     & {
         function Get-JobDisplay($job) { return $job.info }
         $a = [pscustomobject]@{status='running';info=@{Pct=42;PhaseNo=1;PhaseAll=2}}
