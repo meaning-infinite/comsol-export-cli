@@ -87,6 +87,12 @@ try {
     Assert ($ui.Next(0).Kind -eq 'Check') 'manual check is the default action'
     $ui.Notify('')
     Press W; Press Spacebar
+    $archive = $ui.Next(0)
+    Assert ($archive.Kind -eq 'Toggle' -and $archive.Mode -eq 4 -and (Frame) -match '自动归档已求解完成的模型 +关') 'archive defaults to off'
+    $ui.SetUpdates($false,$true,$true,'未检测','','',$false,$false,$false,$true)
+    $ui.Notify('')
+    Assert ((Frame) -match '自动归档已求解完成的模型 +开') 'archive preference is visible'
+    Press W; Press Spacebar
     $route = $ui.Next(0)
     Assert ($route.Kind -eq 'Toggle' -and $route.Mode -eq 3 -and (Frame) -match 'GitHub 直连') 'mirror preference occupies a separate settings row'
     $ui.SetUpdates($false,$true,$true,'未检测','','',$false,$false,$true)
@@ -145,6 +151,20 @@ try {
     Assert ((Frame) -match '本窗口暂无作业' -and (Frame) -match 'U 撤销') 'last removal shows an empty list with undo'
     Press U
     Assert ((Frame) -match '本轮结果') 'undo works on the empty page'
+    $killed = [ComsolCli.UiJob]@{Name='已停止';Dir='stop';Status='killed';Stage='已终止';SourceName='旧模型.mph'}
+    $ui.SetJobs(@($killed))
+    Assert ((Frame) -match 'Del +移除' -and (Frame) -match 'R +归档') 'killed job offers dismissal and source archive'
+    Press Delete
+    $ui.SetJobs(@($killed))
+    Assert ((Frame) -match '本窗口暂无作业' -and $null -eq $ui.Next(0)) 'killed job stays dismissed across queue refresh'
+    Press U
+    Assert ((Frame) -match '已终止 +已停止') 'undo brings the killed job back'
+    Press R
+    $ui.SetJobs(@($finish))
+    Press Y
+    $archive = $ui.Next(0)
+    Assert ($archive.Kind -eq 'Archive' -and $archive.JobDir -eq 'stop') 'archive confirmation retains its original job'
+    $ui.Notify('')
     $failed = [ComsolCli.UiJob]@{Name='未完成';Dir='err';Status='failed';Stage='失败';Detail='模拟报错'}
     $ui.SetJobs(@($failed))
     Press Delete; Press K; Press Y

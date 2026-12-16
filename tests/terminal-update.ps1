@@ -72,13 +72,17 @@ try {
     Assert ($external.Dirs.SetEquals($second.Dirs)) 'an external version change can restore the previous view'
     $updates = New-TerminalUpdater
     Assert (-not $updates.Prefs.AutoInstall -and $updates.Prefs.CheckOffline -and $updates.Prefs.CheckOnline -and
-        -not $updates.Prefs.PreferMirror) 'default detection uses GitHub directly without automatic installation'
+        -not $updates.Prefs.PreferMirror -and -not $updates.Prefs.AutoArchive) 'automatic installation and archive are off by default'
+    $updates.Candidate = @{Version='9.0.0'}
+    Update-TerminalPreference $updates $ui 4
+    Assert ((New-TerminalUpdater).Prefs.AutoArchive -and -not $updates.PendingCheck -and
+        $updates.Candidate.Version -eq '9.0.0') 'archive preference persists without triggering or resetting update checks'
     Update-TerminalPreference $updates $ui 1
     Update-TerminalPreference $updates $ui 2
     Update-TerminalPreference $updates $ui 3
     Step-TerminalUpdate $updates $ui
     $updates = New-TerminalUpdater
-    Assert ($updates.Prefs.PreferMirror) 'mirror preference survives a restart'
+    Assert ($updates.Prefs.PreferMirror -and $updates.Prefs.AutoArchive) 'mirror and archive preferences survive a restart'
     Assert (-not $updates.Prefs.CheckOnline -and -not $updates.Prefs.CheckOffline -and -not $updates.Worker) 'preferences persist and both automatic checks can be disabled'
     & (Join-Path $ScriptDir 'pack.ps1')
     $zip = Get-ChildItem -LiteralPath (Join-Path $ScriptDir 'dist') -Filter '*.zip' | Select-Object -First 1

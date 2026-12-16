@@ -327,18 +327,16 @@ namespace ComsolCli
                     int cy=y+step/2;
                     Box(g,x,y+pad,w,step-2*pad,U(8),current?Focus:Card,current?0x38736f:0);
                     if(current) Symbol(g,"arrow",Mint,x+U(9),cy,U(16));
-                    Label(g,options[i],current?strong:body,Text,x+U(34),y,w/2,step);
-                    if(i<3) {
+                    Label(g,options[i],current?strong:body,Text,x+U(34),y,w-U(151),step);
+                    if(IsSwitch(i)) {
                         bool on=ui.switches[i];
                         int th=U(20), tw=U(38), d=th-2*U(3);
                         Box(g,end-tw,cy-th/2,tw,th,th/2,on?Mint:0x41536a);
                         g.FillEllipse(Brush(on?Green:Text),end-(on?th:tw)+U(3),cy-th/2+U(3),d,d);
                         Label(g,on?"开":"关",small,on?Mint:Soft,end-tw-U(42),y,U(30),step,StringAlignment.Far);
-                    } else if(i==4 && !ui.checking) Keycap(g,"Enter",end-U(60),cy,U(60),current);
+                    } else if(i==Check && !ui.checking) Keycap(g,"Enter",end-U(60),cy,U(60),current);
                     else {
-                        string value=i==3?(ui.switches[3]?"镜像优先":"GitHub 直连"):
-                            i==4?"检查中…":ui.installing?"更新中…":"v"+ui.updateVersion;
-                        Label(g,value,strong,i==5?Gold:Sky,end-w/2,y,w/2,step,StringAlignment.Far);
+                        Label(g,ui.SettingValue(i),strong,i==Install?Gold:Sky,end-w/2,y,w/2,step,StringAlignment.Far);
                     }
                 }
                 if(y/h<ui.height-2) Label(g,ui.updateMessage,small,ui.updateVersion.Length>0?Gold:Soft,x,y,w,h,StringAlignment.Far);
@@ -415,7 +413,7 @@ namespace ComsolCli
                             } else {
                                 string text=Sgr.Replace(lines[row],"").Trim();
                                 if(text.Length==0) continue;
-                                int color=row==rows-2? (ui.killDir!=null?Error:Gold):
+                                int color=row==rows-2? (ui.pendingConfirmation!=null && ui.pendingConfirmation.Kind=="Kill"?Error:Gold):
                                     page==0 && ui.confirmation.Length>0?Mint:Soft;
                                 Label(g,text,color==Soft?small:strong,color,x+U(8),y,w-U(12),h);
                             }

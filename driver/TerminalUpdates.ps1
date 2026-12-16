@@ -2,7 +2,7 @@
 # Background checks and installation share one worker. No installer is run on the input thread.
 function New-TerminalUpdater {
     $file = Join-Path $StateDir 'tui-settings.json'
-    $prefs = [ordered]@{ AutoInstall=$false; CheckOnline=$true; CheckOffline=$true; PreferMirror=$false }
+    $prefs = [ordered]@{ AutoInstall=$false; CheckOnline=$true; CheckOffline=$true; PreferMirror=$false; AutoArchive=$false }
     if ([IO.File]::Exists($file)) {
         try {
             $saved = [IO.File]::ReadAllText($file) | ConvertFrom-Json
@@ -19,7 +19,7 @@ function New-TerminalUpdater {
 function Show-TerminalUpdate($state, $ui) {
     $prefs = $state.Prefs
     $ui.SetUpdates($prefs.AutoInstall,$prefs.CheckOnline,$prefs.CheckOffline,$state.Repo,
-        [string]$state.Candidate.Version,$state.Message,($null -ne $state.Worker),$state.Install,$prefs.PreferMirror)
+        [string]$state.Candidate.Version,$state.Message,($null -ne $state.Worker),$state.Install,$prefs.PreferMirror,$prefs.AutoArchive)
 }
 
 function Start-TerminalUpdate($state, $ui, [switch]$Manual, [switch]$Install) {
@@ -56,7 +56,7 @@ function Start-TerminalUpdate($state, $ui, [switch]$Manual, [switch]$Install) {
 }
 
 function Update-TerminalPreference($state, $ui, [int]$index) {
-    $key = @('AutoInstall','CheckOnline','CheckOffline','PreferMirror')[$index]
+    $key = @('AutoInstall','CheckOnline','CheckOffline','PreferMirror','AutoArchive')[$index]
     $lock = Enter-StateWrite 'tui-settings.lock'
     try {
         $prefs = (New-TerminalUpdater).Prefs
@@ -64,11 +64,13 @@ function Update-TerminalPreference($state, $ui, [int]$index) {
         Write-TerminalJson $state.File $prefs
         $state.Prefs = $prefs
     } finally { $lock.Dispose() }
-    $state.PendingCheck = $true
-    $state.AutoTried = ''
-    $state.Candidate = $null
-    $state.Repo = '未检测'
-    $state.Message = ''
+    if ($key -ne 'AutoArchive') {
+        $state.PendingCheck = $true
+        $state.AutoTried = ''
+        $state.Candidate = $null
+        $state.Repo = '未检测'
+        $state.Message = ''
+    }
     Show-TerminalUpdate $state $ui
 }
 

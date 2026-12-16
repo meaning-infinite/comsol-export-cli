@@ -173,7 +173,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v2.2.1'
+$script:CliVersion = 'v2.3.0'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -885,6 +885,8 @@ function Resolve-ModelsFolder([string]$Models) {
     return $Models
 }
 
+. (Join-Path $ScriptDir 'driver\ModelArchive.ps1')
+
 function Get-ModelFiles {
     # 支持 .mph，以及指向 .mph 的快捷方式（.lnk / .link / .url）；
     # 快捷方式的显示名用链接自己的名字，实际路径用目标。
@@ -896,6 +898,7 @@ function Get-ModelFiles {
         if ($ext -eq '.mph') {
             [pscustomobject]@{
                 Name = $f.Name; FullName = $f.FullName
+                Entry = New-ModelEntry $f
                 BaseName = $f.BaseName; IsLink = $false; Missing = $false
             }
         }
@@ -906,6 +909,7 @@ function Get-ModelFiles {
             $base = $f.BaseName -replace '\s*-\s*快捷方式$', ''
             [pscustomobject]@{
                 Name = $f.Name; FullName = $target; BaseName = $base; IsLink = $true
+                Entry = New-ModelEntry $f
                 Missing = -not [IO.File]::Exists($target)
             }
         }
@@ -2532,7 +2536,7 @@ function Start-SolvePhase($job) {
     $job.status = 'running'
 }
 
-function Start-OneJob($job) {
+function Start-OneJob($job, $queue) {
     # 分派：需要求解且还没有解 -> 先 comsolbatch；否则直接进导出
     $hasSolvedMarker = Test-Path -LiteralPath (Join-Path $job.jobDir 'solved')
     $solvedPath = Get-JobSolvedPath $job
@@ -2544,13 +2548,17 @@ function Start-OneJob($job) {
         return
     }
     if ($job.mode -eq 'solve-only' -and $hasSolvedMarker) {
-        if ($hasSolvedFile) { $job.status = 'done' }
+        if ($hasSolvedFile) {
+            Invoke-AutoArchive $job $queue
+            $job.status = 'done'
+        }
         else { $job.status = 'failed'; Set-JobProp $job 'exitcode' 'solve-no-output' }
         return
     }
     if ($hasSolvedMarker -and $hasSolvedFile) {
         # 上一轮已经算完（例如导出阶段失败过）：直接重跑导出
         Move-SolvedBatchFiles $job -Historical
+        Invoke-AutoArchive $job $queue
         Set-JobPhase $job 'export'
         Start-ExportPhase $job
         return
@@ -3111,6 +3119,7 @@ function Invoke-Scheduler($submitted) {
                                     # 求解成功：写 solved 标记（驱动据此走 resume），接着起导出
                                     [System.IO.File]::WriteAllText((Join-Path $job.jobDir 'solved'), '', (New-Object System.Text.UTF8Encoding($false)))
                                     Move-SolvedBatchFiles $job
+                                    Invoke-AutoArchive $job $q
                                     if ($job.mode -eq 'solve-only') {
                                         $job.status = 'done'
                                         Set-JobProp $job 'duration' ([int]((Get-Date) - [datetime]$job.started).TotalSeconds)
@@ -3172,7 +3181,7 @@ function Invoke-Scheduler($submitted) {
                         if ($job.heapMB -gt $pool -or $reservedHeap + $job.heapMB -gt $capacity) { continue }
                         Set-JobProp $job 'memoryPoolMB' $capacity
                     }
-                    Start-OneJob $job
+                    Start-OneJob $job $q
                     if ($job.status -eq 'running') {
                         $occupied += $job
                         $reservedCpu += $job.cores
@@ -3380,6 +3389,11 @@ function Publish-JobBatch($TerminalSession = $null) {
         $cpuOrder = 0
         $jobs = @(foreach ($plan in $plans) {
             $m = $plan.model
+            # Another window may have archived an entry since this list was loaded.
+            if (-not [IO.File]::Exists($m.FullName) -or -not [IO.File]::Exists($m.Entry.Path)) {
+                throw ('找不到模型，请刷新列表 ' + $m.Name)
+            }
+            $sourceEntry = if ([IO.Path]::GetDirectoryName($m.Entry.Path) -eq $Models.TrimEnd('\','/')) { $m.Entry }
             $n = $plan.outName
             $resultDir = Get-UnusedJobPath $outDir $plan.modelName '' $reserved -ReuseEmpty
             $jobDir = Join-Path $resultDir 'log'
@@ -3432,6 +3446,7 @@ function Publish-JobBatch($TerminalSession = $null) {
             [pscustomobject]@{
                 id = $n; model = $m.FullName; displayName = $plan.modelName; recipe = $recipeLabel; comsolBatch = $comsolBatch; driverDir = $driverDir
                 pid = 0; jobDir = $jobDir; outDir = $outDir; resultDir = $resultDir; solvedFile = $solvedFile
+                sourceEntry = $sourceEntry
                 cores = $Cores; heapMB = $heapMB; requestedCpuGroup = $plan.cpuGroup
                 cpuMode = $cpuMode; cpuBatchId = $cpuBatchId; cpuOrder = $cpuOrder
                 tui = [bool]$TuiRequest; pinnedDriver = $(if ($TuiRequest) { $pinnedDriver })

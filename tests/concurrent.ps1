@@ -183,6 +183,8 @@ class Worker {
     $limit = [datetime]::UtcNow.AddSeconds(20)
     while (-not [IO.File]::Exists($exitFile) -and [datetime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 80 }
     if ([IO.File]::ReadAllText($exitFile) -ne '17') { throw 'Native failure was lost after closing the controller' }
+    $settings = Join-Path $local 'comsol-export/state/tui-settings.json'
+    [IO.File]::WriteAllText($settings,'{"AutoArchive":true}')
     $resumeD = Start-Controller ('-ComsolPath "' + $batch + '" -Resume')
     $controllers += $resumeD
     Wait-ExitCode $resumeD 3
@@ -222,7 +224,15 @@ class Worker {
             -not [IO.File]::Exists((Join-Path $j.resultDir 'EXPORT_MANIFEST.md'))) { throw 'Default export limits or handoff incorrect' }
     }
     Write-Output 'PASS two default solve/export workers overlap, keep plain names and inherit CPU/heap defaults'
-    $g = Start-Controller ($common + '7')
+    foreach ($id in 'A','B','C','D') {
+        if (-not [IO.File]::Exists((Join-Path $models "$id.mph"))) { throw "Moved a failed or historical input $id" }
+    }
+    foreach ($j in $je,$jf) {
+        if ([IO.File]::Exists($j.model) -or -not [IO.File]::Exists((Join-Path $models ("archive/"+$j.id+".mph"))) -or
+            -not [IO.File]::Exists($j.solvedFile)) { throw 'Missing source archive or solution after export' }
+    }
+    Write-Output 'PASS only successful new solves archive the input and keep the solved file'
+    $g = Start-Controller ($common + '5')
     $controllers += $g
     $jg = Wait-State 'G' 'running' $g
     [IO.File]::WriteAllText((Join-Path $jg.jobDir 'TEMP_finish_solve'),'ok')
@@ -262,7 +272,9 @@ class Worker {
     [IO.File]::Move($java,$java+'.disabled')
     $statsFile = Join-Path $local 'comsol-export/state/stats.json'
     $before = [IO.File]::ReadAllText($statsFile)
-    $only = Start-Controller ('-ComsolPath "'+$batch+'" -Models "..\models" -Mode solve-only -ModelIndex 8') -Direct
+    if (-not [IO.File]::Exists((Join-Path $models 'archive/G.mph')) -or
+        @(Get-ChildItem -LiteralPath $legacyModels -Filter '*.mph').Count -ne 2) { throw 'Wrong archive boundary for failed export or export-only' }
+    $only = Start-Controller ('-ComsolPath "'+$batch+'" -Models "..\models" -Mode solve-only -ModelIndex 5') -Direct
     $controllers += $only
     $jh = Wait-State 'H' 'running' $only
     $only.Proc.Kill(); $only.Proc.WaitForExit()
@@ -271,6 +283,8 @@ class Worker {
     $controllers += $again
     Wait-ExitCode $again 0
     $jh = Read-Jobs | Where-Object id -eq 'H'
+    if ($jh.archivedSource -ne (Join-Path $models 'archive\H.mph') -or [IO.File]::Exists($jh.model) -or
+        -not [IO.File]::Exists($jh.archivedSource)) { throw 'Resume missed the source archive' }
     if ($jh.status -ne 'done' -or $jh.mode -ne 'solve-only' -or -not [IO.File]::Exists($jh.solvedFile) -or
         [IO.File]::ReadAllText((Join-Path $jh.jobDir 'TEMP_solve_count')) -ne '1' -or
         [IO.File]::ReadAllText((Join-Path $jh.jobDir 'launch-solve.txt')) -match '\s-study\s' -or
@@ -300,7 +314,9 @@ try {
     if (-not $child.WaitForExit(40000) -or $child.ExitCode -ne 0) { throw 'Background controller failed or timed out' }
     $rows = (Get-TerminalSnapshot $tracked).Rows
     $ui.SetJobs($rows)
-    if ($rows.Count -ne 1 -or -not $tracked.Contains($rows[0].Dir) -or $rows[0].Stage -ne '求解完成' -or $rows[0].Detail -ne 'solved/I.mph') { throw 'Missing solve-only handoff' }
+    Sync-TerminalArchive $ui $catalog
+    if ($rows.Count -ne 1 -or -not $tracked.Contains($rows[0].Dir) -or $rows[0].Stage -ne '求解完成' -or
+        $rows[0].Detail -notlike '*archive/I.mph*solved/I.mph' -or $catalog.Source.Name -contains 'I.mph') { throw 'Missing solve-only handoff or stale catalog' }
     $child.Dispose()
     $java = Join-Path $Root 'installation/java/win64/jre/bin/java.exe'
     [IO.File]::Move($java+'.disabled',$java)

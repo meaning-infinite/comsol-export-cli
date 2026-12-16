@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.2.1" src="https://img.shields.io/badge/version-v2.2.1-70DCC5?style=flat-square"></a>
+  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.3.0" src="https://img.shields.io/badge/version-v2.3.0-70DCC5?style=flat-square"></a>
   <img alt="Windows PowerShell 5.1" src="https://img.shields.io/badge/Windows-PowerShell%205.1-87B7FA?style=flat-square">
   <img alt="COMSOL 6.1–6.4" src="https://img.shields.io/badge/COMSOL-6.1%E2%80%936.4-F2BE70?style=flat-square">
 </p>
@@ -38,7 +38,9 @@
 | 想做什么 | 怎么操作 |
 | --- | --- |
 | 切换页面 | `N` 返回新建，`P` 查看进度，`H` 查看历史 |
-| 整理已完成的作业 | `Del` 从进度页移除，`U` 撤销。保留结果文件 |
+| 移除已完成、已终止的作业 | 进度页按 `Del` 移除，`U` 撤销。保留历史、模型和结果 |
+| 归档源模型 | 在新建页选择模型（可多选），或在进度页选择已结束的作业。按 `R` 再按 `Y`，移至 `models/archive/` |
+| 求解后自动归档 | 按 `F2` 开启「自动归档已求解完成的模型」。默认关闭。快捷方式只移动链接，解文件仍在 `models/solved/` |
 | 关窗口，稍后再看 | `Q` 退出，后台继续计算。重开后自动接回未完成作业 |
 | 检查更新 | `F2` → 立即检查。优先用 `dist/` 里的离线更新包，联网默认直连 GitHub，可切换为镜像优先 |
 

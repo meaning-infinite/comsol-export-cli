@@ -3,13 +3,36 @@
 . (Join-Path $PSScriptRoot 'TerminalUpdates.ps1')
 # Console input and rendering run independently. Only this thread touches the queue.
 function Get-TerminalCatalog([string]$folder) {
+    $archive = Join-Path $folder 'archive'
+    if ([IO.Directory]::Exists($folder)) {
+        try { [void][IO.Directory]::CreateDirectory($archive) }
+        catch { Write-Verbose $_.Exception.Message }
+    }
+    $stamp = [IO.Directory]::GetLastWriteTimeUtc($archive)
     $raw = @(if ([IO.Directory]::Exists($folder)) { Get-ModelFiles $folder })
     $path = Join-Path $folder 'solved'
     $solved = @(if ([IO.Directory]::Exists($path)) { Get-ModelFiles $path })
     $issue = if (-not $raw.Count -and -not $solved.Count) { '放入模型后按 F5  ' + $folder } else { '' }
     try { $recipes = @(Get-Recipes -NamesOnly) }
     catch { $recipes = @(); $issue = $_.Exception.Message }
-    [pscustomobject]@{ Source=$raw; Solved=$solved; Recipes=$recipes; Issue=$issue }
+    [pscustomobject]@{ Source=$raw; Solved=$solved; Recipes=$recipes; Issue=$issue; Archive=$archive; ArchiveTime=$stamp }
+}
+
+# A controller can finish while the user is selecting the next batch. Keep the
+# original ordering and recipe choices. Only F5 does a complete re-scan.
+function Sync-TerminalArchive($ui, $catalog, [switch]$Force) {
+    $stamp = [IO.Directory]::GetLastWriteTimeUtc($catalog.Archive)
+    if (-not $Force -and $stamp -eq $catalog.ArchiveTime) { return }
+    $removed = [Collections.Generic.List[int]]::new()
+    $kept = @(for ($i = 0; $i -lt $catalog.Source.Count; $i++) {
+        $item = $catalog.Source[$i]
+        if ([IO.File]::Exists($item.Entry.Path)) { $item } else { $removed.Add($i) }
+    })
+    if ($removed.Count) {
+        if (-not $ui.RemoveSources($removed.ToArray())) { return }
+        $catalog.Source = $kept
+    }
+    $catalog.ArchiveTime = $stamp
 }
 
 function Set-TerminalCatalog($ui, $catalog) {
@@ -59,6 +82,18 @@ function ConvertTo-TerminalRow($job) {
             $row.Detail = (@($job.solveError,$job.cpuPlacementError,$job.exitcode) | Where-Object { $_ }) -join '  '
         }
         default { $row.Stage = '已终止' }
+    }
+    if ($job.status -in @('done','killed','failed') -and $job.sourceEntry) {
+        $row.SourceName = [IO.Path]::GetFileName($job.sourceEntry.Path)
+        $note = ''
+        if ($job.archivedSource) {
+            $row.SourceName = ''
+            $note = '已归档 archive/' + [IO.Path]::GetFileName($job.archivedSource)
+        } elseif ($job.archiveError) { $note = '未归档 ' + $job.archiveError }
+        if ($note) {
+            if ($job.status -eq 'failed') { $row.Detail = ($row.Detail + '  ' + $note).Trim() }
+            else { $row.Detail = ($note + '  ' + $row.Detail).Trim() }
+        }
     }
     $row
 }
@@ -186,6 +221,7 @@ function Start-Terminal {
         } catch { $ui.Notify($_.Exception.Message) }
         $last = $null
         $poll = [datetime]::MinValue
+        $archivePoll = [datetime]::MinValue
         $watching = $false
         while ($true) {
             $request = $ui.Next(150)
@@ -197,6 +233,13 @@ function Start-Terminal {
                         'Refresh' {
                             $catalog = Get-TerminalCatalog $Models
                             Set-TerminalCatalog $ui $catalog
+                        }
+                        'Archive' {
+                            $guard = Open-QueueGuard
+                            try { $message = Invoke-TerminalArchive $request $catalog $session $Models 3>$null }
+                            finally { $guard.Dispose() }
+                            $ui.Notify($message)
+                            Sync-TerminalArchive $ui $catalog -Force
                         }
                         'Submit' {
                             $guard = Open-QueueGuard
@@ -230,6 +273,10 @@ function Start-Terminal {
             try { Step-TerminalUpdate $updates $ui }
             catch { $ui.Notify($_.Exception.Message) }
             if ($updates.Restart) { break }
+            if ([datetime]::UtcNow -ge $archivePoll) {
+                $archivePoll = [datetime]::UtcNow.AddSeconds(1)
+                try { Sync-TerminalArchive $ui $catalog } catch { Write-Verbose $_.Exception.Message }
+            }
             if (-not $ui.Watching -or -not $session.Dirs.Count) { $watching = $false; continue }
             if ($watching -and $last -and [datetime]::UtcNow -lt $poll) { continue }
             $poll = [datetime]::UtcNow.AddSeconds(1)

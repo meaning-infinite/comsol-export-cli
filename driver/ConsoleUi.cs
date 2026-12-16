@@ -18,6 +18,9 @@ namespace ComsolCli
     {
         public string Dir, Name, Status, Stage, Detail, When;
         public bool Export;
+        public string SourceName;
+        public bool CanDismiss { get { return Status == "done" || Status == "killed"; } }
+        public bool CanArchive { get { return !String.IsNullOrEmpty(SourceName) && (CanDismiss || Status == "failed"); } }
         public int Group = -1, Pct = -1;
         public double Elapsed = -1, Eta = -1;
         public DateTime At;
@@ -96,6 +99,23 @@ namespace ComsolCli
             foreach (string s in Numbers.TrimEnd(',').Split(',')) marks.Add(int.Parse(s) - 1);
             Numbers = "";
         }
+        // Removing a file must not transfer its selection to the next model.
+        public ChoiceList Without(HashSet<int> removed, int offset) {
+            var kept = new List<string>();
+            var selected = new List<int>();
+            int cursor = 0;
+            for (int i = 0; i < Items.Length; ++i) {
+                if (i == Index) cursor = kept.Count;
+                if (removed.Contains(i - offset)) continue;
+                if (marks.Contains(i)) selected.Add(kept.Count);
+                kept.Add(Items[i]);
+            }
+            var list = new ChoiceList(kept.ToArray());
+            list.Index = Math.Max(0, Math.Min(cursor, kept.Count - 1));
+            list.currentSelected = currentSelected && !removed.Contains(Index - offset);
+            list.marks.UnionWith(selected);
+            return list;
+        }
     }
 
     public sealed partial class Terminal : IDisposable
@@ -142,18 +162,22 @@ namespace ComsolCli
         int cpuStart, cpuFirst, cpuLast, cpuWidth, cpuAuto, cpuAutoWidth;
         bool monitor, busy, ready, submitted, invalidNumber, dirty = true, blocks = true;
         string windowHint = "";
-        string notice = "", confirmation = "", killDir, killName;
+        string notice = "", confirmation = "", prompt = "";
+        UiCommand pendingConfirmation;
         string tick = "✓", pointer = "›", rule = "━", ellipsis = "…";
-        readonly bool[] switches = new bool[4];
-        static readonly string[] options = { "自动更新", "自动检测在线更新", "自动检测离线更新", "下载线路", "立即检查", "安装并重启" };
+        const int Route = 3, AutoArchive = 4, Check = 5, Install = 6;
+        readonly bool[] switches = new bool[Check];
+        static readonly string[] options = { "自动更新", "自动检测在线更新", "自动检测离线更新", "下载线路",
+            "自动归档已求解完成的模型", "立即检查", "安装并重启" };
         bool settings, checking, installing, history;
         string repository = "未检测", updateVersion = "", updateMessage = "";
         int setting, settingY, settingStep, badgeX, badgeY, record, recordY, recordCount;
         UiJob[] records = new UiJob[0];
         public void SetUpdates(bool auto, bool online, bool offline, string repo, string available,
-                               string message, bool working, bool updating, bool mirror = false) {
+                               string message, bool working, bool updating, bool mirror = false, bool autoArchive = false) {
             lock (sync) {
-                switches[0] = auto; switches[1] = online; switches[2] = offline; switches[3] = mirror;
+                switches[0] = auto; switches[1] = online; switches[2] = offline; switches[Route] = mirror;
+                switches[AutoArchive] = autoArchive;
                 repository = repo ?? "";
                 updateVersion = available ?? "";
                 updateMessage = message ?? "";
@@ -165,12 +189,19 @@ namespace ComsolCli
         }
         public bool ReserveInstall() {
             lock (sync) {
-                if (busy || installing || killDir != null) return false;
+                if (busy || installing || pendingConfirmation != null) return false;
                 installing = dirty = true;
                 return true;
             }
         }
         int SettingCount { get { return updateVersion.Length != 0 ? options.Length : options.Length - 1; } }
+        static bool IsSwitch(int i) { return i < Check && i != Route; }
+        string SettingValue(int i) {
+            if (i == Route) return switches[i] ? "镜像优先" : "GitHub 直连";
+            if (i == Check) return checking && !installing ? "检查中…" : "Enter";
+            if (i == Install) return installing ? "更新中…" : "v" + updateVersion;
+            return switches[i] ? "开" : "关";
+        }
         public string SelectedDir { get { lock (sync) return submittedDir ?? (job < jobs.Length ? jobs[job].Dir : ""); } }
         public string[] Dismissed() { lock (sync) return new List<string>(dismissed).ToArray(); }
         public void SetHistory(UiJob[] rows) {
@@ -192,7 +223,7 @@ namespace ComsolCli
         void SettingAction() {
             if (busy || installing) return;
             if (setting < switches.Length) Send(new UiCommand { Kind = "Toggle", Mode = setting });
-            else if (!checking && setting == switches.Length + 1 && updateVersion.Length != 0) Send(new UiCommand { Kind = "Install" });
+            else if (!checking && setting == Install && updateVersion.Length != 0) Send(new UiCommand { Kind = "Install" });
             else if (!checking) Send(new UiCommand { Kind = "Check" });
         }
         void ToggleHistory() {
@@ -225,6 +256,17 @@ namespace ComsolCli
             int selected = Array.FindIndex(jobs, j => j.Dir == dir);
             job = selected >= 0 ? selected : Math.Max(0, Math.Min(job, jobs.Length - 1));
             if (monitor) dirty = true;
+        }
+        public bool RemoveSources(int[] indices) {
+            lock (sync) {
+                // A queued command or an unfinished number refers to the old indices.
+                if (busy || pendingConfirmation != null || models.Numbers.Length > 0 || exports.Numbers.Length > 0) return false;
+                var removed = new HashSet<int>(indices);
+                exports = exports.Without(removed, exports.Items.Length - models.Items.Length);
+                models = models.Without(removed, 0);
+                dirty = true;
+                return true;
+            }
         }
         public void SetJobs(UiJob[] next) {
             lock (sync) {
@@ -298,9 +340,9 @@ namespace ComsolCli
         public void Key(ConsoleKey key, char ch, bool shift, bool ctrl) {
             lock (sync) {
                 dirty = true;
-                if (killDir != null) {
-                    if (key == ConsoleKey.Y) Send(new UiCommand { Kind = "Kill", JobDir = killDir });
-                    killDir = null;
+                if (pendingConfirmation != null) {
+                    if (key == ConsoleKey.Y) Send(pendingConfirmation);
+                    pendingConfirmation = null;
                     return;
                 }
                 if (!busy) notice = confirmation = "";
@@ -345,13 +387,17 @@ namespace ComsolCli
                     if (key == ConsoleKey.Home) job = 0;
                     if (key == ConsoleKey.End) job = jobs.Length - 1;
                     if (busy || installing) return;
-                    if (key == ConsoleKey.Delete && jobs[job].Status == "done") {
+                    if (key == ConsoleKey.Delete && jobs[job].CanDismiss) {
                         undoDir = jobs[job].Dir;
                         dismissed.Add(undoDir);
                         SelectJob(null);
                         notice = "已从本页移除   U 撤销";
                     } else if (key == ConsoleKey.K && jobs[job].Status == "running") {
-                        killDir = jobs[job].Dir; killName = jobs[job].Name;
+                        pendingConfirmation = new UiCommand { Kind = "Kill", JobDir = jobs[job].Dir };
+                        prompt = " Y 确认终止 / 其他键取消   " + jobs[job].Name;
+                    } else if (key == ConsoleKey.R && jobs[job].CanArchive) {
+                        pendingConfirmation = new UiCommand { Kind = "Archive", JobDir = jobs[job].Dir };
+                        prompt = " Y 归档源文件 / 其他键取消   " + jobs[job].SourceName;
                     }
                     return;
                 }
@@ -394,6 +440,17 @@ namespace ComsolCli
                     return;
                 }
                 var list = Current;
+                if (pane == 0 && key == ConsoleKey.R) {
+                    list.CommitNumbers();
+                    int[] ids = list.Selected();
+                    if (ids.Length == 0) { notice = "请先选择要归档的模型"; return; }
+                    int offset = mode == 2 ? exports.Items.Length - models.Items.Length : 0;
+                    if (ids[0] < offset) { notice = "仅归档源模型，请取消选择 solved/ 中的文件"; return; }
+                    for (int i = 0; i < ids.Length; ++i) ids[i] -= offset;
+                    pendingConfirmation = new UiCommand { Kind = "Archive", Models = ids };
+                    prompt = " Y 归档 " + ids.Length + " 项 / 其他键取消   " + models.Items[ids[0]];
+                    return;
+                }
                 if (step != 0) list.Move(step);
                 else if (pg != 0) list.Page(pg * rows);
                 else if (key == ConsoleKey.Home || key == ConsoleKey.End) list.Page(key == ConsoleKey.Home ? -list.Items.Length : list.Items.Length);
@@ -740,14 +797,11 @@ namespace ComsolCli
             lines.Add(Section(true, "设置", status, inner));
             if (h >= 15) lines.Add("");
             settingY = lines.Count;
-            settingStep = h >= 21 ? 2 : 1;
+            settingStep = settingY + 2 * SettingCount <= h - 2 ? 2 : 1;
             for (int i = 0; i < SettingCount; i++) {
-                string value = i < 3 ? (switches[i] ? "开" : "关") :
-                    i == 3 ? (switches[3] ? "镜像优先" : "GitHub 直连") :
-                    i == 4 ? (checking && !installing ? "检查中…" : "Enter") :
-                    installing ? "更新中…" : updateVersion.Length != 0 ? "v" + updateVersion : "--";
+                string value = SettingValue(i);
                 string bg = i == setting ? CursorBg : Surface;
-                string color = i < 3 ? (switches[i] ? Teal : Quiet) : i == 5 && updateVersion.Length != 0 ? Amber : Blue;
+                string color = IsSwitch(i) ? (switches[i] ? Teal : Quiet) : i == Install ? Amber : Blue;
                 lines.Add(Paint(Teal, bg, true) + (i == setting ? " " + pointer + " " : "   ") +
                     Paint(Ink, bg, i == setting) + Fit(options[i], inner - Width(value) - 5) +
                     Paint(color, bg, true) + value + "  ");
@@ -769,6 +823,16 @@ namespace ComsolCli
             for (int i = first; i < Math.Min(records.Length, first + recordCount); i++)
                 lines.Add(Record(records[i], i == record, true));
             lines.Add(Muted + Name("   " + records[record].Detail, inner));
+        }
+        string ProgressHints() {
+            if (jobs.Length == 0) return Hints("H","历史","N","新建","Q","退出");
+            var keys = new List<string>();
+            UiJob row = jobs[job];
+            if (row.CanDismiss) keys.AddRange(new[] { "Del","移除" });
+            if (row.CanArchive) keys.AddRange(new[] { "R","归档" });
+            if (row.Status == "running") keys.AddRange(new[] { "K","终止" });
+            keys.AddRange(new[] { "H","历史","W/S","移动","Q","退出","PgUp/Dn","翻页" });
+            return Hints(keys.ToArray());
         }
         string Hints(params string[] pairs) {
             string badge = installing ? " 更新中… " : updateVersion.Length != 0 ? " F2 更新 v" + updateVersion + " " : " F2 设置 ";
@@ -806,23 +870,18 @@ namespace ComsolCli
                 else if (monitor) Progress(lines, h);
                 else EditPage(lines, h);
                 while (lines.Count < h - 2) lines.Add("");
-                bool padBottom = h >= 17 && killDir == null && notice.Length == 0;
-                if (killDir != null) lines.Add(Red + Fit(" Y 确认终止 / 其他键取消   " + killName, inner));
+                bool padBottom = h >= 17 && pendingConfirmation == null && notice.Length == 0;
+                if (pendingConfirmation != null) lines.Add((pendingConfirmation.Kind == "Kill" ? Red : Gold) + Fit(prompt, inner));
                 else if (notice.Length != 0) lines.Add(Gold + Fit(" " + notice, inner));
                 else if (!padBottom) lines.Add("");
                 badgeY = lines.Count;
                 if (settings) lines.Add(Hints("Esc","返回","Enter","选择","Tab","移动","Q","退出"));
                 else if (history) lines.Add(Hints("H","返回","W/S","移动","PgUp/Dn","翻页","Q","退出"));
-                else if (monitor) {
-                    if (jobs.Length == 0) lines.Add(Hints("H","历史","N","新建","Q","退出"));
-                    else if (jobs[job].Status == "done")
-                        lines.Add(Hints("Del","移除","H","历史","W/S","移动","Q","退出","PgUp/Dn","翻页"));
-                    else if (jobs[job].Status == "running")
-                        lines.Add(Hints("K","终止","H","历史","W/S","移动","Q","退出","PgUp/Dn","翻页"));
-                    else lines.Add(Hints("H","历史","W/S","移动","Q","退出","PgUp/Dn","翻页"));
-                } else {
+                else if (monitor) lines.Add(ProgressHints());
+                else {
                     string stay = inner >= 65 ? "连续新建" : "连建";
                     if (pane == 2) lines.Add(Hints("Enter","提交","Ctrl+Enter",stay,"Tab","切区","W/S","选组","Shift+Tab","返回","Q","退出"));
+                    else if (pane == 0 && models.Items.Length > 0) lines.Add(Hints("Enter","提交","Ctrl+Enter",stay,"R","归档","Tab","切区","空格","多选","W/S","移动","A","全选","F5","刷新","Q","退出"));
                     else lines.Add(Hints("Enter","提交","Ctrl+Enter",stay,"Tab","切区","空格","多选","W/S","移动","A","全选","F5","刷新","Q","退出"));
                 }
                 if (padBottom) lines.Add("");
@@ -902,7 +961,7 @@ namespace ComsolCli
         }
         void Mouse(Input e) {
             lock (sync) {
-                if (busy || installing || !ready || killDir != null || invalidNumber || width < 42 || height < 12) return;
+                if (busy || installing || !ready || pendingConfirmation != null || invalidNumber || width < 42 || height < 12) return;
                 int x = e.MouseX - inset, y = e.MouseY;
                 if (x < 0 || x >= inner) return;
                 bool wheel = (e.Control & 4) != 0;
