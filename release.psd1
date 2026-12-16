@@ -16,5 +16,5 @@
         'docs/COMSOL-API.md','recipes/README.md','recipes/99_求解器历史记录导出.psd1','recipes/01_波长域通用大表.psd1',
         'recipes/02_特征频率通用大表.psd1','recipes/80_20261119_候选共振细扫_共振场图导出.psd1',
         'recipes/example_模块.psd1','recipes/example_多模块全导出.psd1','assets/banner.png','assets/screenshot.jpg','assets/progress-compact.png',
-        'assets/comsol-tui.ico','assets/terminal-create.png','assets/terminal-progress.png','assets/terminal-settings.png')
+        'assets/comsol-tui.ico','assets/terminal-create.png','assets/terminal-progress.png','assets/terminal-archive.png','assets/terminal-settings.png')
 }

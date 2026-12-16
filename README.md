@@ -5,14 +5,15 @@
 </p>
 
 <p align="center">
-  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.3.0" src="https://img.shields.io/badge/version-v2.3.0-70DCC5?style=flat-square"></a>
+  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.4.0" src="https://img.shields.io/badge/version-v2.4.0-70DCC5?style=flat-square"></a>
   <img alt="Windows PowerShell 5.1" src="https://img.shields.io/badge/Windows-PowerShell%205.1-87B7FA?style=flat-square">
   <img alt="COMSOL 6.1–6.4" src="https://img.shields.io/badge/COMSOL-6.1%E2%80%936.4-F2BE70?style=flat-square">
 </p>
 
 <p align="center">
   <a href="https://github.com/meaning-infinite/comsol-export-cli/archive/refs/heads/master.zip"><strong>下载 ZIP</strong></a>　·　
-  <a href="assets/terminal-create.png">新建作业</a>　·　
+  <a href="assets/terminal-create.png">工作区</a>　·　
+  <a href="assets/terminal-archive.png">模型归档</a>　·　
   <a href="assets/terminal-settings.png">更新设置</a>　·　
   <a href="recipes/README.md">配方指南</a>　·　
   <a href="docs/API.md">命令行参考</a>
@@ -27,7 +28,7 @@
 1. 解压下载的 ZIP。在工具文件夹的同级目录新建 `models/`，把 `.mph` 模型放进去。
 2. 双击工具文件夹里的 **`run.bat`**。按 `M` 切换「求解并导出」「仅求解」「仅导出」。
 3. 用 `↑` `↓` 或 `W` `S` 移动，空格多选。按 `Tab` 切换模型、配方和 CPU 组。仅求解会跳过配方。
-4. 在任意分区按 **`Enter`** 提交并查看进度。要接着建下一批，按 **`Ctrl+Enter`** 提交并留在新建页。
+4. 在任意分区按 **`Enter`** 提交并查看进度。要接着建下一批，按 **`Ctrl+Enter`** 提交并留在工作区。
 
 提交成功后，已选模型会清空，配方和 CPU 组保留。
 
@@ -37,9 +38,11 @@
 
 | 想做什么 | 怎么操作 |
 | --- | --- |
-| 切换页面 | `N` 返回新建，`P` 查看进度，`H` 查看历史 |
+| 切换页面 | `N` 工作区，`P` 作业进度，`G` 模型归档。进度页按 `H` 查看历史 |
+| 查看作业数量 | 进度页按提交时间从新到旧排列。右侧显示累计提交数，底栏「历史」显示已结束作业数 |
 | 移除已完成、已终止的作业 | 进度页按 `Del` 移除，`U` 撤销。保留历史、模型和结果 |
-| 归档源模型 | 在新建页选择模型（可多选），或在进度页选择已结束的作业。按 `R` 再按 `Y`，移至 `models/archive/` |
+| 归档源模型 | 在工作区选择模型（可多选），或在进度页选择已结束的作业。按 `R` 再按 `Y`，移至 `models/archive/` |
+| 恢复到工作区 | 按 `G`，选择归档模型，按 `Enter` 再按 `Y`。同名文件自动加编号 |
 | 求解后自动归档 | 按 `F2` 开启「自动归档已求解完成的模型」。默认关闭。快捷方式只移动链接，解文件仍在 `models/solved/` |
 | 关窗口，稍后再看 | `Q` 退出，后台继续计算。重开后自动接回未完成作业 |
 | 检查更新 | `F2` → 立即检查。优先用 `dist/` 里的离线更新包，联网默认直连 GitHub，可切换为镜像优先 |

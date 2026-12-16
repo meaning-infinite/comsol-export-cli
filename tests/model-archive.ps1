@@ -30,6 +30,16 @@ function Archive {
     Sync-TerminalArchive $ui $catalog -Force
     $note
 }
+function Restore-Selection {
+    Press Enter; Press Y
+    $request = $ui.Next(100)
+    if ($request.Kind -ne 'Restore') { throw 'Expected a restore request' }
+    $note = Invoke-TerminalArchive $request $catalog $session $Models
+    Show-TerminalArchive $ui $catalog
+    $ui.Notify($note)
+    Sync-TerminalArchive $ui $catalog -Force
+    $note
+}
 try {
     [void][IO.Directory]::CreateDirectory($StateDir)
     [void][IO.Directory]::CreateDirectory((Join-Path $Models 'solved'))
@@ -108,6 +118,43 @@ try {
     Invoke-AutoArchive $job @($job,$other)
     Assert ($other.archivedSource -eq $job.archivedSource -and [IO.File]::Exists($job.archivedSource) -and
         -not $job.archiveError -and [IO.File]::ReadAllText($solved) -eq 'solution') 'shared jobs track the same archived source and retain the solution'
+
+    [IO.File]::WriteAllText((Join-Path $Models 'C.mph'),'replacement')
+    [IO.File]::WriteAllText((Join-Path $Models 'Z.mph'),'keep-selected')
+    Sync-TerminalArchive $ui $catalog -Force
+    Press End; Press Spacebar
+    Press G
+    Assert ($ui.Next(0).Kind -eq 'ListArchive') 'archive tab requests its own catalog'
+    Show-TerminalArchive $ui $catalog
+    Assert ($catalog.Archived.Count -eq 5 -and $catalog.Archived.Name -contains 'B.link') 'archive lists real file names and named shortcuts'
+    Press A; Press Enter; Press Escape
+    Assert (-not $ui.Next(0) -and [IO.File]::Exists($saved.archivedSource)) 'cancel restore without moving files'
+    $note = Restore-Selection
+    $updated = @(Get-Queue)[0]
+    Assert ($note -match '恢复 5 项' -and $catalog.Archived.Count -eq 0 -and $catalog.Source.Count -eq 7 -and
+        [IO.File]::ReadAllText((Join-Path $Models 'C.mph')) -eq 'replacement' -and
+        [IO.File]::ReadAllText((Join-Path $Models 'C (2).mph')) -eq 'C.mph') 'multi-restore protects same-name workspace files'
+    Assert (-not $updated.archivedSource -and $updated.sourceEntry.Path -eq (Join-Path $Models 'C (2).mph') -and
+        $updated.model -eq (Join-Path $Models 'C.mph') -and $updated.status -eq 'killed') 'restore updates the archive action but keeps original job metadata'
+    Assert ([IO.File]::ReadAllText((Join-Path $Models 'B.link')) -eq $external -and [IO.File]::ReadAllText($external) -eq 'target' -and
+        [IO.File]::ReadAllText($solved) -eq 'solution') 'restore leaves external shortcut targets and solved outputs alone'
+    Press N; Press Enter
+    $submit = $ui.Next(0)
+    Assert ($submit.Kind -eq 'Submit' -and $submit.Models.Count -eq 1 -and $catalog.Source[$submit.Models[0]].Name -eq 'Z.mph' -and
+        $submit.Recipes[0] -eq 1) 'restored models appear immediately without changing the workspace selection'
+    $ui.Notify('')
+    [IO.File]::WriteAllText((Join-Path $archive 'changed.mph'),'before')
+    Press G
+    $null = $ui.Next(0)
+    Show-TerminalArchive $ui $catalog
+    [IO.File]::AppendAllText((Join-Path $archive 'changed.mph'),'after')
+    Assert ((Restore-Selection) -match '已更改' -and -not [IO.File]::Exists((Join-Path $Models 'changed.mph'))) 'stale archive selection cannot restore a replacement'
+    Press Spacebar
+    [IO.File]::WriteAllText((Join-Path $archive 'another.mph'),'from another window')
+    $catalog.ArchiveTime = [datetime]::MinValue
+    Sync-TerminalArchive $ui $catalog
+    Assert ($catalog.Archived.Count -eq 2 -and (Restore-Selection) -match 'changed.mph' -and
+        [IO.File]::Exists((Join-Path $archive 'another.mph'))) 'background additions do not redirect a marked restore'
 } finally {
     if ($ui) { $ui.Dispose() }
     $path = [IO.Path]::GetFullPath($Root)

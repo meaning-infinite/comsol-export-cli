@@ -99,21 +99,23 @@ namespace ComsolCli
             foreach (string s in Numbers.TrimEnd(',').Split(',')) marks.Add(int.Parse(s) - 1);
             Numbers = "";
         }
-        // Removing a file must not transfer its selection to the next model.
-        public ChoiceList Without(HashSet<int> removed, int offset) {
-            var kept = new List<string>();
-            var selected = new List<int>();
-            int cursor = 0;
-            for (int i = 0; i < Items.Length; ++i) {
-                if (i == Index) cursor = kept.Count;
-                if (removed.Contains(i - offset)) continue;
-                if (marks.Contains(i)) selected.Add(kept.Count);
-                kept.Add(Items[i]);
+        // The export picker also has a fixed prefix of solved models.
+        public ChoiceList Remap(string[] source, int[] previous, int prefix) {
+            var names = new string[prefix + source.Length];
+            Array.Copy(Items, names, prefix);
+            Array.Copy(source, 0, names, prefix, source.Length);
+            var list = new ChoiceList(names);
+            // If the current file disappeared, place the cursor on its next neighbour.
+            // Do not implicitly select that neighbour.
+            list.Index = Items.Length == 0 ? 0 : Math.Max(0, names.Length - 1);
+            list.currentSelected = false;
+            for (int i = 0; i < names.Length; ++i) {
+                if (i >= prefix && previous[i-prefix] < 0) continue;
+                int old = i < prefix ? i : prefix + previous[i-prefix];
+                if (old >= Index) list.Index = Math.Min(list.Index, i);
+                if (old == Index) list.currentSelected = currentSelected;
+                if (marks.Contains(old)) list.marks.Add(i);
             }
-            var list = new ChoiceList(kept.ToArray());
-            list.Index = Math.Max(0, Math.Min(cursor, kept.Count - 1));
-            list.currentSelected = currentSelected && !removed.Contains(Index - offset);
-            list.marks.UnionWith(selected);
             return list;
         }
     }
@@ -151,8 +153,8 @@ namespace ComsolCli
         readonly List<int> jobHits = new List<int>();
         UiJob[] snapshot = new UiJob[0], jobs = new UiJob[0];
         string submittedDir, undoDir;
-        int firstJob;
-        ChoiceList models, exports, recipes;
+        int firstJob, totalSubmitted = -1, totalEnded = -1;
+        ChoiceList models, exports, recipes, archived = new ChoiceList(null);
         ChoiceList Models { get { return mode == 2 ? exports : models; } }
         ChoiceList Current { get { return pane == 1 ? recipes : Models; } }
         int mode, pane, cpu, job, rows = 6, cards = 1, cpuPageSize = 1;
@@ -160,7 +162,11 @@ namespace ComsolCli
         int inset, inner, navX, navY, navWidth, navHeight, navGap;
         int modeY, panelY, itemsY, leftWidth, cpuY, jobY;
         int cpuStart, cpuFirst, cpuLast, cpuWidth, cpuAuto, cpuAutoWidth;
-        bool monitor, busy, ready, submitted, invalidNumber, dirty = true, blocks = true;
+        enum View { Workspace, Progress, Archive }
+        View view;
+        bool monitor { get { return view == View.Progress; } }
+        bool inArchive { get { return view == View.Archive; } }
+        bool busy, ready, submitted, invalidNumber, dirty = true, blocks = true;
         string windowHint = "";
         string notice = "", confirmation = "", prompt = "";
         UiCommand pendingConfirmation;
@@ -257,30 +263,58 @@ namespace ComsolCli
             job = selected >= 0 ? selected : Math.Max(0, Math.Min(job, jobs.Length - 1));
             if (monitor) dirty = true;
         }
-        public bool RemoveSources(int[] indices) {
+        public bool UpdateSources(string[] source, int[] previous) {
             lock (sync) {
                 // A queued command or an unfinished number refers to the old indices.
                 if (busy || pendingConfirmation != null || models.Numbers.Length > 0 || exports.Numbers.Length > 0) return false;
-                var removed = new HashSet<int>(indices);
-                exports = exports.Without(removed, exports.Items.Length - models.Items.Length);
-                models = models.Without(removed, 0);
+                exports = exports.Remap(source, previous, exports.Items.Length - models.Items.Length);
+                models = models.Remap(source, previous, 0);
                 dirty = true;
                 return true;
             }
         }
-        public void SetJobs(UiJob[] next) {
+        public void SetArchive(string[] entries) {
+            lock (sync) {
+                archived = new ChoiceList(entries);
+                Notify("");
+            }
+        }
+        public bool ViewingArchive { get { lock (sync) return inArchive; } }
+        public bool UpdateArchive(string[] entries, int[] previous) {
+            lock (sync) {
+                if (busy || pendingConfirmation != null || archived.Numbers.Length > 0) return false;
+                archived = archived.Remap(entries, previous, 0);
+                dirty = true;
+                return true;
+            }
+        }
+        public void SetJobs(UiJob[] next, int total = -1, int ended = -1) {
             lock (sync) {
                 string dir = submittedDir ?? (job < jobs.Length ? jobs[job].Dir : null);
                 // The polling thread reuses the array and replaces live rows on each tick.
                 snapshot = next == null ? new UiJob[0] : (UiJob[])next.Clone();
+                totalSubmitted = total < 0 ? snapshot.Length : total;
+                totalEnded = ended;
                 SelectJob(dir);
                 submittedDir = null;
             }
         }
-        void Page(bool progress) {
+        void Page(View target) {
+            if (target == View.Archive && (busy || installing || !ready)) return;
             if (!busy) notice = confirmation = "";
             settings = history = false;
-            monitor = progress;
+            if (view != target) {
+                if (view == View.Workspace) {
+                    if (invalidNumber) Current.ClearSelection();
+                    else Current.CommitNumbers();
+                }
+                invalidNumber = false;
+            }
+            view = target;
+            if (inArchive) {
+                archived = new ChoiceList(null);
+                Send(new UiCommand { Kind = "ListArchive" });
+            }
             dirty = true;
         }
         public void SetSample(CpuGroup[] next) { lock (sync) { sample = next; dirty = true; } }
@@ -302,7 +336,7 @@ namespace ComsolCli
                 submitted = true;
                 submittedDir = firstDir;
                 pane = 0;
-                Page(!stayOnCreate);
+                Page(stayOnCreate ? View.Workspace : View.Progress);
                 if (stayOnCreate) confirmation = "已提交 " + count + " 个作业    P 查看进度";
             }
         }
@@ -350,8 +384,9 @@ namespace ComsolCli
                     if (!busy && !installing) commands.Add(new UiCommand { Kind = "Quit" });
                     return;
                 }
-                if (key == ConsoleKey.P) { Page(true); return; }
-                if (key == ConsoleKey.N) { Page(false); return; }
+                if (key == ConsoleKey.P) { Page(View.Progress); return; }
+                if (key == ConsoleKey.N) { Page(View.Workspace); return; }
+                if (key == ConsoleKey.G) { Page(View.Archive); return; }
                 if (key == ConsoleKey.F2 || (settings && key == ConsoleKey.Escape)) { ToggleSettings(); return; }
                 int step = key == ConsoleKey.UpArrow || key == ConsoleKey.LeftArrow || key == ConsoleKey.W ? -1 :
                     key == ConsoleKey.DownArrow || key == ConsoleKey.RightArrow || key == ConsoleKey.S ? 1 : 0;
@@ -364,7 +399,7 @@ namespace ComsolCli
                 }
                 if (monitor) {
                     if (key == ConsoleKey.H || (history && key == ConsoleKey.Escape)) { ToggleHistory(); return; }
-                    if (key == ConsoleKey.Escape) { Page(false); return; }
+                    if (key == ConsoleKey.Escape) { Page(View.Workspace); return; }
                     if (history) {
                         if (key == ConsoleKey.Tab) step = shift ? -1 : 1;
                         if (step != 0) record = Wrap(record + step, records.Length);
@@ -402,21 +437,33 @@ namespace ComsolCli
                     return;
                 }
                 if (!ready || busy || installing) return;
+                var list = inArchive ? archived : Current;
                 if (invalidNumber) {
                     if (key != ConsoleKey.Backspace && key != ConsoleKey.Escape) {
                         notice = "编号越界，按退格修正或 Esc 清除";
                         return;
                     }
                     invalidNumber = false;
-                    if (key == ConsoleKey.Escape) Current.Numbers = "";
+                    if (key == ConsoleKey.Escape) list.Numbers = "";
                     return;
                 }
                 if (key == ConsoleKey.Escape) {
-                    if (Current.Numbers.Length != 0) Current.Numbers = "";
+                    if (list.Numbers.Length != 0) list.Numbers = "";
+                    else if (inArchive) Page(View.Workspace);
                     else if (pane > 0) SwitchPane(-1);
                     return;
                 }
-                if (key == ConsoleKey.F5) { Send(new UiCommand { Kind = "Refresh" }); return; }
+                if (key == ConsoleKey.F5) { Send(new UiCommand { Kind = inArchive ? "ListArchive" : "Refresh" }); return; }
+                if (inArchive) {
+                    if (key == ConsoleKey.Enter || key == ConsoleKey.R) {
+                        list.CommitNumbers();
+                        int[] ids = list.Selected();
+                        if (ids.Length == 0) { notice = "请选择要恢复的模型"; return; }
+                        pendingConfirmation = new UiCommand { Kind = "Restore", Models = ids };
+                        prompt = " Y 恢复 " + ids.Length + " 项到工作区 / 其他键取消   " + list.Items[ids[0]];
+                    } else ListKey(list, key, ch, step, pg);
+                    return;
+                }
                 if (key == ConsoleKey.M) {
                     Current.CommitNumbers();
                     mode = Wrap(mode + (shift ? -1 : 1), 3);
@@ -439,7 +486,6 @@ namespace ComsolCli
                     if (key == ConsoleKey.End) cpu = layout.Length;
                     return;
                 }
-                var list = Current;
                 if (pane == 0 && key == ConsoleKey.R) {
                     list.CommitNumbers();
                     int[] ids = list.Selected();
@@ -451,15 +497,18 @@ namespace ComsolCli
                     prompt = " Y 归档 " + ids.Length + " 项 / 其他键取消   " + models.Items[ids[0]];
                     return;
                 }
-                if (step != 0) list.Move(step);
-                else if (pg != 0) list.Page(pg * rows);
-                else if (key == ConsoleKey.Home || key == ConsoleKey.End) list.Page(key == ConsoleKey.Home ? -list.Items.Length : list.Items.Length);
-                else if (key == ConsoleKey.Spacebar) { list.CommitNumbers(); list.Toggle(); }
-                else if (key == ConsoleKey.A) { list.Numbers = ""; list.All(); }
-                else if (!list.Type(key == ConsoleKey.Backspace ? '\b' : ch)) {
-                    invalidNumber = true;
-                    notice = "编号越界，按退格修正或 Esc 清除";
-                }
+                ListKey(list, key, ch, step, pg);
+            }
+        }
+        void ListKey(ChoiceList list, ConsoleKey key, char ch, int step, int pg) {
+            if (step != 0) list.Move(step);
+            else if (pg != 0) list.Page(pg * rows);
+            else if (key == ConsoleKey.Home || key == ConsoleKey.End) list.Page(key == ConsoleKey.Home ? -list.Items.Length : list.Items.Length);
+            else if (key == ConsoleKey.Spacebar) { list.CommitNumbers(); list.Toggle(); }
+            else if (key == ConsoleKey.A) { list.Numbers = ""; list.All(); }
+            else if (!list.Type(key == ConsoleKey.Backspace ? '\b' : ch)) {
+                invalidNumber = true;
+                notice = "编号越界，按退格修正或 Esc 清除";
             }
         }
 
@@ -528,26 +577,36 @@ namespace ComsolCli
         }
 
         // The console and desktop use the same geometry for tab labels and pointer hits.
-        string TabLabel(bool progress) {
-            bool current = !settings && monitor == progress;
-            string label = navWidth >= 14 ? (progress ? "作业进度" : "新建作业") : (progress ? "进度" : "新建");
-            int padding = (navWidth - Width(label) - 3) / 2;
+        static readonly string[] PageKeys = { "N", "P", "G" };
+        string TabName(View tab) {
+            if (tab == View.Workspace) return "工作区";
+            if (tab == View.Progress) return navWidth >= 14 ? "作业进度" : "进度";
+            return navWidth >= 14 ? "模型归档" : "归档";
+        }
+        string TabLabel(View tab) {
+            bool current = !settings && view == tab;
+            string label = TabName(tab);
+            int gap = navWidth >= 9 ? 2 : 1;
+            int spare = navWidth - Width(label) - 1 - gap;
+            int padding = spare / 2;
             string bg = current ? HeaderBg : Canvas;
-            return Paint(current ? Blue : Quiet,bg,true) + Spaces(padding) + (progress ? "P" : "N") +
-                Paint(current ? Ink : Quiet,bg,true) + "  " + label + Spaces(navWidth - padding - Width(label) - 3);
+            return Paint(current ? Blue : Quiet,bg,true) + Spaces(padding) + PageKeys[(int)tab] +
+                Paint(current ? Ink : Quiet,bg,true) + Spaces(gap) + label + Spaces(spare - padding);
         }
         void Header(List<string> lines, int h) {
             int reserve = inner >= 84 ? 22 : inner >= 66 ? 17 : Product.Length;
-            int room = inner - reserve - version.Length;
-            navGap = room >= 35 ? 1 : 0;
-            navWidth = Math.Min(18, (room - navGap - 2) / 2);
-            int span = 2 * navWidth + navGap;
+            string right = inner - reserve - version.Length >= 26 ? version : "";
+            int room = inner - reserve - right.Length;
+            navGap = room >= 31 ? 1 : 0;
+            navWidth = Math.Min(18, (room - 2 * navGap - 2) / 3);
+            int span = 3 * navWidth + 2 * navGap;
             navX = Math.Max(reserve+1, (inner-span)/2);
             navY = lines.Count;
             navHeight = h >= 17 ? 3 : 1;
             if (navHeight == 3) lines.Add("");
-            lines.Add(Accent + Product + Base + Spaces(navX-Product.Length) + TabLabel(false) +
-                Base + Spaces(navGap) + TabLabel(true) + Muted + Spaces(inner-navX-span-version.Length) + version);
+            lines.Add(Accent + Product + Base + Spaces(navX-Product.Length) + TabLabel(View.Workspace) +
+                Base + Spaces(navGap) + TabLabel(View.Progress) + Base + Spaces(navGap) + TabLabel(View.Archive) +
+                Muted + Spaces(inner-navX-span-right.Length) + right);
             if (navHeight == 3) lines.Add("");
             if (h >= 15) lines.Add("");
         }
@@ -640,6 +699,16 @@ namespace ComsolCli
             }
             lines.Add(line);
         }
+        void ArchivePage(List<string> lines, int h) {
+            panelY = lines.Count;
+            itemsY = panelY + 1;
+            rows = h - itemsY - 3;
+            archived.Scroll(rows);
+            for (int i = -1; i < rows; ++i)
+                lines.Add(PaneLine(archived, true, "归档模型", inner, i));
+            string path = archived.Items.Length == 0 ? "archive/" : "archive/" + archived.Items[archived.Index];
+            lines.Add(Muted + Name("  " + path, inner));
+        }
         void EditPage(List<string> lines, int h) {
             modeY = lines.Count;
             string tabs = Muted + " M ";
@@ -699,7 +768,8 @@ namespace ComsolCli
             string tail = j.Elapsed < 0 ? "" : Duration(j.Elapsed) + " ";
             if (j.Status == "pending" && j.Group >= 0) tail = "  G" + j.Group + "  " + Usage(j.Group) + " ";
             string stage = " " + j.Stage + "  ";
-            if (archived && inner >= 60 && !string.IsNullOrEmpty(j.When)) tail = "  " + j.When + "   " + tail;
+            if (inner >= (archived ? 60 : 78) && !string.IsNullOrEmpty(j.When))
+                tail = "  " + j.When + "  " + tail.PadLeft(10);
             return Paint(Teal, bg, true) + (here ? " " + pointer : "  ") +
                 Paint(StatusColor(j), bg, true) + stage + Paint(Ink, bg) +
                 Name(j.Name, inner - 2 - Width(stage) - tail.Length) + Paint(Quiet, bg) + tail;
@@ -709,6 +779,7 @@ namespace ComsolCli
             string mark = here ? " " + pointer : "  ";
             string stage = " " + j.Stage + "  ";
             string group = j.Group < 0 ? "" : "  G" + j.Group + "  " + Usage(j.Group) + " ";
+            if (inner >= 78 && !string.IsNullOrEmpty(j.When)) group = "  " + j.When + "  " + group.PadLeft(10);
             string bg = here ? CursorBg : Surface;
             lines.Add(Paint(Teal, bg, true) + mark + Paint(color, bg, true) + stage +
                 Paint(Ink, bg, here) + Name(j.Name, inner - 2 - Width(stage) - group.Length) + Paint(Quiet, bg) + group);
@@ -742,13 +813,7 @@ namespace ComsolCli
         void Progress(List<string> lines, int h) {
             CpuRows(lines);
             if (h >= 18) lines.Add("");
-            jobY = lines.Count;
             jobHits.Clear();
-            summaryY = -1;
-            if (jobs.Length == 0) {
-                lines.Add(Muted + (submittedDir != null ? "  读取进度…" : "  本窗口暂无作业"));
-                return;
-            }
             int running = 0, pending = 0, done = 0, failed = 0, stopped = 0;
             foreach (UiJob row in jobs) {
                 switch (row.Status) {
@@ -762,11 +827,17 @@ namespace ComsolCli
             string title = "运行 " + running + "   排队 " + pending + "   完成 " + done;
             if (failed > 0) title += "   失败 " + failed;
             if (stopped > 0) title += "   终止 " + stopped;
-            string index = "  " + (job + 1) + "/" + jobs.Length;
+            string index = jobs.Length == 0 ? "" : (job + 1) + "/" + jobs.Length;
+            string cumulative = "累计提交 " + (totalSubmitted < 0 ? "…" : totalSubmitted.ToString()) + " 项";
+            if (jobs.Length == 0) title = submittedDir != null ? "读取进度…" : "本窗口暂无作业";
+            if (Width(title) + Width(cumulative) + index.Length + 6 <= inner)
+                index = cumulative + (index.Length == 0 ? "" : "    " + index);
+            else lines.Add(Muted + cumulative);
             summaryY = lines.Count;
             summaryTitle = title;
-            summaryIndex = index.Trim();
-            lines.Add(Accent + Fit(title, inner - index.Length) + Muted + index);
+            summaryIndex = index;
+            lines.Add(Accent + Fit(title, inner - Width(index)) + Muted + index);
+            if (jobs.Length == 0) return;
             int gap = h >= 19 ? 1 : 0;
             if (gap != 0) lines.Add("");
             jobY = lines.Count;
@@ -825,13 +896,14 @@ namespace ComsolCli
             lines.Add(Muted + Name("   " + records[record].Detail, inner));
         }
         string ProgressHints() {
-            if (jobs.Length == 0) return Hints("H","历史","N","新建","Q","退出");
+            string past = totalEnded < 0 ? "历史" : "历史 " + totalEnded;
+            if (jobs.Length == 0) return Hints("H",past,"N","工作区","Q","退出");
             var keys = new List<string>();
             UiJob row = jobs[job];
             if (row.CanDismiss) keys.AddRange(new[] { "Del","移除" });
             if (row.CanArchive) keys.AddRange(new[] { "R","归档" });
             if (row.Status == "running") keys.AddRange(new[] { "K","终止" });
-            keys.AddRange(new[] { "H","历史","W/S","移动","Q","退出","PgUp/Dn","翻页" });
+            keys.AddRange(new[] { "H",past,"W/S","移动","Q","退出","PgUp/Dn","翻页" });
             return Hints(keys.ToArray());
         }
         string Hints(params string[] pairs) {
@@ -868,6 +940,7 @@ namespace ComsolCli
                 if (settings) Settings(lines, h);
                 else if (history) History(lines, h);
                 else if (monitor) Progress(lines, h);
+                else if (inArchive) ArchivePage(lines, h);
                 else EditPage(lines, h);
                 while (lines.Count < h - 2) lines.Add("");
                 bool padBottom = h >= 17 && pendingConfirmation == null && notice.Length == 0;
@@ -878,8 +951,9 @@ namespace ComsolCli
                 if (settings) lines.Add(Hints("Esc","返回","Enter","选择","Tab","移动","Q","退出"));
                 else if (history) lines.Add(Hints("H","返回","W/S","移动","PgUp/Dn","翻页","Q","退出"));
                 else if (monitor) lines.Add(ProgressHints());
+                else if (inArchive) lines.Add(Hints("Enter","恢复到工作区","空格","多选","A","全选","F5","刷新","W/S","移动","Esc","返回","Q","退出"));
                 else {
-                    string stay = inner >= 65 ? "连续新建" : "连建";
+                    string stay = inner >= 65 ? "连续提交" : "留页";
                     if (pane == 2) lines.Add(Hints("Enter","提交","Ctrl+Enter",stay,"Tab","切区","W/S","选组","Shift+Tab","返回","Q","退出"));
                     else if (pane == 0 && models.Items.Length > 0) lines.Add(Hints("Enter","提交","Ctrl+Enter",stay,"R","归档","Tab","切区","空格","多选","W/S","移动","A","全选","F5","刷新","Q","退出"));
                     else lines.Add(Hints("Enter","提交","Ctrl+Enter",stay,"Tab","切区","空格","多选","W/S","移动","A","全选","F5","刷新","Q","退出"));
@@ -967,9 +1041,9 @@ namespace ComsolCli
                 bool wheel = (e.Control & 4) != 0;
                 if (!wheel && (e.Control != 0 || (e.Repeat & 1) == 0)) return;
                 if (!wheel && y >= navY && y < navY + navHeight) {
-                    int tab = x - navX;
-                    if (tab >= 0 && tab < navWidth) Page(false);
-                    if (tab >= navWidth + navGap && tab < 2 * navWidth + navGap) Page(true);
+                    int pos = x - navX, stride = navWidth + navGap;
+                    if (pos >= 0 && pos / stride < PageKeys.Length && pos % stride < navWidth)
+                        Page((View)(pos / stride));
                     return;
                 }
                 if (!wheel && y == badgeY && x >= badgeX) { ToggleSettings(); return; }
@@ -994,6 +1068,16 @@ namespace ComsolCli
                     return;
                 }
                 confirmation = "";
+                if (inArchive) {
+                    if (y >= itemsY && y < itemsY + rows) {
+                        archived.CommitNumbers();
+                        int idx = archived.Top + y - itemsY;
+                        if (wheel) archived.Move(e.Wheel > 0 ? -1 : 1);
+                        else if (idx < archived.Items.Length) { archived.Index = idx; archived.Toggle(); }
+                        dirty = true;
+                    }
+                    return;
+                }
                 Current.CommitNumbers();
                 if (y >= panelY && y < itemsY + rows) {
                     if (mode != 1 && x >= leftWidth && x < leftWidth + 2) return;

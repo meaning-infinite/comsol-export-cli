@@ -80,12 +80,41 @@ try {
         $change = $grid.PaintFrame($ui,$g,112,24,[ref]$previous)
         if ($change.Height -ne 2*$grid.CellHeight -or $change.Y -ne 19*$grid.CellHeight) { throw "CPU invalidation $change" }
         Write-Output 'PASS idle frame skips drawing and updated CPU sample repaints only two rows'
-        foreach ($keyName in 'P','F2','Escape','N') {
+        foreach ($keyName in 'P','F2','Escape','N','G') {
             $ui.Key($keyName,0,$false,$false)
+            if ($keyName -eq 'G') {
+                if ($ui.Next(0).Kind -ne 'ListArchive') { throw 'Missing archive request' }
+                $ui.SetArchive(@('first.mph','second.mph'))
+            }
             $change = $grid.PaintFrame($ui,$g,112,24,[ref]$previous)
             if ($change.Height -ne $bitmap.Height) { throw "Stale page after $keyName" }
         }
         Write-Output 'PASS page changes repaint the full navigation and body'
+        function Invoke-GridClick([int]$column,[int]$row) {
+            $type = $ui.GetType()
+            $inputEvent = [Activator]::CreateInstance($type.GetNestedType('Input','NonPublic'))
+            $inputEvent.Type = 2
+            $inputEvent.Repeat = 1
+            $inputEvent.MouseX = $column
+            $inputEvent.MouseY = $row
+            $type.GetMethod('Mouse',[Reflection.BindingFlags]'Instance,NonPublic').Invoke($ui,@($inputEvent))
+        }
+        Invoke-GridClick 37 1
+        if ($ui.ViewingArchive -or $ui.Watching) { throw 'Workspace tab missed' }
+        Invoke-GridClick 56 1
+        if (-not $ui.Watching) { throw 'Progress tab missed' }
+        Invoke-GridClick 75 1
+        if (-not $ui.ViewingArchive -or $ui.Next(0).Kind -ne 'ListArchive') { throw 'Archive tab missed' }
+        $ui.SetArchive(@('first.mph','second.mph'))
+        $null = $grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        Invoke-GridClick 18 6
+        $ui.Key('Enter',0,$false,$false)
+        $ui.Key('Y',0,$false,$false)
+        $cmd = $ui.Next(0)
+        if ($cmd.Kind -ne 'Restore' -or $cmd.Models.Count -ne 1 -or $cmd.Models[0] -ne 1) { throw 'Archive click picked the wrong file' }
+        $ui.SetArchive(@())
+        $ui.Key('N',0,$false,$false)
+        Write-Output 'PASS all three tab hit targets and archive row selection'
     } finally { $g.Dispose(); $bitmap.Dispose(); $grid.Dispose() }
     if ([Environment]::UserInteractive) {
         # Construct the real form without showing it or switching focus on the desktop.

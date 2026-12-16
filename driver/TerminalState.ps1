@@ -85,10 +85,20 @@ function Restore-TerminalSession($session, [string]$restart) {
     if ($explicit -and [IO.File]::Exists($path)) { [IO.File]::Delete($path) }
 }
 
+# Never reorder the persisted queue: the CLI also accepts its original item numbers.
+function Get-NewestTerminalJobs($jobs) {
+    $ranked = @(for ($i = 0; $i -lt $jobs.Count; $i++) {
+        $time = [datetimeoffset]::MinValue
+        [void][datetimeoffset]::TryParse([string]$jobs[$i].created,[ref]$time)
+        [pscustomobject]@{ Ticks=$time.UtcTicks; Position=$i; Job=$jobs[$i] }
+    })
+    # An older queue may omit timestamps. Ties use reverse submission order.
+    $ranked | Sort-Object -Property Ticks,Position -Descending | ForEach-Object { $_.Job }
+}
+
 function Get-TerminalHistory {
     $ended = @(Get-Queue | Where-Object { $_.status -in @('done','failed','killed') })
-    [array]::Reverse($ended)
-    foreach ($item in $ended) { ConvertTo-TerminalRow $item }
+    foreach ($item in Get-NewestTerminalJobs $ended) { ConvertTo-TerminalRow $item }
 }
 
 # A queued solve can enter export after an in-place application update.

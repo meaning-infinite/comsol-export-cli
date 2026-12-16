@@ -102,6 +102,11 @@ namespace ComsolCli
                             pen.Width=2.7f;
                             g.DrawLine(pen,3,16,3,10); g.DrawLine(pen,10,16,10,3); g.DrawLine(pen,17,16,17,7);
                             break;
+                        case "archive":
+                            g.DrawRectangle(pen,1,2,18,4);
+                            g.DrawLines(pen,new[]{new Point(3,6),new Point(3,17),new Point(17,17),new Point(17,6)});
+                            g.DrawLine(pen,8,10,12,10);
+                            break;
                         case "check":
                             pen.Width=2.5f;
                             g.DrawLines(pen,new[]{new Point(2,10),new Point(8,16),new Point(18,4)});
@@ -139,21 +144,21 @@ namespace ComsolCli
                 Box(g,x,cy-h/2,w,h,U(5),active ? 0x314e74 : 0x1d2939,active ? 0x486991 : 0x334358);
                 Label(g,text,text=="空格"?small:key,active ? 0xcce3ff : Text,x,cy-h/2,w,h,StringAlignment.Center);
             }
-            void Tab(Graphics g,Terminal ui,bool progress,int x,int cy,int h) {
-                bool current=!ui.settings && progress==ui.monitor;
+            void Tab(Graphics g,Terminal ui,View tab,int x,int cy,int h) {
+                bool current=!ui.settings && tab==ui.view;
                 int w=ui.navWidth*CellWidth;
                 if(current) Box(g,x,cy-h/2,w,h,U(9),0x274366,0x3e6088);
-                string name = ui.navWidth>=14 ? (progress?"作业进度":"新建作业") : (progress?"进度":"新建");
+                string name=ui.TabName(tab);
                 bool showIcon=ui.navWidth>=16 && h>=U(34);
                 bool showKey=ui.navWidth>=10 && h>=U(24);
                 int labelWidth=U(name.Length*18+4);
                 int start=x+(w-labelWidth-(showIcon?U(30):0)-(showKey?U(38):0))/2;
                 if(showIcon) {
-                    Symbol(g,progress?"progress":"new",current?Sky:Soft,start,cy,U(20));
+                    Symbol(g,tab==View.Archive?"archive":tab==View.Progress?"progress":"new",current?Sky:Soft,start,cy,U(20));
                     start+=U(30);
                 }
                 Label(g,name,nav,current?Text:Soft,start,cy-h/2,labelWidth,h,StringAlignment.Center);
-                if(showKey) Keycap(g,progress?"P":"N",start+labelWidth+U(12),cy,U(25),current);
+                if(showKey) Keycap(g,PageKeys[(int)tab],start+labelWidth+U(12),cy,U(25),current);
             }
             void Header(Graphics g,Terminal ui,int x,int y,int w,int h) {
                 int cy=y+h/2;
@@ -173,12 +178,12 @@ namespace ComsolCli
                 Label(g,"TUI",face,Sky,x+left,y,space-left,h);
                 int stride=(ui.navWidth+ui.navGap)*CellWidth;
                 int tabH=tall ? U(43) : h-U(4);
-                if(tall) Box(g,tx-U(4),cy-tabH/2-U(4),stride+ui.navWidth*CellWidth+U(8),tabH+U(8),U(13),Card,Edge);
-                Tab(g,ui,false,tx,cy,tabH);
-                Tab(g,ui,true,tx+stride,cy,tabH);
+                int end=tx+2*stride+ui.navWidth*CellWidth;
+                if(tall) Box(g,tx-U(4),cy-tabH/2-U(4),end-tx+U(8),tabH+U(8),U(13),Card,Edge);
+                for(int i=0;i<PageKeys.Length;i++) Tab(g,ui,(View)i,tx+i*stride,cy,tabH);
                 int right=(ui.inset+ui.inner)*CellWidth;
-                int end=tx+stride+ui.navWidth*CellWidth;
-                Label(g,ui.version,versionFont,Soft,end,y,right-end,h,StringAlignment.Far);
+                if(right-end >= (ui.version.Length+1)*CellWidth)
+                    Label(g,ui.version,versionFont,Soft,end,y,right-end,h,StringAlignment.Far);
                 if(tall) Line(g,Edge,ui.inset*CellWidth,y+h-1,w);
             }
 
@@ -197,21 +202,22 @@ namespace ComsolCli
                 if(x+w-xx>U(122)) Label(g,counts,small,Soft,xx,y,x+w-xx,h,StringAlignment.Far);
             }
             void Pane(Graphics g,Terminal ui,bool model,int x,int y,int w,int row) {
-                ChoiceList list=model?ui.Models:ui.recipes;
-                bool focus=ui.pane==(model?0:1);
+                ChoiceList list=ui.inArchive?ui.archived:model?ui.Models:ui.recipes;
+                bool focus=ui.inArchive || ui.pane==(model?0:1);
                 int count=list.Items.Length, h=CellHeight, cy=y+h/2;
                 if(row<0) {
                     int color=focus?Sky:Soft;
                     Box(g,x,y,w,h,U(8),focus?Active:Raised);
                     g.FillRectangle(Brush(focus?Active:Raised),x,cy,w,y+h-cy);
-                    Symbol(g,model?"model":"recipe",color,x+U(14),cy,U(18));
-                    Label(g,model?"模型":"配方",strong,focus?Text:Soft,x+U(41),y,U(40),h);
+                    Symbol(g,ui.inArchive?"archive":model?"model":"recipe",color,x+U(14),cy,U(18));
+                    Label(g,ui.inArchive?"归档模型":model?"模型":"配方",strong,focus?Text:Soft,x+U(41),y,U(76),h);
                     string range=(count==0?0:list.Index+1)+"/"+count;
                     int end=x+w-U(14), digits=U(range.Length*9+2);
                     Label(g,range,key,color,Math.Max(x+U(78),end-digits),y,Math.Min(digits,w-U(92)),h,StringAlignment.Far);
                     string note=list.Numbers;
                     if(note.Length==0 && (list.HasMarks || (count>0 && list.Count==0))) note="已选 "+list.Count;
-                    Label(g,note,small,color,x+U(90),y,end-digits-x-U(98),h);
+                    int noteX=x+U(ui.inArchive?126:90);
+                    Label(g,note,small,color,noteX,y,end-digits-noteX-U(8),h);
                     return;
                 }
                 if(row==ui.rows-1) {
@@ -295,7 +301,7 @@ namespace ComsolCli
                 Label(g,j.Stage,strong,color,left,y,stage,h);
                 string tail=running?"":j.Elapsed<0?"":Duration(j.Elapsed);
                 if((running || j.Status=="pending") && j.Group>=0) tail="G"+j.Group+"   "+ui.Usage(j.Group);
-                if(archive && ui.inner>=60 && !string.IsNullOrEmpty(j.When)) tail=j.When+"    "+tail;
+                if(ui.inner>=(archive?60:78) && !string.IsNullOrEmpty(j.When)) tail=j.When+"  "+tail.PadLeft(11);
                 int span=(int)Math.Ceiling(g.MeasureString(tail,mono,1000,format).Width)+U(4);
                 Label(g,tail,mono,Soft,end-span,y,span,h,StringAlignment.Far);
                 int space=end-left-stage-span-U(12);
@@ -365,7 +371,7 @@ namespace ComsolCli
             public Rectangle PaintFrame(Terminal ui,Graphics g,int cols,int rows,ref string[] previous) {
                 lock(ui.sync) {
                     string[] lines=ui.Frame(cols,rows);
-                    int page=cols<42 || rows<12 ? -1 : ui.settings?3:ui.history?2:ui.monitor?1:0;
+                    int page=cols<42 || rows<12 ? -1 : ui.settings?3:ui.history?2:ui.inArchive?4:ui.monitor?1:0;
                     bool full=previous==null || lines.Length!=previous.Length || page!=previousPage;
                     g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
                     g.SmoothingMode=SmoothingMode.AntiAlias;
@@ -398,6 +404,8 @@ namespace ComsolCli
                         else if(page==3 && row==ui.navHeight) Preferences(g,ui,x,(ui.settingY-1)*h);
                         else if((page==0 || page==1) && row==cpuTop) Cpu(g,ui,x,y,w);
                         else if(page==0 && row==ui.modeY) ModeBar(g,ui,x,y,w);
+                        else if(page==4 && row>=ui.panelY && row<ui.itemsY+ui.rows)
+                            Pane(g,ui,true,x,y,w,row-ui.itemsY);
                         else if(page==0 && row>=ui.panelY && row<ui.itemsY+ui.rows) {
                             int left=ui.leftWidth*CellWidth, start=left+2*CellWidth;
                             Pane(g,ui,true,x,y,left,row-ui.itemsY);
@@ -408,8 +416,9 @@ namespace ComsolCli
                             Job(g,ui,ui.records[idx],idx==ui.record,true,x,y,w,1);
                         else {
                             if((page==1 || page==2) && row==ui.summaryY) {
-                                Label(g,ui.summaryTitle,strong,Sky,x,y,w-U(85),h);
-                                Label(g,ui.summaryIndex,key,Soft,x,y,w,h,StringAlignment.Far);
+                                int right=Math.Max(U(65),Width(ui.summaryIndex)*CellWidth+U(12));
+                                Label(g,ui.summaryTitle,strong,Sky,x,y,w-right,h);
+                                Label(g,ui.summaryIndex,page==1?body:key,Soft,x,y,w,h,StringAlignment.Far);
                             } else {
                                 string text=Sgr.Replace(lines[row],"").Trim();
                                 if(text.Length==0) continue;

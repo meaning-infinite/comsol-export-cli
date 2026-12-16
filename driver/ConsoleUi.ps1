@@ -15,30 +15,58 @@ function Get-TerminalCatalog([string]$folder) {
     $issue = if (-not $raw.Count -and -not $solved.Count) { '放入模型后按 F5  ' + $folder } else { '' }
     try { $recipes = @(Get-Recipes -NamesOnly) }
     catch { $recipes = @(); $issue = $_.Exception.Message }
-    [pscustomobject]@{ Source=$raw; Solved=$solved; Recipes=$recipes; Issue=$issue; Archive=$archive; ArchiveTime=$stamp }
+    [pscustomobject]@{ Source=$raw; Solved=$solved; Recipes=$recipes; Issue=$issue; Archive=$archive; ArchiveTime=$stamp; Archived=@() }
 }
 
-# A controller can finish while the user is selecting the next batch. Keep the
-# original ordering and recipe choices. Only F5 does a complete re-scan.
+function Get-PreviousModelIndices($before, $after) {
+    $old = @{}
+    for ($i = 0; $i -lt $before.Count; $i++) { $old[$before[$i].Entry.Path] = $i }
+    foreach ($item in $after) {
+        $index = $old[$item.Entry.Path]
+        if ($null -ne $index -and $before[$index].Entry.Stamp -eq $item.Entry.Stamp) { $index }
+        else { -1 }
+    }
+}
+
+function Show-TerminalArchive($ui, $catalog, [switch]$Background) {
+    $items = @(if ([IO.Directory]::Exists($catalog.Archive)) {
+        if ([IO.File]::GetAttributes($catalog.Archive) -band [IO.FileAttributes]::ReparsePoint) {
+            throw '归档目录不能是文件系统链接'
+        }
+        Get-ModelFiles $catalog.Archive
+    })
+    $names = [string[]]@(foreach ($item in $items) {
+        if ($item.Missing) { '[失效] ' + $item.Name } else { $item.Name }
+    })
+    if ($Background) {
+        $indices = [int[]]@(Get-PreviousModelIndices $catalog.Archived $items)
+        if (-not $ui.UpdateArchive($names,$indices)) { return $false }
+    } else { $ui.SetArchive($names) }
+    $catalog.Archived = $items
+    if ($Background) { return $true }
+}
+
+function Get-TerminalSourceNames($source) {
+    foreach ($m in $source) {
+        if ($m.Missing) { '[失效] ' + $m.Name } else { [IO.Path]::GetFileName($m.FullName) }
+    }
+}
+
+# Keep workspace selections attached to unchanged entries when an archive or
+# restore changes the sorted list. Several shortcuts can share one target.
 function Sync-TerminalArchive($ui, $catalog, [switch]$Force) {
     $stamp = [IO.Directory]::GetLastWriteTimeUtc($catalog.Archive)
     if (-not $Force -and $stamp -eq $catalog.ArchiveTime) { return }
-    $removed = [Collections.Generic.List[int]]::new()
-    $kept = @(for ($i = 0; $i -lt $catalog.Source.Count; $i++) {
-        $item = $catalog.Source[$i]
-        if ([IO.File]::Exists($item.Entry.Path)) { $item } else { $removed.Add($i) }
-    })
-    if ($removed.Count) {
-        if (-not $ui.RemoveSources($removed.ToArray())) { return }
-        $catalog.Source = $kept
-    }
+    if (-not $Force -and $ui.ViewingArchive -and -not (Show-TerminalArchive $ui $catalog -Background)) { return }
+    $source = @(Get-ModelFiles ([IO.Path]::GetDirectoryName($catalog.Archive)))
+    $indices = @(Get-PreviousModelIndices $catalog.Source $source)
+    if (-not $ui.UpdateSources([string[]]@(Get-TerminalSourceNames $source),[int[]]$indices)) { return }
+    $catalog.Source = $source
     $catalog.ArchiveTime = $stamp
 }
 
 function Set-TerminalCatalog($ui, $catalog) {
-    $raw = @(foreach ($m in $catalog.Source) {
-        if ($m.Missing) { '[失效] ' + $m.Name } else { [IO.Path]::GetFileName($m.FullName) }
-    })
+    $raw = @(Get-TerminalSourceNames $catalog.Source)
     $solved = @(foreach ($m in $catalog.Solved) {
         if ($m.Missing) { '[失效] solved/' + $m.Name } else { 'solved/' + [IO.Path]::GetFileName($m.FullName) }
     })
@@ -103,16 +131,19 @@ function Get-TerminalSnapshot($tracked, $previous = $null) {
     if (-not $previous) {
         $rows = [Collections.Generic.List[ComsolCli.UiJob]]::new()
         $workers = @{}
-        if ($tracked.Count) {
-            foreach ($job in @(Get-Queue)) {
-                if (-not $tracked.Contains([string]$job.jobDir)) { continue }
-                if ($job.status -eq 'running') {
-                    $workers[$rows.Count] = $job
-                    $rows.Add($null)
-                } else { $rows.Add((ConvertTo-TerminalRow $job)) }
-            }
+        $queue = @(Get-Queue)
+        $ended = 0
+        $mine = @(foreach ($item in $queue) {
+            if ($item.status -in @('done','failed','killed')) { $ended++ }
+            if ($tracked.Contains([string]$item.jobDir)) { $item }
+        })
+        foreach ($job in Get-NewestTerminalJobs $mine) {
+            if ($job.status -eq 'running') {
+                $workers[$rows.Count] = $job
+                $rows.Add($null)
+            } else { $rows.Add((ConvertTo-TerminalRow $job)) }
         }
-        $previous = [pscustomobject]@{ Rows=$rows.ToArray(); Workers=$workers }
+        $previous = [pscustomobject]@{ Rows=$rows.ToArray(); Workers=$workers; Total=$queue.Count; Ended=$ended }
     }
     # Between queue changes only live rows need fresh progress data.
     foreach ($i in $previous.Workers.Keys) {
@@ -162,7 +193,7 @@ function Submit-Terminal($TuiRequest, $catalog, $terminalSession, $ui) {
     $jobs = @(Publish-JobBatch -TerminalSession $terminalSession)
     # Once queued, the jobs are resumable even if Windows refuses to start the controller.
     $terminalSession.Dirs.UnionWith([string[]]$jobs.jobDir)
-    $ui.Submitted($jobs[0].jobDir, $TuiRequest.StayOnCreate, $jobs.Count)
+    $ui.Submitted($jobs[-1].jobDir, $TuiRequest.StayOnCreate, $jobs.Count)
     try { Start-BatchController $jobs[0].cpuBatchId }
     catch { $ui.Notify('已入队，未启动。请运行 run.bat -Resume 续跑') }
 }
@@ -234,10 +265,12 @@ function Start-Terminal {
                             $catalog = Get-TerminalCatalog $Models
                             Set-TerminalCatalog $ui $catalog
                         }
-                        'Archive' {
+                        'ListArchive' { Show-TerminalArchive $ui $catalog }
+                        { $_ -in @('Archive','Restore') } {
                             $guard = Open-QueueGuard
                             try { $message = Invoke-TerminalArchive $request $catalog $session $Models 3>$null }
                             finally { $guard.Dispose() }
+                            if ($request.Kind -eq 'Restore') { Show-TerminalArchive $ui $catalog }
                             $ui.Notify($message)
                             Sync-TerminalArchive $ui $catalog -Force
                         }
@@ -277,7 +310,7 @@ function Start-Terminal {
                 $archivePoll = [datetime]::UtcNow.AddSeconds(1)
                 try { Sync-TerminalArchive $ui $catalog } catch { Write-Verbose $_.Exception.Message }
             }
-            if (-not $ui.Watching -or -not $session.Dirs.Count) { $watching = $false; continue }
+            if (-not $ui.Watching) { $watching = $false; continue }
             if ($watching -and $last -and [datetime]::UtcNow -lt $poll) { continue }
             $poll = [datetime]::UtcNow.AddSeconds(1)
             try {
@@ -292,7 +325,7 @@ function Start-Terminal {
                 if ($changed) { $snapshot = $null }
                 if ($changed -or $snapshot.Workers.Count -or -not $watching) {
                     $snapshot = Get-TerminalSnapshot $session.Dirs $snapshot 3>$null
-                    $ui.SetJobs($snapshot.Rows)
+                    $ui.SetJobs($snapshot.Rows,$snapshot.Total,$snapshot.Ended)
                     $last = $stampNow
                 }
             } catch { $ui.Notify($_.Exception.Message) }

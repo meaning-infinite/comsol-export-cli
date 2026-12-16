@@ -22,9 +22,26 @@ try {
     $first = Frame
     Assert ($first -match 'COMSOL TUI' -and $first -match '(?m)v9\.8\.7\r?$' -and $first -match '总占用 63%' -and
         $first -match 'G0 16核 .*50%' -and $first -match 'G1 8核 .*88%') 'raised title, version and weighted CPU levels'
-    Assert ($first -match 'N +新建作业 +P +作业进度' -and (Frame 42 12) -match 'N +新建 +P +进度') 'spacious tabs with compact labels in narrow consoles'
+    Assert ($first -match 'N +工作区 +P +作业进度 +G +模型归档' -and (Frame 42 12) -match 'N +工作区 +P +进度 +G +归档') 'three tabs with compact labels in narrow consoles'
+    Press G
+    Assert ($ui.Next(0).Kind -eq 'ListArchive') 'load archived files only on demand'
+    $ui.SetArchive(@('old.mph','two.mph','three.mph'))
+    Press End; Press Spacebar; Press Home; Press Spacebar; Press Enter
+    Assert ((Frame) -match '恢复 2 项到工作区' -and -not $ui.Next(0)) 'restoration requires confirmation'
+    Press Y
+    $restore = $ui.Next(0)
+    Assert ($restore.Kind -eq 'Restore' -and ($restore.Models -join ',') -eq '0,2') 'restore only the selected entries'
+    $ui.SetArchive(@())
+    Press Enter
+    Assert ((Frame) -match '暂无' -and -not $ui.Next(0)) 'empty archive cannot submit a job or restore'
+    Press F5
+    Assert ($ui.Next(0).Kind -eq 'ListArchive') 'F5 targets the archive page'
+    $ui.SetArchive(@())
+    Press Escape
+    Assert ((Frame) -match '模型_1.mph') 'archive escape returns to the workspace'
     Press P
-    Assert ((Frame) -match '本窗口暂无作业') 'new session starts empty'
+    $ui.SetJobs(@(),1234,1222)
+    Assert ((Frame) -match '本窗口暂无作业' -and (Frame) -match '累计提交 1234' -and (Frame) -match '历史 1222') 'empty session still reports shared counts'
     Press N
     $paint = $ui.Frame(80,24) -join ''
     Assert ($paint.Contains('48;2;29;44;67m') -and $paint.Contains('48;2;27;65;64m') -and
@@ -65,7 +82,7 @@ try {
     $progress = Frame
     Assert ($progress -match '运行 1 +排队 1 +完成 32' -and $progress -match '等待模型' -and
         $progress -match '已完成_1 ' -and $progress -notmatch '最近记录|100%|Del ' -and
-        $progress -match 'K +终止') 'jobs are in submission order, completed jobs have no progress bar'
+        $progress -match 'K +终止') 'mixed jobs keep the order of the snapshot, completed jobs have no progress bar'
     Assert ($progress -match '62%' -and $progress -match '1d 2h 2m' -and $progress -match '~2m  @00:01⁺¹' -and
         $progress -match 'v9\.8\.7' -and $progress -match 'G0 +50%' -and $progress -notmatch 'min') 'phase meter, d h m, midnight forecast, CPU and right-aligned version'
     Press Delete
@@ -152,11 +169,12 @@ try {
     Press U
     Assert ((Frame) -match '本轮结果') 'undo works on the empty page'
     $killed = [ComsolCli.UiJob]@{Name='已停止';Dir='stop';Status='killed';Stage='已终止';SourceName='旧模型.mph'}
-    $ui.SetJobs(@($killed))
+    $ui.SetJobs(@($killed),102,101)
     Assert ((Frame) -match 'Del +移除' -and (Frame) -match 'R +归档') 'killed job offers dismissal and source archive'
     Press Delete
-    $ui.SetJobs(@($killed))
-    Assert ((Frame) -match '本窗口暂无作业' -and $null -eq $ui.Next(0)) 'killed job stays dismissed across queue refresh'
+    $ui.SetJobs(@($killed),102,101)
+    Assert ((Frame) -match '本窗口暂无作业' -and (Frame) -match '累计提交 102' -and (Frame) -match '历史 101' -and
+        $null -eq $ui.Next(0)) 'dismissal survives refresh and does not alter either shared count'
     Press U
     Assert ((Frame) -match '已终止 +已停止') 'undo brings the killed job back'
     Press R
@@ -267,9 +285,10 @@ foreach ($set in @(@{Cpu=@([ComsolCli.CpuGroup]@{Id=0;Count=16;Idle=14.56})},
                 [regex]::Matches((Frame 136 30),'9%').Count -eq 1) 'single-group selector stays compact with one CPU reading'
         }
         $ui.SetUpdates($false,$true,$true,'已跳过','10.20.30','离线包',$false,$false)
-        foreach ($view in 'N','P','End','Home','H','F2') {
+        foreach ($view in 'N','P','End','Home','H','F2','G') {
             Press $view
             if ($view -eq 'H') { $null = $ui.Next(0); $ui.SetHistory($done) }
+            if ($view -eq 'G') { $null = $ui.Next(0); $ui.SetArchive($names) }
             foreach ($width in 42,47,68,80,138) {
                 foreach ($height in 12,15,16,17,19,22,23,24,40) {
                     $frame = $ui.Frame($width,$height) -replace '\x1b\[[0-9;]+m',''
@@ -308,10 +327,10 @@ function Get-Queue {
     $script:reads++
     [pscustomobject]@{jobDir='legacy'; status='done'}
     [pscustomobject]@{jobDir='from-cli'; cpuBatchId='foreign'; status='running'}
-    [pscustomobject]@{jobDir='first'; cpuBatchId='a'; status='done'; mode='solve-only'; solvedFile='a.mph'}
-    [pscustomobject]@{jobDir='second'; cpuBatchId='a'; status='running'}
+    [pscustomobject]@{jobDir='first'; cpuBatchId='a'; status='done'; mode='solve-only'; solvedFile='a.mph';created='2026-12-15T21:00:00+08:00'}
+    [pscustomobject]@{jobDir='second'; cpuBatchId='a'; status='running';created='2026-12-16T12:00:00+08:00'}
     [pscustomobject]@{jobDir='other-window'; cpuBatchId='b'; status='pending'}
-    [pscustomobject]@{jobDir='third'; cpuBatchId='c'; status='pending'}
+    [pscustomobject]@{jobDir='third'; cpuBatchId='c'; status='pending';created='2026-12-16T02:00:00Z'}
 }
 function Get-JobName($item) { '同名模型' }
 function Get-ProgressInfo($item) {
@@ -321,12 +340,16 @@ function Get-ProgressInfo($item) {
         TotalElapsed=5; Eta=10; SampledAt=[datetime]::Now}
 }
 $session = [Collections.Generic.HashSet[string]]::new()
-Assert ((Get-TerminalSnapshot $session).Rows.Count -eq 0 -and $script:reads -eq 0) 'an empty session never opens the shared queue'
+$empty = Get-TerminalSnapshot $session
+Assert ($empty.Rows.Count -eq 0 -and $empty.Total -eq 6 -and $empty.Ended -eq 2 -and $script:reads -eq 1 -and $script:logReads -eq 0) 'an empty session reads counts only, never worker logs'
 $session.UnionWith([string[]]@('first','second','third'))
 $snap = Get-TerminalSnapshot $session
 $snap = Get-TerminalSnapshot $session $snap
-Assert (($snap.Rows.Dir -join ',') -eq 'first,second,third' -and $script:logReads -eq 2 -and
-    $script:reads -eq 1) 'filter by job directory before log reads, reuse snapshots across ticks'
+Assert (($snap.Rows.Dir -join ',') -eq 'second,third,first' -and $script:logReads -eq 2 -and $snap.Total -eq 6 -and $snap.Ended -eq 2 -and
+    $script:reads -eq 2) 'sort by absolute submission time before indexing live rows, reuse snapshots across ticks'
+$same = @([pscustomobject]@{id=0;created='bad'},[pscustomobject]@{id=1;created='2026-12-16T10:00:00Z'},
+    [pscustomobject]@{id=2;created='2026-12-16T10:00:00Z'},[pscustomobject]@{id=3})
+Assert ((@(Get-NewestTerminalJobs $same).id -join ',') -eq '2,1,3,0' -and ($same.id -join ',') -eq '0,1,2,3') 'tied or missing timestamps use reverse queue order without changing the queue'
 $other = [Collections.Generic.HashSet[string]]::new()
 [void]$other.Add('other-window')
 Assert ((Get-TerminalSnapshot $other).Rows[0].Dir -eq 'other-window' -and $script:logReads -eq 2) 'independent windows and same-name jobs stay separate'

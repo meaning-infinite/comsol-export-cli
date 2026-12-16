@@ -335,8 +335,8 @@ try {
     $exportJob = @(Get-Queue)[-1]
     $snapshot = Get-TerminalSnapshot $tracked
     $ui.SetJobs($snapshot.Rows)
-    if ($snapshot.Rows.Count -ne 2 -or $snapshot.Rows[0].Dir -ne $rows[0].Dir -or
-        $snapshot.Rows[1].Dir -ne $exportJob.jobDir) { throw 'Batches lost, reordered or mixed with another controller' }
+    if ($snapshot.Rows.Count -ne 2 -or $snapshot.Rows[1].Dir -ne $rows[0].Dir -or
+        $snapshot.Rows[0].Dir -ne $exportJob.jobDir -or $snapshot.Total -ne @(Get-Queue).Count) { throw 'Expected newest batch first with shared totals' }
     $ui.Key('Delete',0,$false,$false)
     $ui.SetJobs((Get-TerminalSnapshot $tracked).Rows)
     $page = ($ui.Frame(90,24) -replace '\x1b\[[0-9;]+m','') -join ''
