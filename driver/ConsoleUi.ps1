@@ -65,12 +65,17 @@ function Sync-TerminalArchive($ui, $catalog, [switch]$Force) {
     $catalog.ArchiveTime = $stamp
 }
 
-function Set-TerminalCatalog($ui, $catalog) {
+function Set-TerminalCatalog($ui, $catalog, $previous = $null) {
     $raw = @(Get-TerminalSourceNames $catalog.Source)
     $solved = @(foreach ($m in $catalog.Solved) {
         if ($m.Missing) { '[失效] solved/' + $m.Name } else { 'solved/' + [IO.Path]::GetFileName($m.FullName) }
     })
-    $ui.SetCatalog([string[]]$raw, [string[]]$solved, [string[]]@($catalog.Recipes | ForEach-Object { $_.Name }))
+    $choices = [string[]]@($catalog.Recipes | ForEach-Object { $_.Name })
+    if ($previous) {
+        $sources = [int[]]@(Get-PreviousModelIndices $previous.Source $catalog.Source)
+        $exports = [int[]]@(Get-PreviousModelIndices ($previous.Solved + $previous.Source) ($catalog.Solved + $catalog.Source))
+        $ui.RefreshCatalog([string[]]$raw, [string[]]$solved, $choices, $sources, $exports)
+    } else { $ui.SetCatalog([string[]]$raw, [string[]]$solved, $choices) }
     $ui.Notify($catalog.Issue)
 }
 
@@ -271,8 +276,10 @@ function Start-Terminal {
                 try {
                     switch ($request.Kind) {
                         'Refresh' {
-                            $catalog = Get-TerminalCatalog $Models
-                            Set-TerminalCatalog $ui $catalog
+                            $next = Get-TerminalCatalog $Models
+                            if ($request.PreserveSelection) { Set-TerminalCatalog $ui $next $catalog }
+                            else { Set-TerminalCatalog $ui $next }
+                            $catalog = $next
                         }
                         'ListArchive' { Show-TerminalArchive $ui $catalog }
                         { $_ -in @('Archive','Restore') } {

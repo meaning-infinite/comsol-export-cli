@@ -19,7 +19,16 @@ foreach ($fn in $ast.FindAll({param($a) $a -is [Management.Automation.Language.F
 . (Join-Path $ScriptDir 'driver/CpuPlacement.ps1')
 function Assert($ok, $message) { if (-not $ok) { throw $message }; Write-Output "PASS $message" }
 function Get-Recipes { [pscustomobject]@{Name='one'}; [pscustomobject]@{Name='two'} }
-function Press([ConsoleKey]$key) { $ui.Key($key,0,$false,$false) }
+function Press([ConsoleKey]$key) {
+    $ui.Key($key,0,$false,$false)
+    if ($key -eq 'N') {
+        $request = $ui.Next(0)
+        if ($request.Kind -ne 'Refresh' -or -not $request.PreserveSelection) { throw 'Missing refresh command' }
+        $next = Get-TerminalCatalog $Models
+        Set-TerminalCatalog $ui $next $catalog
+        $script:catalog = $next
+    }
+}
 function Archive {
     Press R
     Press Y
@@ -155,6 +164,21 @@ try {
     Sync-TerminalArchive $ui $catalog
     Assert ($catalog.Archived.Count -eq 2 -and (Restore-Selection) -match 'changed.mph' -and
         [IO.File]::Exists((Join-Path $archive 'another.mph'))) 'background additions do not redirect a marked restore'
+    Press N
+    Press A; Press A; Press Home; Press Spacebar
+    $chosen = $catalog.Source[0].Entry.Path
+    [IO.File]::WriteAllText((Join-Path $Models '000_new.mph'),'new source')
+    [IO.File]::WriteAllText((Join-Path $Models 'solved/000_new.mph'),'new solution')
+    function Get-Recipes { [pscustomobject]@{Name='added'}; [pscustomobject]@{Name='one'}; [pscustomobject]@{Name='two'} }
+    Press N; Press Enter
+    $submit = $ui.Next(0)
+    Assert ($catalog.Source[0].Name -eq '000_new.mph' -and $catalog.Solved[0].Name -eq '000_new.mph' -and
+        $submit.Kind -eq 'Submit' -and $submit.Models.Count -eq 1 -and $catalog.Source[$submit.Models[0]].Entry.Path -eq $chosen -and
+        $catalog.Recipes[$submit.Recipes[0]].Name -eq 'two') 'workspace refresh remaps source and recipe after new entries sort ahead'
+    $ui.Notify('')
+    [IO.File]::AppendAllText($chosen,'replacement')
+    Press N; Press Enter
+    Assert (-not $ui.Next(0)) 'workspace refresh does not arm a replaced input'
 } finally {
     if ($ui) { $ui.Dispose() }
     $path = [IO.Path]::GetFullPath($Root)

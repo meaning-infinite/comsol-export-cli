@@ -8,6 +8,10 @@ Add-Type -TypeDefinition $source
 function Assert($test, $name) { if (-not $test) { throw $name }; Write-Output "PASS $name" }
 function Press([ConsoleKey]$key, [char]$ch=0, [switch]$Shift, [switch]$Ctrl) {
     $ui.Key($key, $ch, $Shift.IsPresent, $Ctrl.IsPresent)
+    if ($key -eq 'N') {
+        if ($ui.Next(0).Kind -ne 'Refresh') { throw 'Workspace shortcut must request a refresh' }
+        $ui.Notify('')
+    }
 }
 function Frame([int]$w=80,[int]$h=24) {
     ($ui.Frame($w,$h) -replace '\x1b\[[0-9;]+m','') -join [Environment]::NewLine

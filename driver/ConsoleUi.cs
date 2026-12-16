@@ -9,7 +9,7 @@ namespace ComsolCli
     {
         public string Kind, Policy, JobDir;
         public int Mode;
-        public bool StayOnCreate;
+        public bool StayOnCreate, PreserveSelection;
         public int[] Models, Recipes, Groups;
         public CpuGroup[] Sample;
     }
@@ -29,7 +29,7 @@ namespace ComsolCli
     }
 
     // A solve PID belongs to the recorder. Count its COMSOL descendants too.
-    // Only read times for the visible session's verified worker trees.
+    // Only read counters for the caller's verified worker trees.
     internal sealed class WorkerCpu
     {
         [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
@@ -47,10 +47,20 @@ namespace ComsolCli
         [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool Process32Next(SafeFileHandle snapshot, ref Entry entry);
         [DllImport("kernel32")] static extern SafeFileHandle OpenProcess(uint access, bool inherit, int pid);
         [DllImport("kernel32")] static extern bool GetProcessTimes(SafeFileHandle proc, out long start, out long exit, out long kernel, out long user);
+        [StructLayout(LayoutKind.Sequential)]
+        struct MemoryCounters {
+            public uint Size, PageFaultCount;
+            public UIntPtr PeakWorkingSet, WorkingSet, PeakPaged, Paged, PeakNonPaged, NonPaged, PageFile, PeakPageFile, Private;
+        }
+        [DllImport("kernel32")] static extern bool K32GetProcessMemoryInfo(SafeFileHandle proc, out MemoryCounters memory, uint size);
+        [DllImport("kernel32")] static extern bool ProcessIdToSessionId(int pid, out uint id);
 
         readonly Dictionary<int,long> starts = new Dictionary<int,long>();
         long cpu, at;
         public double Cores = -1;
+        public double IntervalMs;
+        public int Count { get { return starts.Count; } }
+        public long WorkingSet, PrivateBytes;
         public long WorkerStart;
 
         bool ReadTree(int pid, long parentStart, Dictionary<int,List<int>> children) {
@@ -58,9 +68,16 @@ namespace ComsolCli
             using (var proc = OpenProcess(0x1000, false, pid)) { // QUERY_LIMITED_INFORMATION
                 if (proc.IsInvalid || !GetProcessTimes(proc, out start, out exit, out kernel, out user) || exit != 0)
                     return false;
+                if (parentStart == 0 && Math.Abs(start - WorkerStart) > 2 * TimeSpan.TicksPerMillisecond) return false;
+                if (start < parentStart || starts.ContainsKey(pid)) return true; // Reused parent PID
+                if (WorkingSet >= 0) {
+                    MemoryCounters memory;
+                    if (K32GetProcessMemoryInfo(proc, out memory, (uint)Marshal.SizeOf(typeof(MemoryCounters)))) {
+                        WorkingSet += (long)memory.WorkingSet.ToUInt64();
+                        PrivateBytes += (long)memory.Private.ToUInt64();
+                    } else WorkingSet = PrivateBytes = -1; // Never report a partial tree.
+                }
             }
-            if (parentStart == 0 && Math.Abs(start - WorkerStart) > 2 * TimeSpan.TicksPerMillisecond) return false;
-            if (start < parentStart || starts.ContainsKey(pid)) return true; // Reused parent PID
             starts.Add(pid,start);
             cpu += kernel + user;
             List<int> list;
@@ -69,28 +86,43 @@ namespace ComsolCli
             return true;
         }
 
-        static Dictionary<int,List<int>> Children() {
+        static Dictionary<int,List<int>> Children(int session, out bool? taskManager) {
+            taskManager = null;
+            bool? present = false;
             var tree = new Dictionary<int,List<int>>();
             using (var snapshot = CreateToolhelp32Snapshot(2,0)) { // TH32CS_SNAPPROCESS
                 var entry = new Entry { Size=(uint)Marshal.SizeOf(typeof(Entry)) };
                 if (snapshot.IsInvalid || !Process32First(snapshot,ref entry)) return null;
                 do {
+                    if (session >= 0 && present != true && String.Equals(entry.Name,"Taskmgr.exe",StringComparison.OrdinalIgnoreCase)) {
+                        uint id;
+                        if (!ProcessIdToSessionId(entry.Pid,out id)) present = null;
+                        else if (id == session) present = true;
+                    }
                     List<int> list;
                     if (!tree.TryGetValue(entry.Parent,out list)) tree[entry.Parent] = list = new List<int>();
                     list.Add(entry.Pid);
                 } while (Process32Next(snapshot,ref entry));
                 if (Marshal.GetLastWin32Error() != 18) return null; // ERROR_NO_MORE_FILES
             }
+            taskManager = present;
             return tree;
         }
 
         internal static Dictionary<int,WorkerCpu> Read(UiJob[] jobs, Dictionary<int,WorkerCpu> before) {
+            bool? ignored;
+            return Read(jobs,before,-1,out ignored);
+        }
+
+        internal static Dictionary<int,WorkerCpu> Read(UiJob[] jobs, Dictionary<int,WorkerCpu> before,
+                                                       int session, out bool? taskManager) {
+            taskManager = null;
             var result = new Dictionary<int,WorkerCpu>();
             Dictionary<int,List<int>> tree = null;
             foreach (var job in jobs) {
                 if (job.Status != "running" || job.WorkerPid <= 0 || job.WorkerStart <= 0) continue;
-                if (tree == null && (tree=Children()) == null) break;
-                var next = new WorkerCpu { WorkerStart=job.WorkerStart };
+                if (tree == null && (tree=Children(session,out taskManager)) == null) break;
+                var next = new WorkerCpu { WorkerStart=job.WorkerStart, WorkingSet=session < 0 ? -1 : 0 };
                 if (!next.ReadTree(job.WorkerPid,0,tree)) continue;
                 next.at = Stopwatch.GetTimestamp();
                 result[job.WorkerPid] = next;
@@ -106,7 +138,10 @@ namespace ComsolCli
                     long start;
                     if (!prior.starts.TryGetValue(pair.Key,out start) || start != pair.Value) { same = false; break; }
                 }
-                if (same) next.Cores = (next.cpu-prior.cpu) / (seconds*TimeSpan.TicksPerSecond);
+                if (same) {
+                    next.IntervalMs = seconds * 1000;
+                    next.Cores = (next.cpu-prior.cpu) / (seconds*TimeSpan.TicksPerSecond);
+                }
             }
             return result;
         }
@@ -346,6 +381,26 @@ namespace ComsolCli
                 ready = dirty = true;
             }
         }
+        public void RefreshCatalog(string[] source, string[] solved, string[] choices, int[] oldSources, int[] oldExports) {
+            lock (sync) {
+                // Resolve typed numbers against the list the user actually saw.
+                if (invalidNumber) Current.ClearSelection();
+                else Current.CommitNumbers();
+                invalidNumber = false;
+                var all = new List<string>(solved);
+                all.AddRange(source);
+                var positions = new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < recipes.Items.Length; i++) positions[recipes.Items[i]] = i;
+                int[] oldRecipes = Array.ConvertAll(choices, name => {
+                    int index;
+                    return positions.TryGetValue(name, out index) ? index : -1;
+                });
+                models = models.Items.Length == 0 && !submitted ? new ChoiceList(source) : models.Remap(source, oldSources, 0);
+                exports = exports.Items.Length == 0 && !submitted ? new ChoiceList(all.ToArray()) : exports.Remap(all.ToArray(), oldExports, 0);
+                recipes = recipes.Items.Length == 0 ? new ChoiceList(choices) : recipes.Remap(choices, oldRecipes, 0);
+                dirty = true;
+            }
+        }
         void SelectJob(string dir) {
             jobs = dismissed.Count == 0 ? snapshot : Array.FindAll(snapshot, j => !dismissed.Contains(j.Dir));
             int selected = Array.FindIndex(jobs, j => j.Dir == dir);
@@ -387,6 +442,11 @@ namespace ComsolCli
                 SelectJob(dir);
                 submittedDir = null;
             }
+        }
+        void ActivateTab(View target) {
+            Page(target);
+            if (target == View.Workspace && ready && !installing)
+                Send(new UiCommand { Kind = "Refresh", PreserveSelection = true });
         }
         void Page(View target) {
             if (target == View.Archive && (busy || installing || !ready)) return;
@@ -489,7 +549,7 @@ namespace ComsolCli
                     return;
                 }
                 if (key == ConsoleKey.P) { Page(View.Progress); return; }
-                if (key == ConsoleKey.N) { Page(View.Workspace); return; }
+                if (key == ConsoleKey.N) { ActivateTab(View.Workspace); return; }
                 if (key == ConsoleKey.G) { Page(View.Archive); return; }
                 if (key == ConsoleKey.F2 || (settings && key == ConsoleKey.Escape)) { ToggleSettings(); return; }
                 int step = key == ConsoleKey.UpArrow || key == ConsoleKey.LeftArrow || key == ConsoleKey.W ? -1 :
@@ -1165,7 +1225,7 @@ namespace ComsolCli
                 if (!wheel && y >= navY && y < navY + navHeight) {
                     int pos = x - navX, stride = navWidth + navGap;
                     if (pos >= 0 && pos / stride < PageKeys.Length && pos % stride < navWidth)
-                        Page((View)(pos / stride));
+                        ActivateTab((View)(pos / stride));
                     return;
                 }
                 if (!wheel && y == badgeY && x >= badgeX) { ToggleSettings(); return; }

@@ -173,7 +173,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v2.4.2'
+$script:CliVersion = 'v2.5.0'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -2522,6 +2522,31 @@ function Test-SolveOk($job) {
     return 'solve-incomplete'
 }
 
+function Write-JobEvent($job, [string]$eventName, [string]$reason = '') {
+    # Callers hold the queue transaction. Never let diagnostics change job state.
+    try {
+        $group = $null
+        if ($null -ne $job.cpuGroup) { $group = 'G' + $job.cpuGroup }
+        elseif ($job.cpuPlacement -match '^G0 · 单组') { $group = 'G0' }
+        $entry = [ordered]@{
+            schema=1; time=[datetimeoffset]::Now.ToString('o'); event=$eventName
+            cli=$script:CliVersion; job=(Get-JobName $job); batch=$job.cpuBatchId; mode=$job.mode
+            phase=$job.phase; status=$job.status; reason=$reason
+            worker_pid=$job.pid; worker_start_utc=$job.workerStartUtc; group=$group
+            requested_group=$job.requestedCpuGroup; requested_cores=$job.cores
+            solve_exit_code=$job.solveExitCode; exit_code=$job.exitcode
+        }
+        $line = (ConvertTo-Json -InputObject $entry -Compress) + [Environment]::NewLine
+        [IO.File]::AppendAllText((Join-Path $job.jobDir 'events.jsonl'),$line,[Text.UTF8Encoding]::new($false))
+    } catch { Write-Verbose $_.Exception.Message }
+}
+
+function Set-JobWaitReason($job, [string]$reason) {
+    if ($job.waitReason -eq $reason) { return }
+    Set-JobProp $job 'waitReason' $reason
+    Write-JobEvent $job 'waiting' $reason
+}
+
 function Start-SolvePhase($job) {
     if ($job.comsolBatch) { $comsolBatch = $job.comsolBatch }
     Set-JobPhase $job 'solve'
@@ -2583,6 +2608,7 @@ function Start-SolvePhase($job) {
     Set-JobProp $job 'solveStarted' ([string]$job.started)
     Set-JobProp $job 'exportStarted' ''
     $job.status = 'running'
+    Write-JobEvent $job 'started'
 }
 
 function Start-OneJob($job, $queue) {
@@ -2715,7 +2741,12 @@ function Write-Handoff($q) {
     }
     foreach ($job in $changes) {
         if ($job.status -in @('done','failed','killed') -and [IO.Directory]::Exists($job.jobDir)) {
-            [IO.File]::WriteAllText((Join-Path $job.jobDir 'handoff'), [string]$job.status)
+            $marker = Join-Path $job.jobDir 'handoff'
+            if (-not [IO.File]::Exists($marker)) {
+                $reason = if ($job.status -eq 'failed') { (@($job.cpuPlacementError,$job.solveError,$job.exitcode) | Where-Object { $_ }) -join ' · ' }
+                Write-JobEvent $job $job.status $reason
+            }
+            [IO.File]::WriteAllText($marker, [string]$job.status)
         }
         $script:HandoffStates[$job.jobDir] = $job.status
     }
@@ -2822,6 +2853,7 @@ function Start-ExportPhase($job) {
     try { Set-JobProp $job 'workerStartUtc' ($proc.StartTime.ToUniversalTime().ToString('o')) }
     catch { Set-JobProp $job 'workerStartUtc' '' }
     $job.status = 'running'
+    Write-JobEvent $job 'started'
 }
 
 function Get-JobProcIds($job) {
@@ -3081,7 +3113,37 @@ function Wait-BatchActivity($active) {
     }
 }
 
+function Sync-PerformanceLog($recorder, $running) {
+    if (-not $recorder) { return }
+    try {
+        $rows = @(foreach ($job in $running) {
+            $row = [ComsolCli.UiJob]::new()
+            $row.Dir = $job.jobDir
+            $row.Status = $job.status
+            $row.Export = $job.phase -eq 'export'
+            if ($null -ne $job.cpuGroup) { $row.Group = $job.cpuGroup }
+            $row.WorkerPid = $job.pid
+            $started = [datetimeoffset]::MinValue
+            if ([datetimeoffset]::TryParse([string]$job.workerStartUtc,[ref]$started) -and $started.Year -gt 1601) {
+                $row.WorkerStart = $started.ToFileTime()
+            }
+            $row
+        })
+        $recorder.SetWorkers([ComsolCli.UiJob[]]$rows)
+    } catch { Write-Verbose $_.Exception.Message }
+}
+
 function Invoke-Scheduler($submitted) {
+    $recorder = $null
+    try {
+        Initialize-CpuGroups
+        $recorder = [ComsolCli.PerformanceLog]::new()
+    } catch { Write-Warning ('性能采样不可用，作业继续运行。' + $_.Exception.GetBaseException().Message) }
+    try { Invoke-SchedulerLoop $submitted $recorder }
+    finally { if ($recorder) { $recorder.Dispose() } }
+}
+
+function Invoke-SchedulerLoop($submitted, $recorder) {
     $script:LiveSig = ''
     $script:LiveCount = 0
     $reported = @{}
@@ -3105,7 +3167,12 @@ function Invoke-Scheduler($submitted) {
         $cpu = Get-CpuBudget
         $pool = 0
         if (@($active | Where-Object { $_.heapMB -gt 0 }).Count) { $pool = Get-AvailableHeapPool }
-        foreach ($job in $active) { Restore-JobWorker $job }
+        foreach ($job in $active) {
+            Restore-JobWorker $job
+            if ($job.status -eq 'running' -and $job.pid -gt 0 -and (-not $submitted -or $submitted -contains $job.jobDir)) {
+                Write-JobEvent $job 'monitor'
+            }
+        }
         if ($active.Count -or $script:QueueRecovered) { Save-Queue $initial }
         else { Write-Handoff $initial }
         if ($submitted) { $sessionIds = @($submitted) }
@@ -3167,6 +3234,7 @@ function Invoke-Scheduler($submitted) {
                                 if ($why -eq '') {
                                     # 求解成功：写 solved 标记（驱动据此走 resume），接着起导出
                                     [System.IO.File]::WriteAllText((Join-Path $job.jobDir 'solved'), '', (New-Object System.Text.UTF8Encoding($false)))
+                                    Write-JobEvent $job 'solved'
                                     Move-SolvedBatchFiles $job
                                     Invoke-AutoArchive $job $q
                                     if ($job.mode -eq 'solve-only') {
@@ -3224,17 +3292,17 @@ function Invoke-Scheduler($submitted) {
                 }
                 foreach ($job in $waiting) {
                     if (-not (Test-StaggeredCpuReady $job $q)) {
-                        Set-JobProp $job 'waitReason' '等待前项'
+                        Set-JobWaitReason $job '等待前项'
                         continue
                     }
                     if ($job.cores -gt 0 -and $reservedCpu + $job.cores -gt $cpu) {
-                        Set-JobProp $job 'waitReason' '等待核数'
+                        Set-JobWaitReason $job '等待核数'
                         continue
                     }
                     if ($job.heapMB -gt 0) {
                         $capacity = Get-MemoryPool $occupied $pool
                         if ($job.heapMB -gt $pool -or $reservedHeap + $job.heapMB -gt $capacity) {
-                            Set-JobProp $job 'waitReason' '等待内存'
+                            Set-JobWaitReason $job '等待内存'
                             continue
                         }
                         Set-JobProp $job 'memoryPoolMB' $capacity
@@ -3258,6 +3326,7 @@ function Invoke-Scheduler($submitted) {
             $el = (Get-Date) - $t0
 
             $cur = @($running | Where-Object { $sessionIds -contains $_.jobDir })
+            Sync-PerformanceLog $recorder $cur
             foreach ($finished in $fin) {
                 if (-not $panels -and -not $reported.ContainsKey($finished.jobDir)) {
                     Clear-LiveBox
@@ -3519,6 +3588,7 @@ function Publish-JobBatch($TerminalSession = $null) {
             $cpuOrder++
         })
         Save-Queue (@($queue) + @($jobs))
+        foreach ($job in $jobs) { Write-JobEvent $job 'submitted' }
     } catch {
         # Save-Queue 可能已替换队列、随后才在写交接清单时失败。只清理确实未入队的规格。
         if ($createdDirs.Count) {

@@ -2,7 +2,8 @@
 function Import-CliRuntime([switch]$Desktop) {
     if ('ComsolCli.CpuGroups' -as [type]) { return }
     $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'CpuGroups.cs')) + [Environment]::NewLine +
-        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ConsoleUi.cs'))
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ConsoleUi.cs')) + [Environment]::NewLine +
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'PerformanceLog.cs'))
     $refs = @('System.dll','System.Core.dll')
     if ($Desktop) {
         foreach ($file in 'TerminalTheme.cs','TerminalWindow.cs') {

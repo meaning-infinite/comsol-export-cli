@@ -146,6 +146,14 @@ class Worker {
         Start-Sleep -Milliseconds 100
     } while ([datetime]::UtcNow -lt $limit)
     if ($pending.waitReason -ne '等待核数') { throw 'Full CPU request did not report why it was queued' }
+    $deadline = [datetime]::UtcNow.AddSeconds(10)
+    do {
+        $samples = @(Import-Csv -LiteralPath (Join-Path $ja.jobDir 'performance.csv') -ErrorAction SilentlyContinue)
+        if ($samples.Count -ge 2) { break }
+        Start-Sleep -Milliseconds 100
+    } while ([datetime]::UtcNow -lt $deadline)
+    if ($samples.Count -lt 2 -or $samples[-1].phase -ne 'solve' -or $samples[-1].stage -ne 'active' -or
+        $samples[-1].group -ne 'G0' -or $samples[-1].worker_pid -ne [string]$ja.pid) { throw 'Missing headless solve samples' }
     Write-Output 'PASS two windows run different solve workers concurrently and a full-CPU request remains queued'
 
     $a.Proc.Kill(); $a.Proc.WaitForExit()
@@ -168,6 +176,16 @@ class Worker {
         if ($j.status -eq 'done' -and [IO.File]::ReadAllText((Join-Path $j.jobDir 'TEMP_export_count')) -ne '1') { throw 'Export launched more than once' }
     }
     $manual = $jobs[0]
+    function Read-Events($item) {
+        [IO.File]::ReadAllLines((Join-Path $item.jobDir 'events.jsonl')) | ForEach-Object { $_ | ConvertFrom-Json }
+    }
+    $events = @(Read-Events $manual)
+    $waitEvents = @(Read-Events $jc | Where-Object event -eq 'waiting')
+    if (($events.event -join ',') -ne 'submitted,started,monitor,solved,started,done' -or $null -ne $events[0].group -or
+        $events[1].group -ne 'G0' -or $events[4].phase -ne 'export' -or $events[5].solve_exit_code -ne 0 -or
+        $waitEvents.Count -ne 1 -or $waitEvents[0].reason -ne '等待核数' -or
+        @(Read-Events $jb | Where-Object event -eq 'killed').Count -ne 1) { throw ('Unexpected lifecycle: '+($events.event -join ',')) }
+    Write-Output 'PASS performance and lifecycle logs distinguish queue waits, reattach, handoff and cancellation'
     if ($null -eq $manual.requestedCpuGroup -or $manual.requestedCpuGroup -ne 0 -or
         $null -ne $jobs[1].requestedCpuGroup) { throw 'Wrong manual/automatic group persisted in queue' }
     foreach ($phase in 'solve','export') {
@@ -200,6 +218,8 @@ class Worker {
     $controllers += $resumeD
     Wait-ExitCode $resumeD 3
     $failed = @(Read-Jobs | Where-Object id -eq 'D')[0]
+    $failureEvent = @(Read-Events $failed)[-1]
+    if ($failureEvent.event -ne 'failed' -or $failureEvent.solve_exit_code -ne 17) { throw 'Missing native failure event' }
     $manifest = [IO.File]::ReadAllText((Join-Path $failed.resultDir 'EXPORT_MANIFEST.md'))
     if ($failed.status -ne 'failed' -or $failed.exitcode -ne 'solve-error' -or $failed.solveExitCode -ne 17 -or
         $manifest -notmatch 'comsolbatch 退出码 17' -or [IO.File]::Exists((Join-Path $jd.jobDir 'TEMP_export_count'))) {
@@ -331,9 +351,15 @@ try {
     $child.Dispose()
     $java = Join-Path $Root 'installation/java/win64/jre/bin/java.exe'
     [IO.File]::Move($java+'.disabled',$java)
-    $catalog = Get-TerminalCatalog $Models
-    Set-TerminalCatalog $ui $catalog
-    foreach ($key in 'N','M','Spacebar') { $ui.Key($key,0,$false,$false) }
+    function Open-Workspace {
+        $ui.Key('N',0,$false,$false)
+        if ($ui.Next(0).Kind -ne 'Refresh') { throw 'Workspace refresh missing' }
+        $next = Get-TerminalCatalog $Models
+        Set-TerminalCatalog $ui $next $catalog
+        $script:catalog = $next
+    }
+    Open-Workspace
+    foreach ($key in 'M','Spacebar') { $ui.Key($key,0,$false,$false) }
     $ui.Key('Enter',0,$false,$true)
     $request = $ui.Next(100)
     if ($request.Mode -ne 2 -or $request.Recipes.Count -ne 1) { throw 'Export keys' }
@@ -361,7 +387,8 @@ try {
 
     # Force the post-publication failure without starting a third worker.
     function Start-BatchController { throw 'simulated controller launch failure' }
-    foreach ($key in 'N','M','M','Spacebar') { $ui.Key($key,0,$false,$false) }
+    Open-Workspace
+    foreach ($key in 'M','M','Spacebar') { $ui.Key($key,0,$false,$false) }
     $ui.Key('Enter',0,$false,$false)
     $request = $ui.Next(100)
     if ($request.Mode -ne 1) { throw 'Expected a solve-only request' }
@@ -372,7 +399,7 @@ try {
     $page = ($ui.Frame(90,24) -replace '\x1b\[[0-9;]+m','') -join ''
     if ($child -or $lastJob.status -ne 'pending' -or -not $tracked.Contains($lastJob.jobDir) -or
         $page -notmatch 'run.bat -Resume' -or -not $ui.Watching) { throw 'Lost a queued job after launch failure' }
-    $ui.Key('N',0,$false,$false)
+    Open-Workspace
     $ui.Key('Enter',0,$false,$true)
     if ($ui.Next(0)) { throw 'Model still selected after a queued submission' }
     # No hardware required: publish an automatic pair against the pending G0.

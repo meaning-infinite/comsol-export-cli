@@ -82,6 +82,10 @@ try {
         Write-Output 'PASS idle frame skips drawing and updated CPU sample repaints only two rows'
         foreach ($keyName in 'P','F2','Escape','N','G') {
             $ui.Key($keyName,0,$false,$false)
+            if ($keyName -eq 'N') {
+                if ($ui.Next(0).Kind -ne 'Refresh') { throw 'Missing workspace request' }
+                $ui.Notify('')
+            }
             if ($keyName -eq 'G') {
                 if ($ui.Next(0).Kind -ne 'ListArchive') { throw 'Missing archive request' }
                 $ui.SetArchive(@('first.mph','second.mph'))
@@ -100,7 +104,11 @@ try {
             $type.GetMethod('Mouse',[Reflection.BindingFlags]'Instance,NonPublic').Invoke($ui,@($inputEvent))
         }
         Invoke-GridClick 37 1
-        if ($ui.ViewingArchive -or $ui.Watching) { throw 'Workspace tab missed' }
+        if ($ui.ViewingArchive -or $ui.Watching -or $ui.Next(0).Kind -ne 'Refresh') { throw 'Workspace tab missed' }
+        $ui.Notify('')
+        Invoke-GridClick 37 1
+        if ($ui.Next(0).Kind -ne 'Refresh') { throw 'Clicking active workspace did not reload it' }
+        $ui.Notify('')
         Invoke-GridClick 56 1
         if (-not $ui.Watching) { throw 'Progress tab missed' }
         $ui.SetJobs(@([ComsolCli.UiJob]@{Dir='test';Status='running';Name='busy';Group=1;Stage='求解';Pct=35}))
@@ -127,6 +135,8 @@ try {
         if ($cmd.Kind -ne 'Restore' -or $cmd.Models.Count -ne 1 -or $cmd.Models[0] -ne 1) { throw 'Archive click picked the wrong file' }
         $ui.SetArchive(@())
         $ui.Key('N',0,$false,$false)
+        if ($ui.Next(0).Kind -ne 'Refresh') { throw 'N did not refresh after leaving archive' }
+        $ui.Notify('')
         Write-Output 'PASS all three tab hit targets and archive row selection'
     } finally { $g.Dispose(); $bitmap.Dispose(); $grid.Dispose() }
     if ([Environment]::UserInteractive) {
