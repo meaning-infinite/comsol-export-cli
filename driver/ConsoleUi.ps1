@@ -88,6 +88,12 @@ function ConvertTo-TerminalRow($job) {
     if ($job.mode -eq 'solve-only') { $row.Detail = '仅求解' }
     switch ($job.status) {
         'running' {
+            $started = [datetimeoffset]::MinValue
+            if ($job.pid -gt 0 -and [datetimeoffset]::TryParse([string]$job.workerStartUtc,[ref]$started) -and
+                $started.Year -gt 1601) {
+                $row.WorkerPid = $job.pid
+                $row.WorkerStart = $started.ToFileTime()
+            }
             $info = Get-ProgressInfo $job
             $row.Export = $info.Phase -eq 'export'
             $row.Stage = '{0} {1}/{2}' -f $info.PhaseLabel,$info.PhaseNo,$info.PhaseAll

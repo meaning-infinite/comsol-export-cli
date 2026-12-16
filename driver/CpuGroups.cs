@@ -140,8 +140,10 @@ namespace ComsolCli
         struct Times { public long Idle, Kernel, User; }
         static Times ReadTimes(CpuGroup group)
         {
-            var affinity = new Affinity { Group=group.Id, Mask=new UIntPtr(group.Mask) };
-            if (!SetThreadGroupAffinity(GetCurrentThread(), ref affinity, IntPtr.Zero)) throw new Win32Exception();
+            CpuNumber cpu;
+            GetCurrentProcessorNumberEx(out cpu);
+            if (cpu.Group != group.Id || (group.Mask & (1UL << cpu.Number)) == 0)
+                throw new InvalidDataException("Unexpected sampler location for G" + group.Id);
             Times t;
             if (!GetSystemTimes(out t.Idle, out t.Kernel, out t.User)) throw new Win32Exception();
             return t;
@@ -155,25 +157,30 @@ namespace ComsolCli
         public static CpuGroup[] Sample(WaitHandle cancel)
         {
             var groups = Topology();
-            Exception error = null;
-            // Use a dedicated OS thread: the CLI and its future children keep their original affinity.
-            var sampler = new Thread(delegate() {
+            var errors = new Exception[groups.Length];
+            var clock = Stopwatch.StartNew();
+            // Stay in the same group for both readings. No affinity change on the
+            // controller, console or worker threads. Group intervals overlap.
+            var readers = Array.ConvertAll(groups, group => new Thread(delegate() {
                 try {
-                    var first = Array.ConvertAll(groups, ReadTimes);
-                    if (cancel != null) { if (cancel.WaitOne(2000)) return; }
-                    else Thread.Sleep(2000);
-                    for (int i = 0; i < groups.Length; i++) {
-                        var t = ReadTimes(groups[i]);
-                        long total = t.Kernel-first[i].Kernel + t.User-first[i].User;
-                        if (total <= 0) throw new InvalidDataException("No processor time sample");
-                        groups[i].Idle = groups[i].Count * Math.Min(1, Math.Max(0, (t.Idle-first[i].Idle)/(double)total));
-                    }
-                } catch (Exception e) { error = e; }
-            });
-            sampler.IsBackground = true;
-            sampler.Start();
-            sampler.Join();
-            if (error != null) throw error;
+                    var affinity = new Affinity { Group=group.Id, Mask=new UIntPtr(group.Mask) };
+                    if (!SetThreadGroupAffinity(GetCurrentThread(), ref affinity, IntPtr.Zero)) throw new Win32Exception();
+                    var first = ReadTimes(group);
+                    if (cancel == null) Thread.Sleep(2000);
+                    else if (cancel.WaitOne(1000)) return;
+                    var last = ReadTimes(group);
+                    long total = last.Kernel-first.Kernel + last.User-first.User;
+                    long idle = last.Idle-first.Idle;
+                    if (total <= 0 || idle < 0 || idle > total)
+                        throw new InvalidDataException("Invalid CPU time delta for G" + group.Id);
+                    group.Idle = group.Count * (idle/(double)total);
+                } catch (Exception e) { errors[group.Id] = e; }
+            }) { IsBackground = true });
+            foreach (var reader in readers) reader.Start();
+            foreach (var reader in readers) reader.Join();
+            if (cancel != null && cancel.WaitOne(0)) return null;
+            foreach (var error in errors) if (error != null) throw error;
+            if (cancel != null && clock.ElapsedMilliseconds > 4000) return null;
             return groups;
         }
 

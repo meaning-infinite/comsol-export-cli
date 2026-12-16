@@ -150,12 +150,13 @@ namespace ComsolCli
                 // Also follow changes made with the title bar or Windows shortcuts.
                 string hint = WindowState == FormWindowState.Maximized ? "还原" : "最大化";
                 lock (ui.sync) {
+                    ui.ExpireSample();
                     if (lines != null && !ui.dirty && ui.windowHint == hint) return;
                     ui.windowHint = hint;
                 }
                 Rectangle changed;
                 using (var g = Graphics.FromImage(image)) changed = grid.PaintFrame(ui,g,cols,rows,ref lines);
-                if (!changed.IsEmpty) { changed.Offset(offsetX,offsetY); Invalidate(changed); }
+                if (!changed.IsEmpty) { changed.Offset(offsetX,offsetY); Invalidate(changed); Update(); }
             }
             protected override void OnPaint(PaintEventArgs e) {
                 if (image != null) e.Graphics.DrawImageUnscaled(image,offsetX,offsetY);

@@ -103,6 +103,19 @@ try {
         if ($ui.ViewingArchive -or $ui.Watching) { throw 'Workspace tab missed' }
         Invoke-GridClick 56 1
         if (-not $ui.Watching) { throw 'Progress tab missed' }
+        $ui.SetJobs(@([ComsolCli.UiJob]@{Dir='test';Status='running';Name='busy';Group=1;Stage='求解';Pct=35}))
+        $ui.SetSample($groups)
+        $null=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        $groups[1].Idle=24
+        $ui.SetSample($groups)
+        $change=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        $lines=$previous -replace '\x1b\[[0-9;]+m',''
+        if ($change.Height -ne 2*$grid.CellHeight -or -not ($lines -match 'G1 24核 [^%]+ 0%') -or
+            -not ($lines -match 'G1 +作业 -- 核')) { throw 'Group-only change leaked into worker load or did not repaint' }
+        $ui.GetType().GetField('sampleTick','Instance,NonPublic').SetValue($ui,[long]0)
+        $null=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        if (-not (($previous -join '') -match '总占用 --%')) { throw 'Stale group reading still displayed' }
+        Write-Output 'PASS progress repaints CPU without input or focus, worker readout stays separate and stale readings expire'
         Invoke-GridClick 75 1
         if (-not $ui.ViewingArchive -or $ui.Next(0).Kind -ne 'ListArchive') { throw 'Archive tab missed' }
         $ui.SetArchive(@('first.mph','second.mph'))

@@ -263,9 +263,10 @@ namespace ComsolCli
                 if(!single) {
                     string page=ui.cpuLast-ui.cpuFirst<ui.layout.Length?
                         (ui.cpuFirst+1)+"–"+ui.cpuLast+" / "+ui.layout.Length+"     ":"";
-                    Label(g,page+"总占用  "+ui.Usage(-1),small,Soft,x+U(112),y,w-U(112),h,StringAlignment.Far);
+                    string stamp=ui.SampleLabel.Length>0?ui.SampleLabel+"     ":"";
+                    Label(g,page+stamp+"总占用  "+ui.Usage(-1),small,Soft,x+U(112),y,w-U(112),h,StringAlignment.Far);
                     y+=h; cy+=h;
-                }
+                } else if(ui.SampleLabel.Length>0) Label(g,ui.SampleLabel,small,Soft,x,y,w,h,StringAlignment.Far);
                 if(!ui.monitor) {
                     int auto=x+ui.cpuAuto*CellWidth, aw=ui.cpuAutoWidth*CellWidth;
                     bool chosen=ui.cpu==0;
@@ -300,10 +301,11 @@ namespace ComsolCli
                 int stage=U(w>=U(630)?108:84);
                 Label(g,j.Stage,strong,color,left,y,stage,h);
                 string tail=running?"":j.Elapsed<0?"":Duration(j.Elapsed);
-                if((running || j.Status=="pending") && j.Group>=0) tail="G"+j.Group+"   "+ui.Usage(j.Group);
+                if(running || j.Status=="pending") tail=ui.JobCpu(j);
                 if(ui.inner>=(archive?60:78) && !string.IsNullOrEmpty(j.When)) tail=j.When+"  "+tail.PadLeft(11);
-                int span=(int)Math.Ceiling(g.MeasureString(tail,mono,1000,format).Width)+U(4);
-                Label(g,tail,mono,Soft,end-span,y,span,h,StringAlignment.Far);
+                var tailFont=running?small:mono;
+                int span=(int)Math.Ceiling(g.MeasureString(tail,tailFont,1000,format).Width)+U(4);
+                Label(g,tail,tailFont,Soft,end-span,y,span,h,StringAlignment.Far);
                 int space=end-left-stage-span-U(12);
                 Label(g,ui.Name(j.Name,space/CellWidth).TrimEnd(),strong,Text,left+stage,y,space,h);
                 if(!running) {

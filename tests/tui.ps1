@@ -84,7 +84,8 @@ try {
         $progress -match '已完成_1 ' -and $progress -notmatch '最近记录|100%|Del ' -and
         $progress -match 'K +终止') 'mixed jobs keep the order of the snapshot, completed jobs have no progress bar'
     Assert ($progress -match '62%' -and $progress -match '1d 2h 2m' -and $progress -match '~2m  @00:01⁺¹' -and
-        $progress -match 'v9\.8\.7' -and $progress -match 'G0 +50%' -and $progress -notmatch 'min') 'phase meter, d h m, midnight forecast, CPU and right-aligned version'
+        $progress -match 'v9\.8\.7' -and $progress -match 'G0 +作业 -- 核' -and $progress -match '采样 \d\d:\d\d:\d\d' -and
+        $progress -notmatch 'min') 'phase meter, midnight forecast and sample time without attributing the entire group to the job'
     $running.RoughEta = $true
     $ui.SetJobs($all)
     Assert ((Frame 42 12) -match '粗估 2m  @00:01⁺¹') 'a rough estimate and its end time fit a narrow running card'
@@ -332,7 +333,8 @@ function Get-Queue {
     [pscustomobject]@{jobDir='legacy'; status='done'}
     [pscustomobject]@{jobDir='from-cli'; cpuBatchId='foreign'; status='running'}
     [pscustomobject]@{jobDir='first'; cpuBatchId='a'; status='done'; mode='solve-only'; solvedFile='a.mph';created='2026-12-15T21:00:00+08:00'}
-    [pscustomobject]@{jobDir='second'; cpuBatchId='a'; status='running';created='2026-12-16T12:00:00+08:00'}
+    [pscustomobject]@{jobDir='second'; cpuBatchId='a'; status='running';created='2026-12-16T12:00:00+08:00'
+        pid=3456; workerStartUtc='2026-12-16T04:00:01.0000000Z'}
     [pscustomobject]@{jobDir='other-window'; cpuBatchId='b'; status='pending'}
     [pscustomobject]@{jobDir='third'; cpuBatchId='c'; status='pending';waitReason='等待核数';created='2026-12-16T02:00:00Z'}
 }
@@ -350,6 +352,7 @@ $session.UnionWith([string[]]@('first','second','third'))
 $snap = Get-TerminalSnapshot $session
 $snap = Get-TerminalSnapshot $session $snap
 Assert ($snap.Rows[0].RoughEta -and $snap.Rows[0].Eta -eq 65 -and $snap.Rows[1].Stage -eq '等待核数') 'live rows distinguish a rough ETA from a pending resource wait'
+Assert ($snap.Rows[0].WorkerPid -eq 3456 -and $snap.Rows[0].WorkerStart -eq [datetimeoffset]::Parse('2026-12-16T12:00:01+08:00').ToFileTime()) 'sampler uses the recorded PID plus UTC process creation time'
 Assert (($snap.Rows.Dir -join ',') -eq 'second,third,first' -and $script:logReads -eq 2 -and $snap.Total -eq 6 -and $snap.Ended -eq 2 -and
     $script:reads -eq 2) 'sort by absolute submission time before indexing live rows, reuse snapshots across ticks'
 $same = @([pscustomobject]@{id=0;created='bad'},[pscustomobject]@{id=1;created='2026-12-16T10:00:00Z'},

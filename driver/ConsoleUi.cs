@@ -22,8 +22,94 @@ namespace ComsolCli
         public bool CanDismiss { get { return Status == "done" || Status == "killed"; } }
         public bool CanArchive { get { return !String.IsNullOrEmpty(SourceName) && (CanDismiss || Status == "failed"); } }
         public int Group = -1, Pct = -1;
+        public int WorkerPid;
+        public long WorkerStart;
         public double Elapsed = -1, Eta = -1;
         public DateTime At;
+    }
+
+    // A solve PID belongs to the recorder. Count its COMSOL descendants too.
+    // Only read times for the visible session's verified worker trees.
+    internal sealed class WorkerCpu
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+        struct Entry {
+            public uint Size, Usage;
+            public int Pid;
+            public UIntPtr Heap;
+            public uint Module, Threads;
+            public int Parent, Priority;
+            public uint Flags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst=260)] public string Name;
+        }
+        [DllImport("kernel32")] static extern SafeFileHandle CreateToolhelp32Snapshot(uint flags, uint pid);
+        [DllImport("kernel32", CharSet=CharSet.Unicode)] static extern bool Process32First(SafeFileHandle snapshot, ref Entry entry);
+        [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool Process32Next(SafeFileHandle snapshot, ref Entry entry);
+        [DllImport("kernel32")] static extern SafeFileHandle OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32")] static extern bool GetProcessTimes(SafeFileHandle proc, out long start, out long exit, out long kernel, out long user);
+
+        readonly Dictionary<int,long> starts = new Dictionary<int,long>();
+        long cpu, at;
+        public double Cores = -1;
+        public long WorkerStart;
+
+        bool ReadTree(int pid, long parentStart, Dictionary<int,List<int>> children) {
+            long start, exit, kernel, user;
+            using (var proc = OpenProcess(0x1000, false, pid)) { // QUERY_LIMITED_INFORMATION
+                if (proc.IsInvalid || !GetProcessTimes(proc, out start, out exit, out kernel, out user) || exit != 0)
+                    return false;
+            }
+            if (parentStart == 0 && Math.Abs(start - WorkerStart) > 2 * TimeSpan.TicksPerMillisecond) return false;
+            if (start < parentStart || starts.ContainsKey(pid)) return true; // Reused parent PID
+            starts.Add(pid,start);
+            cpu += kernel + user;
+            List<int> list;
+            if (children.TryGetValue(pid,out list))
+                foreach (int child in list) if (!ReadTree(child,start,children)) return false;
+            return true;
+        }
+
+        static Dictionary<int,List<int>> Children() {
+            var tree = new Dictionary<int,List<int>>();
+            using (var snapshot = CreateToolhelp32Snapshot(2,0)) { // TH32CS_SNAPPROCESS
+                var entry = new Entry { Size=(uint)Marshal.SizeOf(typeof(Entry)) };
+                if (snapshot.IsInvalid || !Process32First(snapshot,ref entry)) return null;
+                do {
+                    List<int> list;
+                    if (!tree.TryGetValue(entry.Parent,out list)) tree[entry.Parent] = list = new List<int>();
+                    list.Add(entry.Pid);
+                } while (Process32Next(snapshot,ref entry));
+                if (Marshal.GetLastWin32Error() != 18) return null; // ERROR_NO_MORE_FILES
+            }
+            return tree;
+        }
+
+        internal static Dictionary<int,WorkerCpu> Read(UiJob[] jobs, Dictionary<int,WorkerCpu> before) {
+            var result = new Dictionary<int,WorkerCpu>();
+            Dictionary<int,List<int>> tree = null;
+            foreach (var job in jobs) {
+                if (job.Status != "running" || job.WorkerPid <= 0 || job.WorkerStart <= 0) continue;
+                if (tree == null && (tree=Children()) == null) break;
+                var next = new WorkerCpu { WorkerStart=job.WorkerStart };
+                if (!next.ReadTree(job.WorkerPid,0,tree)) continue;
+                next.at = Stopwatch.GetTimestamp();
+                result[job.WorkerPid] = next;
+                WorkerCpu prior;
+                if (!before.TryGetValue(job.WorkerPid,out prior) || next.cpu < prior.cpu ||
+                    next.starts.Count != prior.starts.Count) continue;
+                double seconds = (next.at-prior.at)/(double)Stopwatch.Frequency;
+                if (seconds <= 0 || seconds > 4) continue;
+                // An arriving/exiting child changes the cumulative total. Start a
+                // fresh interval rather than report a fictitious spike or zero.
+                bool same = true;
+                foreach (var pair in next.starts) {
+                    long start;
+                    if (!prior.starts.TryGetValue(pair.Key,out start) || start != pair.Value) { same = false; break; }
+                }
+                if (same) next.Cores = (next.cpu-prior.cpu) / (seconds*TimeSpan.TicksPerSecond);
+            }
+            return result;
+        }
     }
 
     // Identical movement, number input, scrolling and selection for any catalogue.
@@ -148,6 +234,9 @@ namespace ComsolCli
         readonly string version;
         readonly CpuGroup[] layout;
         CpuGroup[] sample;
+        long sampleTick;
+        string sampledAt = "";
+        Dictionary<int,WorkerCpu> workerCpu = new Dictionary<int,WorkerCpu>();
         // Only this terminal's rows reach the UI. Hiding a result never issues a queue command.
         readonly HashSet<string> dismissed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly List<int> jobHits = new List<int>();
@@ -317,7 +406,21 @@ namespace ComsolCli
             }
             dirty = true;
         }
-        public void SetSample(CpuGroup[] next) { lock (sync) { sample = next; dirty = true; } }
+        public void SetSample(CpuGroup[] next) {
+            lock (sync) {
+                sample = next;
+                sampleTick = Stopwatch.GetTimestamp();
+                sampledAt = next == null ? "" : DateTime.Now.ToString("HH:mm:ss",CultureInfo.InvariantCulture);
+                dirty = true;
+            }
+        }
+        void ExpireSample() {
+            if ((sample == null && workerCpu.Count == 0) || Stopwatch.GetTimestamp()-sampleTick < 4*Stopwatch.Frequency) return;
+            sample = null;
+            sampledAt = "";
+            workerCpu = new Dictionary<int,WorkerCpu>();
+            dirty = true;
+        }
         public void Notify(string message) {
             lock (sync) {
                 busy = false;
@@ -356,6 +459,7 @@ namespace ComsolCli
             commands.Add(cmd);
         }
         void Submit(bool stayOnCreate) {
+            ExpireSample();
             Models.CommitNumbers();
             recipes.CommitNumbers();
             if (Models.Count == 0) {
@@ -567,6 +671,18 @@ namespace ComsolCli
             return count == 0 ? -1 : (int)Math.Round(100 * (1 - idle / count), MidpointRounding.AwayFromZero);
         }
         string Usage(int i) { int n = Load(i); return n < 0 ? "--%" : n + "%"; }
+        string SampleLabel {
+            get { return monitor && inner >= 60 ? "采样 " + (sample == null ? "--:--:--" : sampledAt) : ""; }
+        }
+        string JobCpu(UiJob j) {
+            string group = j.Group < 0 ? "" : "G" + j.Group;
+            if (j.Status != "running") return group;
+            WorkerCpu reading;
+            string cores = "--";
+            if (workerCpu.TryGetValue(j.WorkerPid,out reading) && reading.WorkerStart == j.WorkerStart && reading.Cores >= 0)
+                cores = reading.Cores.ToString("0.0",CultureInfo.InvariantCulture);
+            return (group.Length == 0 ? "" : group + "  ") + "作业 " + cores + " 核";
+        }
         // Pad/truncate at terminal cell boundaries; keep identifying suffixes of long model names.
         string Name(string text, int size) {
             if (size < 13 || Width(text ?? "") <= size) return Fit(text, size);
@@ -669,6 +785,7 @@ namespace ComsolCli
             bool focused = !monitor && pane == 2;
             bool single = layout.Length == 1;
             string total = single ? "" : "总占用 " + Usage(-1);
+            if (!single && SampleLabel.Length > 0) total = SampleLabel + "    " + total;
             string auto = monitor ? "" : " " + (cpu == 0 ? (focused ? pointer : tick) : " ") + " 自动 ";
             cpuAutoWidth = Width(auto);
             int gap = inner >= 66 ? 2 : 1;
@@ -697,6 +814,7 @@ namespace ComsolCli
                 if (i > cpuFirst) line += Base + Spaces(gap);
                 line += Group(i, cpuWidth - gap);
             }
+            if (single && SampleLabel.Length > 0) line += Muted + "   " + SampleLabel;
             lines.Add(line);
         }
         void ArchivePage(List<string> lines, int h) {
@@ -766,7 +884,7 @@ namespace ComsolCli
         string Record(UiJob j, bool here, bool archived = false) {
             string bg = here ? CursorBg : Surface;
             string tail = j.Elapsed < 0 ? "" : Duration(j.Elapsed) + " ";
-            if (j.Status == "pending" && j.Group >= 0) tail = "  G" + j.Group + "  " + Usage(j.Group) + " ";
+            if (j.Status == "pending" && j.Group >= 0) tail = "  " + JobCpu(j) + " ";
             string stage = " " + j.Stage + "  ";
             if (inner >= (archived ? 60 : 78) && !string.IsNullOrEmpty(j.When))
                 tail = "  " + j.When + "  " + tail.PadLeft(10);
@@ -778,11 +896,11 @@ namespace ComsolCli
             string color = StatusColor(j);
             string mark = here ? " " + pointer : "  ";
             string stage = " " + j.Stage + "  ";
-            string group = j.Group < 0 ? "" : "  G" + j.Group + "  " + Usage(j.Group) + " ";
+            string group = "  " + JobCpu(j) + " ";
             if (inner >= 78 && !string.IsNullOrEmpty(j.When)) group = "  " + j.When + "  " + group.PadLeft(10);
             string bg = here ? CursorBg : Surface;
             lines.Add(Paint(Teal, bg, true) + mark + Paint(color, bg, true) + stage +
-                Paint(Ink, bg, here) + Name(j.Name, inner - 2 - Width(stage) - group.Length) + Paint(Quiet, bg) + group);
+                Paint(Ink, bg, here) + Name(j.Name, inner - 2 - Width(stage) - Width(group)) + Paint(Quiet, bg) + group);
             string pct = j.Pct < 0 ? "  --" : (j.Pct + "%").PadLeft(4);
             lines.Add("  " + JobMeter(j.Pct, inner - 9, j.Export) + Paint(color, Canvas, true) + "  " + pct);
             string clocks = "+" + Duration(j.Elapsed) + (j.RoughEta ? "  粗估 " : "  ~") + Duration(j.Eta) + "  ";
@@ -930,6 +1048,7 @@ namespace ComsolCli
         public string[] Frame(int w, int h) {
             lock (sync) {
                 width = w; height = h;
+                ExpireSample();
                 dirty = false;
                 if (w < 42 || h < 12)
                     return new string[] { Accent + Fit(Product + " " + version, w), Base + Fit("请放大窗口至 43 列、12 行", w) };
@@ -1022,7 +1141,10 @@ namespace ComsolCli
         void Draw() {
             int w = Console.WindowWidth - 1, h = Console.WindowHeight;
             bool resize = w != width || h != height;
-            lock (sync) if (!resize && !dirty) return;
+            lock (sync) {
+                ExpireSample();
+                if (!resize && !dirty) return;
+            }
             string[] next = Frame(w, h);
             var buffer = new StringBuilder();
             if (resize) buffer.Append(Base + Esc + "2J");
@@ -1141,8 +1263,22 @@ namespace ComsolCli
         }
         void SampleLoop() {
             while (!stop.WaitOne(0)) {
-                try { SetSample(CpuGroups.Sample(stop)); }
-                catch { SetSample(null); if (stop.WaitOne(3000)) break; }
+                CpuGroup[] groups = null;
+                try { groups = CpuGroups.Sample(stop); }
+                catch (Exception) { if (stop.WaitOne(1000)) break; }
+                if (stop.WaitOne(0)) break;
+                UiJob[] visible;
+                Dictionary<int,WorkerCpu> prior;
+                lock (sync) { visible = monitor ? jobs : null; prior = workerCpu; }
+                Dictionary<int,WorkerCpu> next = null;
+                if (visible != null) {
+                    try { next = WorkerCpu.Read(visible,prior); }
+                    catch (Exception) { } // Restricted desktops can deny process queries.
+                }
+                lock (sync) {
+                    workerCpu = next ?? new Dictionary<int,WorkerCpu>();
+                    SetSample(groups);
+                }
             }
         }
         public bool Start() {

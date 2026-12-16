@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.4.1" src="https://img.shields.io/badge/version-v2.4.1-70DCC5?style=flat-square"></a>
+  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.4.2" src="https://img.shields.io/badge/version-v2.4.2-70DCC5?style=flat-square"></a>
   <img alt="Windows PowerShell 5.1" src="https://img.shields.io/badge/Windows-PowerShell%205.1-87B7FA?style=flat-square">
   <img alt="COMSOL 6.1–6.4" src="https://img.shields.io/badge/COMSOL-6.1%E2%80%936.4-F2BE70?style=flat-square">
 </p>
@@ -21,7 +21,7 @@
 
 ![作业进度页。金色为求解，绿色为导出，右侧显示本阶段预计完成时刻。作业与 CPU 数据为模拟示例。](assets/terminal-progress.png)
 
-<p align="center"><sub>金色为求解，绿色为导出。右侧显示本阶段预计完成时刻。界面预览使用模拟数据。</sub></p>
+<p align="center"><sub>金色为求解，绿色为导出。顶部显示整组 CPU 占用率，作业行显示平均占用的逻辑核数。界面预览使用模拟数据。</sub></p>
 
 ## 第一次运行
 
