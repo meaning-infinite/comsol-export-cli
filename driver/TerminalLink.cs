@@ -16,7 +16,7 @@ namespace ComsolCli {
 
     public sealed class LinkScreen {
         public int Revision;
-        public string Status, Note;
+        public string Status, Note, Stage;
         public string[] Choices, Items;
         public int Percent;
         public bool Active;
@@ -41,7 +41,7 @@ namespace ComsolCli {
         int revision, percent=-1;
         public TerminalLink(string models) {
             folder=models;
-            Display("start","添加设备","首次配对后，打开 TUI 自动重连。","我的电脑    生成邀请","课题组电脑    粘贴邀请并配对");
+            StartPage();
         }
         void Display(string mode,string title,string detail,params string[] options) {
             lock(gate) {
@@ -54,7 +54,7 @@ namespace ComsolCli {
         public LinkScreen Read(int old) {
             lock(gate) {
                 if(old==revision)return null;
-                return new LinkScreen{Revision=revision,Status=status,Note=note,Choices=choices,Items=items,Percent=percent,
+                return new LinkScreen{Stage=stage,Revision=revision,Status=status,Note=note,Choices=choices,Items=items,Percent=percent,
                     Active=thread!=null&&stage!="error"&&stage!="closed"&&stage!="saved"&&stage!="forget"};
             }
         }
@@ -73,7 +73,7 @@ namespace ComsolCli {
                 }
             }
             if(names.Count==0)throw new IOException();
-            Display("address","我的电脑  /  选择校园网卡",paired?"选择新地址，保留原配对。":"只监听选中的地址，邀请有效期 3 分钟。",names.ToArray());
+            Display("address","控制端 · 选择接收连接的网卡",paired?"选择新地址，保留原配对。":"只监听选中的地址，邀请有效期 3 分钟。",names.ToArray());
         }
         static string Clean(string s) {
             var b=new StringBuilder();
@@ -100,6 +100,23 @@ namespace ComsolCli {
             lock(gate) {
                 if(stopped||rev!=revision||index<0||index>=choices.Length)return;
                 try {
+                    if(stage=="ready"){
+                        if(personal && index==0)return;
+                        int pos=index-(personal?1:0);
+                        if(pos==1){Permissions();return;}
+                        if(pos==2){OpenNetwork=true;Dispose();return;}
+                        if(pos==3){leaving=true;Display("closing","正在断开","等待对端结束本次会话。","立即关闭");return;}
+                        index=0;
+                    }
+                    if(stage=="vpnListen"&&index==0){CopyRoute();return;}
+                    if((stage=="waiting"&&index==1)||(stage=="vpnListen"&&index==2)){
+                        OpenNetwork=true;Dispose();return;
+                    }
+                    if(stage=="browse"){StepBrowser(index,false);return;}
+                    if(stage=="policy"){ChangePermission(index);return;}
+                    if(stage=="routes"||stage=="routeAddress"){RouteChoice(index);return;}
+                    if(stage=="start"&&index==2||stage=="saved"&&index==3){Permissions();return;}
+                    if(stage=="saved"&&index==4){RoutePage();return;}
                     if(stage=="saved"){
                         if(index==0)ConnectSaved();
                         else if(index==1)Display("forget","取消配对","仅在本机删除授权，下次连接需要重新配对。","保留配对","确认删除");
@@ -107,7 +124,7 @@ namespace ComsolCli {
                         else {
                             IPAddress next;
                             if(!IPAddress.TryParse(Clipboard.GetText().Trim(),out next)||!ValidAddress(next)){
-                                note="请先复制我的电脑上的新地址。";revision++;return;
+                                note="先复制控制端显示的新地址。";revision++;return;
                             }
                             ReplaceAddress(next);
                         }
@@ -115,7 +132,8 @@ namespace ComsolCli {
                     }
                     if(stage=="forget"){
                         if(index==0){Saved("配对已保留");return;}
-                        File.Delete(profile);paired=false;Dispose();return;
+                        File.Delete(profile);paired=false;Dispose();
+                        File.Delete(profile+".route");File.Delete(PolicyFile);return;
                     }
                     if(stage=="grant"){
                         if(index==0){Dispose();return;}
@@ -123,7 +141,10 @@ namespace ComsolCli {
                     }
                     if(stage=="start"&&index==0){Interfaces();return;}
                     if(stage=="start"){
-                        Display("grant","授权我的电脑","允许对方在专属目录提交 COMSOL 作业、查看进度并取回结果。","取消","信任此设备并配对");return;
+                        string code=Clipboard.GetText().Trim();
+                        if(!code.StartsWith(Signature,StringComparison.Ordinal)||code.Length>240){note="剪贴板没有邀请。先在控制端点「复制邀请」。";revision++;return;}
+                        pendingInvite=code;
+                        Display("grant","计算端 · 确认授权","对方可在专属目录提交作业和取回结果。Agent 默认关闭。","取消","授权并连接");return;
                     }
                     if(stage=="address"){
                         IPAddress ip=addresses[index];
@@ -138,53 +159,39 @@ namespace ComsolCli {
                         data.SetText(invitation,TextDataFormat.UnicodeText);
                         data.SetData("ExcludeClipboardContentFromMonitorProcessing",false,new MemoryStream(new byte[4]));
                         Clipboard.SetDataObject(data,true,3,60);copied=invitation;
-                        note=stage=="invite"?"已复制，请在课题组电脑选择「粘贴邀请并配对」。":"已复制，请在课题组电脑选择「粘贴新地址」。";
+                        note=stage=="invite"?"到计算端，按 F3 选择「计算端」。":"到计算端点「粘贴新地址」。";
                         revision++;return;
                     }
                     if(stage=="ready"&&index==0){
-                        string path;
-                        if(personal){
-                            using(var pick=new OpenFileDialog{InitialDirectory=folder,Filter="COMSOL 模型 (*.mph)|*.mph",RestoreDirectory=true,CheckFileExists=true}){
-                                if(pick.ShowDialog()!=DialogResult.OK)return;
-                                path=pick.FileName;
-                            }
-                        } else path=Pick("选择要回传的结果文件夹");
-                        if(path.Length==0)return;
-                        source=path;Display("busy","准备清单","请核对将要发送的文件。","断开连接");return;
+                        if(personal)Browse("model",folder,folder);
+                        else Browse("result",ExportRoot,ExportRoot);
+                        return;
                     }
                     if(stage=="review"||stage=="receive"){
                         if(index==1&&stage=="receive"){
-                            destination=Pick("选择接收位置。文件将存入新子目录。");
-                            if(destination.Length==0)return;
+                            destination=personal?OutputRoot:Path.Combine(PairRoot,"models");
+                            Directory.CreateDirectory(destination);Batch.Local(destination);
                         }
                         answer=index==1?"yes":"no";
                         Display("busy","正在处理","请保持连接。","断开连接");
                         Monitor.PulseAll(gate);return;
                     }
-                    if(stage=="ready"){
-                        leaving=true;Display("closing","正在断开","等待对端结束本次会话。","立即关闭");return;
-                    }
                     Dispose();
                 } catch(Exception) {
-                    note=stage=="start"?"请先复制我的电脑生成的完整邀请。":"操作未完成，请检查剪贴板或本机目录。";revision++;
+                    note=stage=="start"?"先从控制端复制邀请。":"操作未完成，请检查剪贴板或本机目录。";revision++;
                 }
             }
         }
+        string pendingInvite="";
         void StartPair(){
-            string code=Clipboard.GetText().Trim();
-            if(!code.StartsWith(Signature,StringComparison.Ordinal)||code.Length>240){
-                note="请先复制我的电脑生成的邀请。";revision++;return;
-            }
-            Display("busy","课题组电脑","正在验证邀请","取消");
+            string code=pendingInvite;pendingInvite="";
+            Display("busy","计算端 · 正在验证邀请","请保持控制端开启","取消");
             Start(delegate{Join(code);});
-        }
-        static string Pick(string text){
-            using(var d=new FolderBrowserDialog{Description=text})return d.ShowDialog()==DialogResult.OK?d.SelectedPath:"";
         }
         public bool Stopped {get{return stopped;}}
         public void ClearCopy(){
             lock(gate) {
-                if(copied.Length==0||(stage=="invite"||stage=="newAddress")&&!stopped)return;
+                if(copied.Length==0||(stage=="invite"||stage=="newAddress"||stage=="vpnListen")&&!stopped)return;
                 try{if(Clipboard.GetText()==copied)Clipboard.Clear();}catch(Exception){}
                 copied="";
             }
@@ -252,7 +259,7 @@ namespace ComsolCli {
                     else Skipped++;
                 }
             }
-            static void Local(string path){
+            public static void Local(string path){
                 if(!Path.IsPathRooted(path)||path.StartsWith(@"\\")||new DriveInfo(Path.GetPathRoot(path)).DriveType==DriveType.Network)
                     throw new InvalidDataException();
                 for(string p=path;p!=null;p=Path.GetDirectoryName(p))
@@ -303,16 +310,17 @@ namespace ComsolCli {
                 }catch{try{Directory.Delete(temp,true);}catch(IOException){}throw;}
             }
         }
-        string Role { get{return personal?"我的电脑":"课题组电脑";} }
+        string Role { get{return personal?"控制端":"计算端";} }
         void Ready(string msg){
-            Display("ready",personal?"课题组电脑":"我的电脑",msg,personal?"单独发送模型":"手动回传结果文件夹","断开连接");
+            if(personal)Display("ready","本机是控制端",msg,"进入远程工作区","单独发送模型","Agent 权限","切换网络线路（断开当前连接）","断开连接");
+            else Display("ready","本机是计算端",msg,"发送结果文件夹","访问范围与 Agent 权限","切换网络线路（断开当前连接）","断开连接");
         }
         bool Confirm(Batch b,bool incoming){
             lock(gate){
                 answer=destination="";items=b.Names.ToArray();
                 Display(incoming?"receive":"review",Role+(incoming?"  /  收到文件":"  /  确认发送"),
                     items.Length+" 个文件  ·  "+b.Size+" B"+(b.Skipped>0?"  ·  跳过 "+b.Skipped+" 项":""),
-                    incoming?"拒绝接收":"取消发送",incoming?"选择接收目录":"确认发送");
+                    incoming?"拒绝接收":"取消发送",incoming?(personal?"接收到 output":"接收到配对工作区"):"确认发送");
                 DateTime end=DateTime.UtcNow.AddMinutes(3);
                 while(answer==""&&!stopped){
                     if(DateTime.UtcNow>end)throw new TimeoutException();
@@ -372,7 +380,7 @@ namespace ComsolCli {
                 b.Add(Utf8.GetString(ReadBytes(r,size)),r.ReadInt32(),!personal);
             }
             b.Digest=ReadBytes(r,32);
-            if(!Confirm(b,true)){w.Write((byte)0);Ready("已拒绝接收");return;}
+            if((!personal&&!Allows(2,false))||!Confirm(b,true)){w.Write((byte)0);Ready("已拒绝接收");return;}
             w.Write((byte)1);Payload(r.BaseStream,b,false);
             string saved;
             try{saved=b.Save(destination,!personal);}
@@ -398,7 +406,7 @@ namespace ComsolCli {
         void Loop(SslStream stream){
             stream.ReadTimeout=240000;stream.WriteTimeout=30000;
             var r=new BinaryReader(stream);var w=new BinaryWriter(stream);
-            Ready(reconnects==0?(personal?"按 Ctrl+D 切换到课题组电脑，直接提交作业。":"已授权对方在独立工作区提交作业。"):"已重连，请核对进度后再提交。");
+            Ready(reconnects==0?(personal?"进入远程工作区，选好模型后按 Enter 提交。":"本机运行作业。远程只能使用配对工作区。"):"已重连，请核对进度后再提交。");
             while(!stopped){
                 if(personal)ClientExchange(r,w);else ServerExchange(r,w);
                 if(personal){SendBatch(r,w);ReceiveBatch(r,w);Thread.Sleep(300);}

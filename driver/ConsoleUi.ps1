@@ -2,6 +2,7 @@
 . (Join-Path $PSScriptRoot 'TerminalState.ps1')
 . (Join-Path $PSScriptRoot 'TerminalUpdates.ps1')
 . (Join-Path $PSScriptRoot 'Workspace.ps1')
+. (Join-Path $PSScriptRoot 'AgentControl.ps1')
 # Console input and rendering run independently. Only this thread touches the queue.
 function Get-TerminalCatalog([string]$folder) {
     $archive = Join-Path $folder 'archive'
@@ -254,6 +255,7 @@ function Start-Terminal {
     $linkRev = -1
     $pairFile = Join-Path $session.Folder 'device.pair'
     $workspace = New-WorkspaceState
+    $agent = @{Files=@{};Pipe=$null;Ticket=0}
     try {
         $opened = $false
         if ($window -and $ui.PSObject.Methods['StartWindow']) {
@@ -269,7 +271,7 @@ function Start-Terminal {
             Restore-TerminalSession $session $restart 3>$null
             if ($session.Dirs.Count) { $ui.Submitted($session.Focus) }
         } catch { $ui.Notify($_.Exception.Message) }
-        if ([IO.File]::Exists($pairFile)) {
+        if ([IO.File]::Exists($pairFile) -or [IO.File]::Exists($pairFile+'.access')) {
             try { $link = New-WorkspaceLink $Models $pairFile $true }
             catch { $ui.Notify('配对信息未加载，请在设置中查看远程连接') }
         }
@@ -304,14 +306,17 @@ function Start-Terminal {
                             if ($request.Mode -eq -1 -and !$link) {
                                 $link = New-WorkspaceLink $Models $pairFile $false
                             } elseif ($link -and $request.Mode -ge 0) {
-                                $link.Choose($request.Mode,$request.Groups[0])
+                                $nav = if ($request.Groups.Length -gt 1) { $request.Groups[1] } else { 0 }
+                                $link.Navigate($request.Mode,$request.Groups[0],$nav)
                                 if ($link.Stopped) {
+                                    $routes = $link.OpenNetwork
                                     if (![IO.File]::Exists($pairFile)) {
                                         $ui.ForgetRemote()
                                         Close-WorkspaceState $workspace
                                         $workspace=New-WorkspaceState
                                     }
                                     $link = New-WorkspaceLink $Models $pairFile $false
+                                    if ($routes) { $link.RoutePage() }
                                     $linkRev = -1
                                 }
                             }
@@ -373,10 +378,12 @@ function Start-Terminal {
                     if ($link.Personal) { Step-WorkspaceClient $link $workspace $ui $catalog }
                     elseif ($link.Online) { Step-WorkspaceServer $link $workspace $session $ui $controllers }
                 } catch { $ui.Notify('远程工作区刷新失败，请检查连接和目录') }
+                try { Step-Agent $agent $link $workspace $session $ui $controllers }
+                catch { $ui.Notify('Agent 通道不可用，请检查是否已有本目录的 TUI 在运行') }
                 $screen = $link.Read($linkRev)
                 if ($screen) {
                     $linkRev = $screen.Revision
-                    $ui.SetLink($linkRev,$screen.Status,$screen.Note,$screen.Choices,$screen.Items,$screen.Percent,$screen.Active)
+                    $ui.SetLink($linkRev,$screen.Status,$screen.Note,$screen.Choices,$screen.Items,$screen.Percent,$screen.Active,$screen.Stage)
                 }
             }
             try { Step-TerminalUpdate $updates $ui }
@@ -413,6 +420,7 @@ function Start-Terminal {
         if ($ui.Remote) { $ui.SwitchDevice($false) }
         Save-TerminalSession $session $ui $saveName
     } finally {
+        if ($agent.Pipe) { $agent.Pipe.Dispose() }
         if ($link) { $link.Dispose() }
         Close-WorkspaceState $workspace
         $ui.Dispose()

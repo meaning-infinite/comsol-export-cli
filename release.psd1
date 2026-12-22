@@ -10,6 +10,7 @@
     }
     Required = @('driver/Launch.bat','driver/Start-Cli.ps1','driver/ConsoleUi.cs','driver/TerminalWindow.cs','driver/TerminalTheme.cs','driver/ConsoleUi.ps1','driver/TerminalState.ps1','driver/TerminalUpdates.ps1','driver/Submission.ps1','driver/CpuGroups.cs','driver/CpuPlacement.ps1','driver/SweepProgress.cs','driver/terminal-profile.json','driver/Invoke-BatchSolve.ps1','driver/ExportDriver.java','driver/ExportDriver.class','driver/ExportDriver$Handler.class',
         'driver/TerminalLink.cs','driver/PairedWorkspace.cs','driver/Workspace.ps1',
+        'driver/LinkAccess.cs','driver/LinkRoutes.cs','driver/AgentControl.ps1','driver/AgentMcp.ps1','driver/AgentPipe.cs',
         'driver/PerformanceLog.cs','driver/ExportDriver$Job.class','driver/ExportDriver$SolUse.class','driver/ExportDriver$CsvStream.class',
         'driver/ExportDriver$SliceSink.class','driver/ExportDriver$JobFailure.class','driver/ModelArchive.ps1',
         'modules/table.psd1','modules/spectrum.psd1','modules/bigtable.psd1','modules/image.psd1',

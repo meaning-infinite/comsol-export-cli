@@ -5,7 +5,7 @@ $repo=Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'driver/CpuPlacement.ps1')
 . (Join-Path $repo 'driver/ConsoleUi.ps1')
 Import-CliRuntime
-$script:CliVersion='v2.7.0'
+$script:CliVersion='v2.8.0'
 $base=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_devices_'+[guid]::NewGuid().ToString('N'))
 $modelsHome=Join-Path $base 'models'
 $JobsDir=Join-Path $base 'output'
@@ -27,16 +27,49 @@ function ConvertTo-TerminalRow($job) {
 }
 function Open-QueueGuard { [IO.MemoryStream]::new() }
 function Submit-Terminal($request,$catalog,$terminalSession,$view) {
-    if($Root -ne $base -or $catalog.Source.Count -ne 1 -or $request.Mode -ne 1 -or $catalog.Source[0].Name -ne '样本.mph'){throw 'wrong submission'}
+    if($Root -ne $base -and $Root -ne $expectedRoot -or $catalog.Source.Count -ne 1 -or $request.Mode -ne 1 -or $catalog.Source[0].Name -ne '样本.mph'){throw 'wrong submission'}
     $script:dispatches++
+    if($expectedRoot){
+        $testJob=[IO.Directory]::CreateDirectory((Join-Path $JobsDir 'mock')).FullName
+        [IO.File]::WriteAllText((Join-Path $testJob 'remote.csv'),'OK,28')
+        $script:items=@([pscustomobject]@{jobDir=$testJob;name='remote';status='done'})
+        $view.Submitted($testJob,$false,1)
+    }
 }
+# Same transport in both directions, with the fixture restricted to loopback.
+$source=(@('TerminalLink.cs','PairedWorkspace.cs','LinkAccess.cs','LinkRoutes.cs')|ForEach-Object {
+    [IO.File]::ReadAllText((Join-Path $repo "driver/$_"))
+}) -join [Environment]::NewLine
+$source=$source.Replace('if(!ValidAddress(ip)||port<1024)','if(!IPAddress.IsLoopback(ip)||port<1024)')
+$source+=@'
+namespace ComsolCli {
+    using System;
+    using System.Net;
+    using System.Threading;
+    public sealed partial class TerminalLink {
+        public static void PairFixture(TerminalLink a,TerminalLink b){
+            a.personal=true;
+            a.Start(delegate{a.Host(IPAddress.Loopback);});
+            for(int i=0;i<300&&a.Read(-1).Stage!="invite";i++)Thread.Sleep(50);
+            if(a.Read(-1).Stage!="invite")throw new Exception("invite");
+            string code=a.invitation;
+            b.Start(delegate{b.Join(code);});
+            for(int i=0;i<300&&(!a.Online||!b.Online);i++)Thread.Sleep(50);
+            if(!a.Online||!b.Online)throw new Exception("pair");
+            lock(a.gate)a.agentMask=15;
+            lock(b.gate)b.agentMask=7;
+        }
+    }
+}
+'@
+Add-Type -TypeDefinition $source -ReferencedAssemblies System.dll,System.Core.dll,System.Security.dll,System.Windows.Forms.dll
 $dispatches=0
 try {
     $pair=New-WorkspaceLink $modelsHome (Join-Path $base 'device.pair') $false
     $ui.SetCatalog(@('本机一','本机二'),@(),@('本机配方'))
     $ui.SetSample($groups)
     $ui.SetDevice($true,$true,$true,'2 ms')
-    Send-Key D $true; Send-Key S; Send-Key Enter
+    Send-Key D $true; Send-Key Enter
     $switch=$ui.Next(0)
     Verify-Device ($switch.Kind -eq 'Switch' -and $switch.Mode -eq 1) 'Ctrl+D and switch by keyboard'
     $ui.SwitchDevice($true)
@@ -56,7 +89,7 @@ try {
     Verify-Device ($state.Frame.Jobs.Count -eq 1 -and !$json.Contains('别人的结果') -and !$json.Contains('TEMP_devices_')) 'workspace scope and privacy'
     Show-Workspace $state ([pscustomobject]@{Source=@()}) $ui
     $frame=$ui.Frame(115,30)-join ''
-    Verify-Device ($frame.Contains('样本.mph') -and $frame.Contains('课题组电脑') -and !$frame.Contains('本机一')) 'remote catalog'
+    Verify-Device ($frame.Contains('样本.mph') -and $frame.Contains('远程计算') -and !$frame.Contains('本机一')) 'remote catalog'
     Send-Key Enter
     $cmd=$ui.Next(0)
     Verify-Device ($cmd.Kind -eq 'Submit' -and $cmd.Remote) 'submit stays on selected device'
@@ -81,7 +114,124 @@ try {
     Verify-Device ($null -eq $ui.Next(0)) 'never fall back to local submission'
     $ui.SwitchDevice($false)
     Verify-Device (($ui.Frame(115,30)-join '').Contains('本机一')) 'original local catalog restored'
+    $ui.SetDevice($true,$true,$false,'')
+    Send-Key D $true
+    Verify-Device ($ui.Next(0).Kind -eq 'Link') 'worker skips device dropdown'
+    $ui.SetLink(10,'发送结果文件夹','output',[string[]]@(1..100),@(),-1,$true,'browse')
+    $null=$ui.Frame(88,24)
+    Send-Key End;Send-Key Spacebar
+    $nav=$ui.Next(0)
+    Verify-Device ($nav.Groups[0] -eq 99 -and $nav.Groups[1] -eq 2) 'inline folder navigation'
+    $Root=$base
+    $Models=$dir
+    $agent=@{Files=@{};Pipe=$null}
+    $session=$state.Session
+    $controllers=[Collections.ArrayList]::new()
+    function Call-Fixture($name,$params) {
+        $call=[pscustomobject]@{tool=$name;params=[pscustomobject]$params}
+        Invoke-AgentCommand $call $agent $pair $state $session $ui $controllers
+    }
+    function Verify-Denied($name,$params) {
+        $denied=$false
+        try {$null=Call-Fixture $name $params} catch {$denied=$true}
+        Verify-Device $denied "denied $name"
+    }
+    Verify-Denied get_workspace @{target='local'}
+    $pair.Navigate($pair.Read(-1).Revision,2,0)
+    foreach ($i in 0,1,2,3){$pair.Navigate($pair.Read(-1).Revision,$i,0)}
+    Verify-Device ($pair.AgentMask -eq 15) 'agent grants'
+    $list=Call-Fixture get_workspace @{target='local'}
+    Verify-Device ($list.models.Count -eq 1 -and $list.models[0].name -eq '样本.mph') 'scoped model'
+    Verify-Denied get_workspace @{target='remote'}
+    Verify-Denied run_shell @{target='local'}
+    Verify-Denied submit_job @{target='local';model='..\outside.mph';mode='solve'}
+    Verify-Denied submit_job @{target='local';model=$list.models[0].id;mode='solve';script='unlisted'}
+    $reply=Call-Fixture submit_job @{target='local';model=$list.models[0].id;mode='solve'}
+    Verify-Device ($reply.submitted -and $dispatches -eq 2) 'agent submit mock'
+    $jobId=(Call-Fixture get_jobs @{target='local'}).jobs[0].id
+    [IO.File]::WriteAllText((Join-Path $jobpath 'table.csv'),'数据,42')
+    [IO.File]::WriteAllText((Join-Path $jobpath 'secret.key'),'ignored')
+    Verify-Denied read_result @{target='local';job=$jobId}
+    $null=Call-Fixture download_results @{target='local';job=$jobId}
+    $tables=Call-Fixture read_result @{target='local';job=$jobId}
+    Verify-Device ($tables.files.Count -eq 1) 'result allowlist'
+    $rows=Call-Fixture read_result @{target='local';job=$jobId;file=$tables.files[0].id}
+    Verify-Device ($rows.text -eq '数据,42') 'read table'
+    Verify-Denied read_result @{target='local';job=$jobId;file='..\secret.key'}
+    Step-Agent $agent $pair $state $session $ui $controllers
+    $psi=[Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName=Join-Path $PSHOME 'powershell.exe'
+    $psi.Arguments='-NoProfile -NonInteractive -File "'+(Join-Path $repo 'driver\AgentMcp.ps1')+'"'
+    $psi.UseShellExecute=$false
+    $psi.CreateNoWindow=$true
+    $psi.RedirectStandardInput=$psi.RedirectStandardOutput=$psi.RedirectStandardError=$true
+    $psi.StandardOutputEncoding=[Text.Encoding]::UTF8
+    $proc=[Diagnostics.Process]::Start($psi)
+    try {
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}')
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_workspace","arguments":{"target":"local"}}}')
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_shell","arguments":{}}}')
+        $proc.StandardInput.Close()
+        for ($i=0;$i -lt 500 -and !$proc.HasExited;$i++) {
+            Step-Agent $agent $pair $state $session $ui $controllers
+            Start-Sleep -Milliseconds 25
+        }
+        if (!$proc.HasExited) {throw 'MCP timeout'}
+        if ($proc.ExitCode) {throw $proc.StandardError.ReadToEnd()}
+        $parts=@($proc.StandardOutput.ReadToEnd().Trim() -split '\r?\n' | ForEach-Object {ConvertFrom-Json -InputObject $_})
+        Verify-Device ($parts.Count -eq 4 -and $parts[0].result.serverInfo.name -eq 'comsol-tui' -and $parts[1].result.tools.Count -eq 5 -and $parts[3].error.code -eq -32602) 'MCP handshake'
+        Verify-Device ($parts[2].result.content[0].text.Contains('样本.mph')) 'MCP stdio to controller'
+    } finally {
+        if (!$proc.HasExited) {$proc.Kill()}
+        $proc.Dispose()
+    }
+    $remoteBase=[IO.Directory]::CreateDirectory((Join-Path $base 'compute')).FullName
+    $worker=New-WorkspaceLink $modelsHome (Join-Path $remoteBase 'device.pair') $false
+    $client=New-WorkspaceLink $Models (Join-Path $base 'controller.pair') $false
+    [ComsolCli.TerminalLink]::PairFixture($client,$worker)
+    $peerState=New-WorkspaceState
+    $serverState=New-WorkspaceState
+    $workerSession=@{Folder=$remoteBase}
+    function Pump-Remote($check) {
+        for ($i=0;$i -lt 500;$i++) {
+            Step-WorkspaceServer $worker $serverState $workerSession $ui $controllers
+            Step-WorkspaceClient $client $peerState $ui $null
+            if (& $check) {return}
+            Start-Sleep -Milliseconds 25
+        }
+        throw 'remote timeout'
+    }
+    function Invoke-FixtureRemote($name,$params) {
+        $params.target='remote'
+        $call=[pscustomobject]@{tool=$name;params=[pscustomobject]$params}
+        Invoke-AgentCommand $call $agent $client $peerState $session $ui $controllers
+    }
+    Pump-Remote {$peerState.Frame}
+    $remoteList=Invoke-FixtureRemote get_workspace @{}
+    Verify-Device ($remoteList.models.Count -eq 1) 'remote agent catalog'
+    $expectedRoot=$serverState.Root
+    $null=Invoke-FixtureRemote submit_job @{model=$remoteList.models[0].id;mode='solve'}
+    Pump-Remote {$peerState.AgentDone}
+    $submitted=$peerState.AgentDone
+    Verify-Device ($submitted.Accepted -and $submitted.Job.Length -eq 64 -and $dispatches -eq 3) 'remote agent -> upload -> mock scheduler'
+    $peerState.AgentDone=$null
+    Pump-Remote {$peerState.Frame.Jobs.Count -eq 1}
+    $remoteJob=(Invoke-FixtureRemote get_jobs @{}).jobs[0].id
+    Verify-Device ($remoteJob -eq $submitted.Job) 'remote progress'
+    $null=Invoke-FixtureRemote download_results @{job=$remoteJob}
+    Pump-Remote {$peerState.AgentDone}
+    $receipt=$peerState.AgentDone
+    Verify-Device ($receipt.Accepted -and [IO.File]::ReadAllText((Join-Path $receipt.LocalFolder 'remote.csv')) -eq 'OK,28') 'remote result received and verified'
+    $agent.Files['remote|'+$remoteJob]=$receipt.LocalFolder
+    $resultList=Invoke-FixtureRemote read_result @{job=$remoteJob}
+    $page=Invoke-FixtureRemote read_result @{job=$remoteJob;file=$resultList.files[0].id}
+    Verify-Device ($page.text -eq 'OK,28') 'remote agent readback'
 } finally {
+    if($worker){$worker.Dispose()}
+    if($client){$client.Dispose()}
+    if($agent.Pipe){$agent.Pipe.Dispose()}
     $ui.Dispose()
     if($pair){$pair.Dispose()}
     if((Split-Path -Parent $base) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and [IO.Path]::GetFileName($base) -match '^TEMP_devices_[0-9a-f]{32}$'){

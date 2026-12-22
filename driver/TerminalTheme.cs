@@ -340,9 +340,9 @@ namespace ComsolCli
                     bool sel=i==ui.deviceIndex,current=(i==0&&!ui.remote)||(i==1&&ui.remote);
                     if(sel)Box(g,x+U(3),top+U(2),w-U(11),step-U(4),U(8),Focus,0x38736f);
                     if(current)g.FillEllipse(Brush(Mint),x+U(15),cy-U(4),U(8),U(8));
-                    string title=i==0?"我的电脑":i==1?"课题组电脑":ui.remembered?"管理设备":"＋ 添加设备";
+                    string title=i==0?"本机计算":i==1?"远程计算":ui.remembered?"连接设置":"＋ 添加设备";
                     Label(g,title,sel?strong:body,sel?Mint:i==2?Sky:Text,x+U(32),top,w-U(42),step);
-                    string state=i==0?"本机":i==1?(ui.linked&&ui.canRemote?ui.latency:ui.remembered?"离线":"未配对"):"F2";
+                    string state=i==0?"本地运行":i==1?(ui.linked&&ui.canRemote?ui.latency:ui.remembered?"离线":"未配对"):"F3";
                     Label(g,state,small,i==1&&ui.linked?Mint:Soft,x,top,w-U(22),step,StringAlignment.Far);
                 }
             }
@@ -361,7 +361,7 @@ namespace ComsolCli
                     x+=side;w-=side;
                 }
                 if(ui.linkPage){
-                    Label(g,"远程连接",nav,Text,x,y,w,h);
+                    Label(g,ui.linkStage=="browse"?"选择文件与目录":ui.linkStage=="policy"?"访问权限":"远程连接",nav,Text,x,y,w,h);
                     Label(g,ui.linked?"已连接":ui.remembered?"已配对":"未配对",strong,ui.linked?Mint:Soft,x,y,w-U(8),h,StringAlignment.Far);
                     int row=ui.settingY*h;
                     Label(g,ui.linkTitle,strong,Text,x+U(8),row,w-U(12),h);
@@ -372,8 +372,30 @@ namespace ComsolCli
                         int size=h*ui.linkStep,margin=ui.linkStep==2?U(4):1;
                         Box(g,x,row+margin,w,size-margin*2,U(8),sel?Focus:Card,sel?0x38736f:Edge);
                         if(sel)Symbol(g,"arrow",Mint,x+U(10),row+size/2,U(16));
-                        Label(g,ui.linkActions[j],sel?strong:body,sel?Mint:Text,x+U(35),row,w-U(48),size);
+                        string action=ui.linkActions[j];
+                        bool toggle=ui.linkStage=="policy"&&(action.EndsWith("    开")||action.EndsWith("    关"));
+                        bool folder=ui.linkStage=="browse"&&action.StartsWith("▸  ");
+                        if(toggle){
+                            bool on=action.EndsWith("开");
+                            int sw=U(38), sh=Math.Min(U(20),size-6), sx=x+w-sw-U(16), sy=row+(size-sh)/2;
+                            Box(g,sx,sy,sw,sh,sh/2,on?Mint:Edge);
+                            g.FillEllipse(Brush(on?Card:Text),sx+(on?sw-sh:0)+3,sy+3,sh-6,sh-6);
+                            action=action.Substring(0,action.Length-5);
+                        }
+                        if(folder){
+                            int fx=x+U(34),fy=row+size/2;
+                            Box(g,fx,fy-U(8),U(9),U(6),2,Gold);
+                            Box(g,fx,fy-U(5),U(18),U(12),2,Gold);
+                            action=action.Substring(3);
+                        }
+                        Label(g,action,sel?strong:body,sel?Mint:Text,x+U(folder?62:35),row,w-U(toggle?110:folder?78:48),size);
                         row+=size;
+                    }
+                    if(ui.linkCount>0 && ui.linkCount<ui.linkActions.Length){
+                        int height=ui.linkCount*h*ui.linkStep;
+                        int thumb=Math.Max(U(12),height*ui.linkCount/ui.linkActions.Length);
+                        int offset=(height-thumb)*ui.linkTop/(ui.linkActions.Length-ui.linkCount);
+                        Box(g,x+w+U(3),ui.linkY*h+offset,U(4),thumb,U(2),Mint);
                     }
                     if(ui.linkPct>=0){
                         int width=w-U(84);

@@ -3,10 +3,15 @@
 function New-WorkspaceLink([string]$folder,[string]$file,[bool]$resume) {
     if (!('ComsolCli.TerminalLink' -as [type])) {
         $src = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'TerminalLink.cs')) + [Environment]::NewLine +
-               [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'PairedWorkspace.cs'))
+               [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'PairedWorkspace.cs')) + [Environment]::NewLine +
+               [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'LinkAccess.cs')) + [Environment]::NewLine +
+               [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'LinkRoutes.cs'))
         Add-Type -TypeDefinition $src -ReferencedAssemblies System.dll,System.Core.dll,System.Security.dll,System.Windows.Forms.dll -ErrorAction Stop
     }
-    [ComsolCli.TerminalLink]::new($folder,$file,$resume)
+    $connection=[ComsolCli.TerminalLink]::new($folder,$file,$resume)
+    $connection.McpEntry=Join-Path $PSScriptRoot 'AgentMcp.ps1'
+    if ($JobsDir) { $connection.ConfigurePaths($JobsDir) }
+    $connection
 }
 
 function New-WorkspaceState {
@@ -20,6 +25,7 @@ function Close-WorkspaceState($state) {
 
 function Get-WorkspaceFolders([string]$base) {
     if (![IO.Directory]::Exists($base)) { return }
+    if (![ComsolCli.TerminalLink]::Inside([IO.Path]::GetDirectoryName($base),$base)) {throw 'unsafe model root'}
     foreach ($dir in [IO.Directory]::EnumerateDirectories($base,'模型_*')) {
         if ([IO.Path]::GetFileName($dir) -notmatch '^模型_\d{8}_\d{6}_[0-9a-f]{8}$' -or
             ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint)) { continue }
@@ -35,7 +41,7 @@ function Get-WorkspaceJobId([string]$path) {
     finally { $sha.Dispose() }
 }
 function Get-WorkspaceRows($state) {
-    $prefix=Join-Path $state.Root 'output\'
+    $prefix=if($state.LocalOutput){$state.LocalOutput}else{Join-Path $state.Root 'output\'}
     $prefix=$prefix.TrimEnd('\')+'\'
     $jobs=@(Get-Queue | Where-Object {
         $_.jobDir -and [IO.Path]::GetFullPath($_.jobDir).StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)
@@ -58,32 +64,40 @@ function Publish-Workspace($link,$state,$ui) {
     if (!$cpu) { $cpu=[ComsolCli.CpuGroups]::Topology() }
     $groups=@(foreach ($g in $cpu) { @{Id=[int]$g.Id; Count=$g.Count; Idle=$g.Idle} })
     $models=@(Get-WorkspaceFolders (Join-Path $state.Root 'models') | Sort-Object Id -Descending | Select-Object -First 512 -Property Id,Name)
+    $models=@($models | Where-Object { $link.ModelAllowed($_.Id) })
     $recipes=@(Get-Recipes -NamesOnly | ForEach-Object { [string]$_.Name })
     $rows=@(Get-WorkspaceRows $state)
-    $view=@{Groups=$groups; Models=$models; Recipes=$recipes; Jobs=$rows; Tick=[datetime]::UtcNow.Ticks}
+    $view=@{Protocol=28; AllowUpload=$link.Allows(2,$false); AgentMask=$link.AgentMask; RemoteMask=$link.RemoteMask; Groups=$groups; Models=$models; Recipes=$recipes; Jobs=$rows; Tick=[datetime]::UtcNow.Ticks}
     $link.Publish((ConvertTo-Json -InputObject $view -Compress -Depth 5))
 }
 
-function Invoke-WorkspaceRequest($q,$state,$ui,$controllers) {
+function Invoke-WorkspaceRequest($q,$state,$ui,$controllers,$localModel=$null) {
     # These local variables are dynamically scoped to the existing submission pipeline.
-    $Root=$state.Root
-    $Models=Join-Path $Root 'models'
-    $JobsDir=Join-Path $Root 'output'
+    if (!$localModel) {
+        $Root=$state.Root
+        $Models=Join-Path $Root 'models'
+        $JobsDir=Join-Path $Root 'output'
+    }
     if ($q.Action -eq 3) {
         if (!$state.Map.ContainsKey($q.Job)) { throw 'unknown job' }
         $job=$state.Map[$q.Job]
         if ($job.status -ne 'done') { throw 'not complete' }
         $path=if ($job.resultDir) { $job.resultDir } else { $job.jobDir }
         $full=[IO.Path]::GetFullPath($path)
-        if (!$full.StartsWith($JobsDir+'\',[StringComparison]::OrdinalIgnoreCase) -or ![IO.Directory]::Exists($full)) { throw 'result outside workspace' }
+        if (![ComsolCli.TerminalLink]::Inside($JobsDir,$full) -or ![IO.Directory]::Exists($full)) { throw 'result outside workspace' }
         $q.LocalFolder=$full
         return
     }
     if ($q.Action -notin 1,2 -or $q.Mode -notin 0,1,2) {throw 'request'}
+    if ($localModel) {
+        if (!$q.Agent -or ![ComsolCli.TerminalLink]::AllowedFile($Models,$localModel.FullName)) {throw 'model'}
+        $source=@($localModel)
+    } else {
     $entry=@(Get-WorkspaceFolders $Models | Where-Object { $_.Id -ceq $q.Model })
     if ($entry.Count -ne 1) {throw 'model'}
     $source=@(Get-ModelFiles $entry[0].Dir | Where-Object { $_.FullName -eq [IO.Path]::Combine($entry[0].Dir,$entry[0].Name) })
     if ($source.Count -ne 1) {throw 'model changed'}
+    }
     $known=@(Get-Recipes -NamesOnly)
     $recipes=@(foreach ($name in $q.Recipes) {
         $found=@($known | Where-Object { $_.Name -ceq $name })
@@ -121,6 +135,7 @@ function Step-WorkspaceServer($link,$state,$session,$ui,$controllers) {
         $state.Key=$link.Workspace
         $state.Root=Join-Path $session.Folder ('workspaces\'+$state.Key)
         foreach ($name in 'models','output') { [void][IO.Directory]::CreateDirectory((Join-Path $state.Root $name)) }
+        foreach ($name in 'models','output') {if (![ComsolCli.TerminalLink]::Inside($state.Root,(Join-Path $state.Root $name))) {throw 'directory'}}
         $state.Session=[pscustomobject]@{Folder=$state.Root;Dirs=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);Leases=@{};Focus=''}
         $state.Map=@{}
         $state.Next=[datetime]::MinValue
@@ -128,6 +143,8 @@ function Step-WorkspaceServer($link,$state,$session,$ui,$controllers) {
     $q=$link.Take()
     if ($q) {
         try {
+            if (!$link.Allows($q.Action,$q.Agent)) {throw 'denied'}
+            if ($q.Action -ne 3 -and !$link.ModelAllowed($q.Model)) {throw 'scope'}
             Invoke-WorkspaceRequest $q $state $ui $controllers
             $q.Accepted=$true
         } catch { $q.Accepted=$false }
@@ -147,6 +164,13 @@ function ConvertTo-WorkspaceText([string]$value) {
 function Show-Workspace($state,$catalog,$ui) {
     if (!$ui.Remote -or !$state.Frame) {return}
     $view=$state.Frame
+    if ($view.Restricted) {
+        $ui.SetCatalog(@(),@(),@())
+        $ui.SetJobs(@())
+        $state.Rows=@(); $state.Models=@(); $state.Recipes=@(); $state.Revision=''
+        $ui.Notify('计算端已关闭远程访问')
+        return
+    }
     $groups=[ComsolCli.CpuGroup[]]@(foreach ($g in $view.Groups) {
         if ($g.Count -lt 1 -or $g.Count -gt 64) {throw 'group'}
         [ComsolCli.CpuGroup]@{Id=[uint16]$g.Id;Count=[int]$g.Count;Idle=[double]$g.Idle}
@@ -156,7 +180,7 @@ function Show-Workspace($state,$catalog,$ui) {
     $choices=[string[]]@(foreach($name in $view.Recipes) {ConvertTo-WorkspaceText $name})
     $items=@(
         foreach($m in $catalog.Source){
-            if (!$m.Missing) { [pscustomobject]@{Label=('本机  '+$m.Name);Key=$m.FullName;Local=$true;Entry=$m.Entry} }
+            if (!$m.Missing -and ($view.Protocol -ne 28 -or $view.AllowUpload)) { [pscustomobject]@{Label=('本机  '+$m.Name);Key=$m.FullName;Local=$true;Entry=$m.Entry} }
         }
         foreach($m in $view.Models){
             if($m.Id -notmatch '^模型_\d{8}_\d{6}_[0-9a-f]{8}$'){throw 'model id'}
@@ -187,7 +211,8 @@ function Show-Workspace($state,$catalog,$ui) {
     $ui.SetJobs($rows)
 }
 function Invoke-WorkspaceClient($link,$state,$cmd,$ui,$catalog) {
-    if(!$ui.Remote -or !$link -or !$link.Online -or !$link.Personal -or !$state.Frame) {throw '课题组电脑离线'}
+    if(!$ui.Remote -or !$link -or !$link.Online -or !$link.Personal -or !$state.Frame) {throw '远程连接已断开'}
+    if ($state.Frame.Restricted) {throw '计算端已关闭远程访问'}
     switch($cmd.Kind){
         'History' { $ui.SetHistory([ComsolCli.UiJob[]]@($state.Rows|Where-Object {$_.Status -in 'done','failed','killed'}));return }
         'ListArchive' { $ui.SetArchive(@());$ui.Notify('远程模型保留在工作区');return }
@@ -202,7 +227,7 @@ function Invoke-WorkspaceClient($link,$state,$cmd,$ui,$catalog) {
         'Download' {
             $q=[ComsolCli.WorkspaceRequest]::new()
             $q.Action=3;$q.Job=$cmd.JobDir
-            $q.LocalFolder=Join-Path $JobsDir '课题组电脑'
+            $q.LocalFolder=Join-Path $JobsDir '远程计算'
         }
         'Submit' {
             if($cmd.Models.Length -ne 1){throw '远程每次请选择一个模型'}
@@ -227,7 +252,9 @@ function Invoke-WorkspaceClient($link,$state,$cmd,$ui,$catalog) {
 function Step-WorkspaceClient($link,$state,$ui,$catalog) {
     $done=$link.Finish()
     if($done){
-        if($done.Accepted -and $done.Action -ne 3){
+        if ($done.Agent) {
+            $state.AgentDone=$done
+        } elseif($done.Accepted -and $done.Action -ne 3){
             if ($done.Mode -ne 1 -and $done.Job -match '^[a-f0-9]{64}$') { $state.Awaiting[$done.Job]=$true }
             $ui.Submitted($done.Job,$state.Stay,1)
             $ui.SetJobs([ComsolCli.UiJob[]]$state.Rows)
@@ -250,7 +277,7 @@ function Step-WorkspaceClient($link,$state,$ui,$catalog) {
             if($job.Status -in 'failed','killed'){$state.Awaiting.Remove($job.Dir);continue}
             if($job.Status -ne 'done'){continue}
             $q=[ComsolCli.WorkspaceRequest]::new()
-            $q.Action=3;$q.Job=$job.Dir;$q.LocalFolder=Join-Path $JobsDir '课题组电脑'
+            $q.Action=3;$q.Job=$job.Dir;$q.LocalFolder=Join-Path $JobsDir '远程计算'
             if($link.Queue($q)){$state.Receiving=$true;$state.Awaiting.Remove($job.Dir)}
             break
         }

@@ -37,7 +37,7 @@ namespace ComsolCli {
             }
         }
         void Saved(string message){
-            Display("saved","已配对",message,"重新连接","取消配对",personal?"更换网卡地址":"粘贴新地址");
+            Display("saved",Role+" · 已配对",message,"重新连接","取消配对",personal?"更换直连网卡":"粘贴新地址",personal?"Agent 权限":"访问范围与 Agent 权限","网络线路");
         }
         void ReplaceAddress(IPAddress next){
             if(!ValidAddress(next))throw new InvalidDataException();
@@ -63,7 +63,7 @@ namespace ComsolCli {
             }finally{Array.Clear(data,0,data.Length);if(File.Exists(tmp))File.Delete(tmp);}
             if(personal){
                 invitation=next.ToString();
-                Display("newAddress","我的电脑","将新地址发到课题组电脑，配对保持不变。","复制新地址","重新连接");
+                Display("newAddress","控制端 · 地址已更新","在计算端粘贴新地址，无需重新配对。","复制新地址","重新连接");
             }else Saved("地址已更新，原配对已保留。");
         }
         static readonly byte[] Purpose=Utf8.GetBytes("COMSOL TUI paired workspace 1");
@@ -85,7 +85,7 @@ namespace ComsolCli {
                     File.WriteAllBytes(temp,encrypted);
                     File.Move(temp,profile);
                 }finally{if(File.Exists(temp))File.Delete(temp);}
-                workspace=id.ToString("N");paired=true;
+                workspace=id.ToString("N");paired=true;LoadPermissions();
             }
         }
         void ConnectSaved(){
@@ -107,12 +107,13 @@ namespace ComsolCli {
                     }
                 }finally{Array.Clear(plain,0,plain.Length);}
                 try {
+                    LoadPermissions();LoadRoute();
                     if(personal){
                         using(var cert=new X509Certificate2(pfx,(string)null,X509KeyStorageFlags.UserKeySet)){
                             if(!Same(pin,Hash(cert.RawData)))throw new AuthenticationException();
-                            Listen(ep,cert,pfx,secret,true);
+                            if(reverse!=null)ReverseConnect(cert,secret);else Listen(ep,cert,pfx,secret,true);
                         }
-                    }else Dial(ep,pin,secret,true);
+                    }else if(reverse!=null)ReverseListen(pin,secret);else Dial(ep,pin,secret,true);
                 }finally{Array.Clear(pfx,0,pfx.Length);Array.Clear(secret,0,secret.Length);}
             });
         }
@@ -142,8 +143,8 @@ namespace ComsolCli {
                     w.Write(ep.Address.GetAddressBytes());w.Write((ushort)ep.Port);w.Write(pin);w.Write(secret);
                     invitation=Signature+Convert.ToBase64String(stream.ToArray());
                 }
-                Display("invite","我的电脑","在课题组电脑打开设置，选择「粘贴邀请并配对」。","复制一次性邀请","取消");
-            }else Display("waiting","课题组电脑","等待对方打开 TUI","停止连接");
+                Display("invite","控制端 · 等待配对","复制邀请后，在运行 COMSOL 的电脑按 F3。","复制邀请","取消");
+            }else Display("waiting","控制端 · 等待计算端","打开计算端 TUI 即可连接。","停止连接","网络线路");
             DateTime until=DateTime.UtcNow.AddMinutes(3);
             int failures=0;
             while(!stopped){
@@ -214,7 +215,7 @@ namespace ComsolCli {
                     }
                 }catch(SocketException){if(!known)throw;}
                 catch(TimeoutException){if(!known)throw;}
-                Display("waiting","我的电脑","等待对方上线 · 自动重试","停止连接");
+                Display("waiting","计算端 · 等待控制端","正在重试，检查控制端是否在线。","停止连接","网络线路");
                 int delay=Math.Min(150,10<<Math.Min(4,retry++));
                 for(int i=0;i<delay&&!stopped;i++)Thread.Sleep(100);
             }
@@ -232,7 +233,7 @@ namespace ComsolCli {
         public string Model,Job,LocalFile,LocalFolder;
         public string[] Recipes;
         public volatile bool Completed;
-        public bool Accepted;
+        public bool Accepted,Agent;
         public string Result="";
     }
     public sealed partial class TerminalLink {
@@ -246,7 +247,7 @@ namespace ComsolCli {
             lock(gate){
                 if(!online||!personal||stage!="ready"||request!=null||finished!=null||source!="")return false;
                 request=q;
-                Display("busy",q.Action==3?"取回结果":"提交作业","课题组电脑","断开连接");
+                Display("busy",q.Action==3?"取回结果":"提交作业","目标 · 远程计算端","断开连接");
                 return true;
             }
         }
@@ -293,7 +294,7 @@ namespace ComsolCli {
                 catch(Exception){q.Result="无法读取本机模型，单次上限 64 MiB";Complete(q);q=null;}
             }
             var clock=System.Diagnostics.Stopwatch.StartNew();
-            w.Write((byte)(q==null?0:q.Action));
+            w.Write((byte)(q==null?0:q.Action+(q.Agent?8:0)));
             if(q!=null){
                 if(q.Action==3)PutText(w,q.Job);
                 else {
@@ -310,7 +311,7 @@ namespace ComsolCli {
                         q.LocalFolder=Path.Combine(q.LocalFolder,dir);
                         q.Result="已保存  "+dir+(b.Skipped==0?"":"  ·  跳过 "+b.Skipped+" 项");
                     }catch(Exception){q.Accepted=false;q.Result="无法保存结果，检查接收目录";}
-                }else if(q.Accepted){q.Job=GetText(r,128);q.Result="已提交至课题组电脑";}
+                }else if(q.Accepted){q.Job=GetText(r,128);q.Result="已提交至远程计算端";}
                 else q.Result=q.Action==3?"结果未就绪或超出单次传输范围":"未提交，请检查模型、配方与 CPU 组";
                 Complete(q);
             }
@@ -320,9 +321,10 @@ namespace ComsolCli {
         }
         void ServerExchange(BinaryReader r,BinaryWriter w){
             int op=r.ReadByte();
+            bool agent=(op&8)!=0;if(agent)op-=8;
             if(op>3)throw new InvalidDataException();
             if(op!=0){
-                var q=new WorkspaceRequest{Action=op};
+                var q=new WorkspaceRequest{Action=op,Agent=agent};
                 if(op==3)q.Job=GetText(r,128);
                 else{
                     q.Mode=r.ReadInt32();q.Group=r.ReadInt32();
@@ -333,12 +335,15 @@ namespace ComsolCli {
                     for(int i=0;i<count;i++)q.Recipes[i]=GetText(r,960);
                     if(op==2){
                         var b=ReadFiles(r,true);
-                        string dir=Path.Combine(Path.GetDirectoryName(profile),"workspaces",workspace,"models");
-                        Directory.CreateDirectory(dir);
-                        q.Model=b.Save(dir,true);
+                        if(Allows(op,agent)){
+                            string dir=Path.Combine(PairRoot,"models");
+                            Directory.CreateDirectory(dir);Batch.Local(dir);
+                            q.Model=b.Save(dir,true);
+                        }
                     }else q.Model=GetText(r,128);
                 }
-                lock(gate)incoming=q;
+                if(!Allows(op,agent)||op==1&&!ModelAllowed(q.Model))q.Completed=true;
+                else lock(gate)incoming=q;
                 DateTime limit=DateTime.UtcNow.AddMinutes(2);
                 while(!stopped&&!q.Completed){
                     if(DateTime.UtcNow>limit)throw new TimeoutException();
@@ -346,8 +351,9 @@ namespace ComsolCli {
                 }
                 if(stopped)throw new IOException();
                 Batch result=null;
+                if(!Allows(op,agent))q.Accepted=false;
                 if(op==3&&q.Accepted){
-                    try{result=Batch.Load(q.LocalFolder,false);}catch(Exception){q.Accepted=false;}
+                    try{result=Batch.Load(PermittedResult(q.LocalFolder),false);}catch(Exception){q.Accepted=false;}
                 }
                 w.Write(q.Accepted);
                 if(result!=null)SendFiles(w,result);
@@ -355,7 +361,7 @@ namespace ComsolCli {
                 Ready(q.Accepted?(op==3?"已回传结果":"已接收作业"):"请求未完成");
             }
             string frame;
-            lock(gate)frame=published;
+            lock(gate)frame=Allows(0,false)?published:"{\"Restricted\":true}";
             PutText(w,frame==lastSent?"":frame);lastSent=frame;
         }
     }

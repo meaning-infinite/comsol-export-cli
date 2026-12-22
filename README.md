@@ -1,11 +1,11 @@
 <h1 align="center">COMSOL TUI</h1>
 
 <p align="center">
-  在我的电脑或课题组电脑上批量求解，实时查看进度，取回结果。按 F2 配对，Ctrl+D 切换设备。
+  本机或远程批量求解，实时跟踪进度，取回结果。F3 配对，Ctrl+D 切换计算位置。
 </p>
 
 <p align="center">
-  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.7.0" src="https://img.shields.io/badge/version-v2.7.0-70DCC5?style=flat-square"></a>
+  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.8.0" src="https://img.shields.io/badge/version-v2.8.0-70DCC5?style=flat-square"></a>
   <img alt="Windows PowerShell 5.1" src="https://img.shields.io/badge/Windows-PowerShell%205.1-87B7FA?style=flat-square">
   <img alt="COMSOL 6.1–6.4" src="https://img.shields.io/badge/COMSOL-6.1%E2%80%936.4-F2BE70?style=flat-square">
 </p>
@@ -33,6 +33,13 @@
 提交成功后，已选模型会清空，配方和 CPU 组保留。
 
 已求解模型保存在 `models/solved/`。工具旁会自动创建 `output/`，按模型名存放导出结果和日志。
+
+## 远程计算
+
+- **控制端**发起作业。按 `F3` 复制邀请，在**计算端**按 `F3` 选择「计算端」并授权一次。
+- **控制端**按 `Ctrl+D` 选择「远程计算」，按 `Enter` 提交。导出后自动取回，进度页按 `D` 可单独下载。
+- 换网后，两端在 `F3` 打开「网络线路」。计算端先选内网网卡并复制线路，控制端再粘贴。两端需有可互访的网络。
+- [Agent 接入与权限](docs/API.md#agent)默认关闭。
 
 ## 常用操作
 
