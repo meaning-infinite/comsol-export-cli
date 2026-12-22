@@ -5,7 +5,7 @@ $repo=Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'driver/CpuPlacement.ps1')
 . (Join-Path $repo 'driver/ConsoleUi.ps1')
 Import-CliRuntime
-$script:CliVersion='v2.8.2'
+$script:CliVersion='v2.9.0'
 $base=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_devices_'+[guid]::NewGuid().ToString('N'))
 $modelsHome=Join-Path $base 'models'
 $JobsDir=Join-Path $base 'output'
@@ -204,13 +204,49 @@ try {
         if (!$proc.HasExited) {$proc.Kill()}
         $proc.Dispose()
     }
+    $navUi=[ComsolCli.Terminal]::new($script:CliVersion,$groups)
+    try {
+        $navUi.SetCatalog(@('test.mph'),@(),@('r'))
+        $navUi.SetDevice($true,$true,$true,'1 ms')
+        $navUi.SetLink(1,'控制端','已配对',@('进入远程工作区'),@(),-1,$true,'ready')
+        $navUi.Key('F4',0,$false,$false)
+        Verify-Device ($navUi.Next(0).Groups[1] -eq 4) 'F4 opens routes directly'
+        $navUi.Notify('')
+        $navUi.SetLink(2,'控制端 · 校园直连','选择线路',@('校园  ·  恢复校园直连','校园  ·  更换网卡','飞连  ·  粘贴线路'),@(),-1,$true,'routes')
+        $plain=$navUi.Frame(64,18) -join ''
+        Verify-Device ($plain.Contains('恢复校园直连') -and $plain.Contains('粘贴线路')) 'small terminal keeps both routes'
+        function Read-Layout($name){$navUi.GetType().GetField($name,$flags).GetValue($navUi)}
+        $navUi.GetType().GetField('windowHint',$flags).SetValue($navUi,'窗口')
+        $null=$navUi.Frame(116,25)
+        Verify-Device (Read-Layout 'routeGrid') 'two route panels'
+        $navUi.Key('RightArrow',0,$false,$false)
+        $navUi.Key('Enter',0,$false,$false)
+        Verify-Device ($navUi.Next(0).Groups[0] -eq 2) 'right arrow selects VPN panel'
+        $navUi.Notify('')
+        function Click-Nav($x,$y){
+            $inputType=$navUi.GetType().GetNestedType('Input',[Reflection.BindingFlags]'NonPublic')
+            $click=[Activator]::CreateInstance($inputType)
+            $click.Type=2;$click.Repeat=1;$click.MouseX=[int16]$x;$click.MouseY=[int16]$y
+            $navUi.GetType().GetMethod('Mouse',$flags).Invoke($navUi,@($click))
+        }
+        $left=(Read-Layout 'inset')+(Read-Layout 'settingsX')
+        Click-Nav ($left+(Read-Layout 'settingsSide')+4) (Read-Layout 'linkY')
+        Verify-Device ($navUi.Next(0).Groups[0] -eq 0) 'click campus recovery'
+        $navUi.Notify('')
+        Click-Nav ($left+(Read-Layout 'settingsWidth')-5) ((Read-Layout 'settingY')-1)
+        Verify-Device ($navUi.Next(0).Groups[1] -eq 1) 'visible back button'
+        $navUi.Notify('')
+        $navUi.Key('F6',0,$false,$false)
+        Verify-Device ($navUi.Next(0).Groups[1] -eq 5) 'F6 opens permissions directly'
+    } finally {$navUi.Dispose()}
     $remoteBase=[IO.Directory]::CreateDirectory((Join-Path $base 'compute')).FullName
     $worker=New-WorkspaceLink $modelsHome (Join-Path $remoteBase 'device.pair') $false
     $client=New-WorkspaceLink $Models (Join-Path $base 'controller.pair') $false
     [ComsolCli.TerminalLink]::PairFixture($client,$worker)
     $peerState=New-WorkspaceState
     $serverState=New-WorkspaceState
-    $workerSession=@{Folder=$remoteBase}
+    $workerSession=@{Folder=$remoteBase;Dirs=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)}
+    [void]$workerSession.Dirs.Add($jobpath)
     function Pump-Remote($check) {
         for ($i=0;$i -lt 500;$i++) {
             Step-WorkspaceServer $worker $serverState $workerSession $ui $controllers
@@ -224,6 +260,24 @@ try {
     # Exercise the published stdio interface and named pipe, including asynchronous replies.
     # The fixture never puts a download receipt into the controller on the agent's behalf.
     Pump-Remote {$peerState.Frame}
+    Verify-Device ($peerState.Frame.Jobs.Count -eq 1 -and $peerState.Frame.Jobs[0].MonitorOnly -and $serverState.Map.Count -eq 0) 'only this window is mirrored, no download handle'
+    $mirror=[ComsolCli.Terminal]::new($script:CliVersion,$groups)
+    try {
+        $mirror.SetDevice($true,$true,$true,'2 ms')
+        $mirror.SwitchDevice($true)
+        Show-Workspace $peerState ([pscustomobject]@{Source=@()}) $mirror
+        $mirror.Key('P',0,$false,$false)
+        $imageText=$mirror.Frame(116,28) -join ''
+        Verify-Device ($imageText.Contains('我的结果') -and !$imageText.Contains('别人的结果')) 'remote progress shows real window job, not only CPU'
+        $mirror.Key('D',0,$false,$false)
+        Verify-Device ($null -eq $mirror.Next(0)) 'mirrored jobs cannot download'
+    }finally{$mirror.Dispose()}
+    $worker.Navigate($worker.Read(-1).Revision,1,0)
+    $worker.Navigate($worker.Read(-1).Revision,9,0)
+    Pump-Remote {$peerState.Frame.Jobs.Count -eq 0}
+    $worker.Navigate($worker.Read(-1).Revision,9,0)
+    Pump-Remote {$peerState.Frame.Jobs.Count -eq 1}
+    $worker.Navigate($worker.Read(-1).Revision,0,1)
     $remoteProc=[Diagnostics.Process]::Start($psi)
     # Keep the remote session UTF-8 without a preamble, including Chinese recipe names.
     $writer=[IO.StreamWriter]::new($remoteProc.StandardInput.BaseStream,[Text.UTF8Encoding]::new($false),1024,$true)
@@ -254,10 +308,11 @@ try {
     }
     $remoteList=Invoke-FixtureRemote get_workspace @{}
     Verify-Device ($remoteList.models.Count -eq 1) 'remote agent catalog'
+    Verify-Device ((Invoke-FixtureRemote get_jobs @{}).jobs.Count -eq 0) 'MCP excludes locally mirrored names'
     $expectedRoot=$serverState.Root
     $submitted=Invoke-FixtureRemote submit_job @{model=$remoteList.models[0].id;mode='solve'}
     Verify-Device ($submitted.submitted -and $submitted.job.Length -eq 64 -and $dispatches -eq 3) 'remote MCP -> upload -> mock scheduler'
-    Pump-Remote {$peerState.Frame.Jobs.Count -eq 1}
+    Pump-Remote {$peerState.Frame.Jobs.Count -eq 1 -and !$peerState.Frame.Jobs[0].MonitorOnly}
     $remoteJob=(Invoke-FixtureRemote get_jobs @{}).jobs[0].id
     Verify-Device ($remoteJob -eq $submitted.job) 'remote progress'
     $receipt=Invoke-FixtureRemote download_results @{job=$remoteJob}

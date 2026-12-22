@@ -35,6 +35,8 @@ namespace ComsolCli {
             throw new InvalidDataException();
         }
         int agentMask, peerMask=7;
+        bool shareWindow=true;
+        public bool ShareWindow {get{return shareWindow&&modelScope==""&&resultScope==""&&Allows(0,false);}}
         public const int Inspect=1, Submit=2, Download=4, ReadResult=8;
         public string OutputRoot {get{return outputRoot??Path.Combine(Path.GetDirectoryName(folder),"output");}}
         public string PairRoot {get{return Path.Combine(Path.GetDirectoryName(profile),"workspaces",workspace);}}
@@ -60,7 +62,7 @@ namespace ComsolCli {
             if(profile==null||paired&&workspace.Length==0)return;
             lock(gate){
                 if(permitKey==Identity)return;
-                permitKey=Identity;agentMask=0;peerMask=7;permittedOutput=modelScope=resultScope="";
+                permitKey=Identity;agentMask=0;peerMask=7;shareWindow=true;permittedOutput=modelScope=resultScope="";
                 if(!File.Exists(PolicyFile))return;
                 try{
                     byte[] data=ProtectedData.Unprotect(File.ReadAllBytes(PolicyFile),Purpose,DataProtectionScope.CurrentUser);
@@ -68,6 +70,7 @@ namespace ComsolCli {
                         if(r.ReadString()!=Identity)return;
                         agentMask=r.ReadInt32()&15;peerMask=r.ReadInt32()&7;permittedOutput=r.ReadString();
                         if(r.BaseStream.Position<r.BaseStream.Length){modelScope=r.ReadString();resultScope=r.ReadString();}
+                        if(r.BaseStream.Position<r.BaseStream.Length)shareWindow=r.ReadBoolean();
                     }
                 }catch(Exception){agentMask=peerMask=0;permittedOutput=""; }
             }
@@ -88,7 +91,7 @@ namespace ComsolCli {
             try{
                 using(var data=new MemoryStream())
                 using(var w=new BinaryWriter(data)){
-                    w.Write(Identity);w.Write(agentMask);w.Write(peerMask);w.Write(permittedOutput);w.Write(modelScope);w.Write(resultScope);
+                    w.Write(Identity);w.Write(agentMask);w.Write(peerMask);w.Write(permittedOutput);w.Write(modelScope);w.Write(resultScope);w.Write(shareWindow);
                     File.WriteAllBytes(tmp,ProtectedData.Protect(data.ToArray(),Purpose,DataProtectionScope.CurrentUser));
                 }
                 ReplacePreference(tmp,PolicyFile);
@@ -128,7 +131,7 @@ namespace ComsolCli {
                 return Clean(Path.GetFileName(files[0]))+"    "+date+" "+time;
             }catch(Exception){return null;}
         }
-        void Permissions(){
+        public void Permissions(){
             LoadPermissions();
             var entries=new List<string>();
             bool worker=paired&&!personal;
@@ -143,6 +146,7 @@ namespace ComsolCli {
             entries.Add("Agent    查看模型、配方与进度    "+Flag((agentMask&Inspect)!=0));
             entries.Add("Agent    提交计算    "+Flag((agentMask&Submit)!=0));
             entries.Add("Agent    取回结果    "+Flag((agentMask&Download)!=0));
+            if(worker)entries.Add("同步本窗口作业进度    "+Flag(ShareWindow));
             if(!worker)entries.Add("Agent    读取结果表格    "+Flag((agentMask&ReadResult)!=0));
             if(!worker&&!String.IsNullOrEmpty(McpEntry))entries.Add("复制 MCP 启动命令");
             entries.Add("返回");
@@ -151,6 +155,12 @@ namespace ComsolCli {
         void ChangePermission(int index){
             int offset=paired&&!personal?6:0;
             if(index==choices.Length-1){Home();return;}
+            if(offset>0&&index==9){
+                if(modelScope!=""||resultScope!=""||!Allows(0,false)){
+                    note="当前目录或查看权限受限，仅同步授权范围内的作业。";revision++;return;
+                }
+                shareWindow=!shareWindow;SavePermissions();Permissions();return;
+            }
             if(offset==0&&index==4){
                 Clipboard.SetText("powershell.exe -NoProfile -NonInteractive -File \""+McpEntry+"\"");
                 note="已复制。请在 Agent 的 MCP 设置中添加本地 stdio 服务。";revision++;return;
@@ -166,6 +176,10 @@ namespace ComsolCli {
         }
         void Home(){
             if(online)Ready(personal?"进入远程工作区，选好模型后按 Enter 提交。":"本机接收已授权的远程作业。");
+            else if(backgroundWait!=null){
+                var previous=backgroundWait;backgroundWait=null;
+                Display(previous.Stage,previous.Status,previous.Note,previous.Choices);
+            }
             else if(paired)Saved("已保存配对");
             else StartPage();
         }
@@ -259,14 +273,29 @@ namespace ComsolCli {
         }
         public void Navigate(int rev,int index,int mode){
             lock(gate){
-                if(stopped||rev!=revision)return;
+                if(stopped||rev!=revision&&mode<3)return;
                 try{
+                    if(mode>=3){
+                        if(stage=="busy"||stage=="closing"||stage=="review"||stage=="receive"){
+                            note="当前正在传输或确认文件。请先完成或取消。";revision++;return;
+                        }
+                        if(mode==3){
+                            if(stage!="waiting"&&stage!="vpnListen"&&stage!="invite")Home();
+                            return;
+                        }
+                        if(!paired){note="完成配对后可以切换线路。";revision++;return;}
+                        KeepWaiting();
+                        if(mode==4)RoutePage();
+                        if(mode==5)Permissions();
+                        return;
+                    }
                     if(stage=="browse"&&mode!=0){
                         if(index<0||index>=pickPaths.Length)return;
                         StepBrowser(mode==1?pickPaths.Length-1:index,mode==2);return;
                     }
                     if(mode==1){
-                        if(stage=="routeAddress"){RoutePage();return;}
+                        if(stage=="routeAddress"||paired&&(stage=="address"||stage=="newAddress")){RoutePage();return;}
+                        if(stage=="invite"||stage=="grant"||stage=="error"||stage=="closed"){Dispose();return;}
                         if(stage=="routes"||stage=="policy"||stage=="address"||stage=="grant"||stage=="forget"){Home();return;}
                         if(stage=="review"||stage=="receive"){Choose(rev,0);return;}
                     }

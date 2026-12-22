@@ -97,7 +97,7 @@ function Invoke-AgentCommand($call,$agent,$link,$state,$session,$ui,$controllers
     $local.LocalOutput=$JobsDir
     $local.Session=$session
     if ($tool -in 'get_jobs','download_results') {
-        $rows=@(if ($remote){$frame.Jobs}else{Get-WorkspaceRows $local})
+        $rows=@(if ($remote){$frame.Jobs | Where-Object {!$_.MonitorOnly}}else{Get-WorkspaceRows $local})
         if ($tool -eq 'get_jobs') {
             return @{jobs=@(foreach($j in $rows){@{id=$j.Dir;name=$j.Name;status=$j.Status;stage=$j.Stage;percent=$j.Pct}})}
         }

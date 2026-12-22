@@ -309,7 +309,6 @@ function Start-Terminal {
                                 $nav = if ($request.Groups.Length -gt 1) { $request.Groups[1] } else { 0 }
                                 $link.Navigate($request.Mode,$request.Groups[0],$nav)
                                 if ($link.Stopped) {
-                                    $routes = $link.OpenNetwork
                                     $resumeLine = $link.ReopenRoute
                                     if (![IO.File]::Exists($pairFile)) {
                                         $ui.ForgetRemote()
@@ -317,7 +316,6 @@ function Start-Terminal {
                                         $workspace=New-WorkspaceState
                                     }
                                     $link = New-WorkspaceLink $Models $pairFile $resumeLine
-                                    if ($routes) { $link.RoutePage() }
                                     $linkRev = -1
                                 }
                             }
@@ -377,7 +375,11 @@ function Start-Terminal {
                 $ui.SetDevice($link.Paired,$link.Online,$link.Personal,$link.Latency)
                 try {
                     if ($link.Personal) { Step-WorkspaceClient $link $workspace $ui $catalog }
-                    elseif ($link.Online) { Step-WorkspaceServer $link $workspace $session $ui $controllers }
+                    elseif ($link.Online) {
+                        $oldCount=$workspace.Map.Count
+                        Step-WorkspaceServer $link $workspace $session $ui $controllers
+                        if ($workspace.Map.Count -ne $oldCount) { $last=$null; $snapshot=$null }
+                    }
                 } catch { $ui.Notify('远程工作区刷新失败，请检查连接和目录') }
                 try { Step-Agent $agent $link $workspace $session $ui $controllers }
                 catch { $ui.Notify('Agent 通道不可用，请检查是否已有本目录的 TUI 在运行') }
@@ -408,7 +410,15 @@ function Start-Terminal {
                 $changed = $last -ne $stampNow
                 if ($changed) { $snapshot = $null }
                 if ($changed -or $snapshot.Workers.Count -or -not $watching) {
-                    $snapshot = Get-TerminalSnapshot $session.Dirs $snapshot 3>$null
+                    $tracked=$session.Dirs
+                    if ($workspace.Key -and $link -and !$link.Personal -and $link.Workspace -eq $workspace.Key) {
+                        $tracked=[Collections.Generic.HashSet[string]]::new($session.Dirs,[StringComparer]::OrdinalIgnoreCase)
+                        $tracked.UnionWith([string[]]@($workspace.Map.Values | ForEach-Object {$_.jobDir}))
+                        if ($workspace.Session) {$tracked.UnionWith($workspace.Session.Dirs)}
+                        if ($previousTrackedCount -ne $tracked.Count) {$snapshot=$null}
+                        $previousTrackedCount=$tracked.Count
+                    }
+                    $snapshot = Get-TerminalSnapshot $tracked $snapshot 3>$null
                     $ui.SetJobs($snapshot.Rows,$snapshot.Total,$snapshot.Ended)
                     $last = $stampNow
                 }

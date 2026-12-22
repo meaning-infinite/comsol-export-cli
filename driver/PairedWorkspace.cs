@@ -145,11 +145,12 @@ namespace ComsolCli {
                     invitation=Signature+Convert.ToBase64String(stream.ToArray());
                 }
                 Display("invite","控制端 · 等待配对","复制邀请后，在运行 COMSOL 的电脑按 F3。","复制邀请","取消");
-            }else Display("waiting","控制端 · 等待计算端","打开计算端 TUI 即可连接。","停止连接","网络线路");
+            }else Display("waiting","控制端 · 等待计算端","计算端按 F4 恢复校园直连。若本机地址已更换，请在计算端粘贴新地址。","停止连接","网络线路");
             DateTime until=DateTime.UtcNow.AddMinutes(3);
             int failures=0;
             while(!stopped){
                 if(failures>=8)throw new AuthenticationException();
+                if(known&&reconnects>0)Display("waiting","控制端 · 已掉线","正在等待计算端重新接入。","停止连接","网络线路");
                 while(!stopped&&!listener.Pending()){
                     if(!known&&DateTime.UtcNow>until)throw new TimeoutException();
                     Thread.Sleep(150);
@@ -219,7 +220,7 @@ namespace ComsolCli {
                     }
                 }catch(SocketException){if(!known)throw;}
                 catch(TimeoutException){if(!known)throw;}
-                Display("waiting","计算端 · 等待控制端","正在重试，检查控制端是否在线。","停止连接","网络线路");
+                Display("waiting","计算端 · 等待控制端","正在重试。控制端按 F4 恢复校园直连，地址变更后须重新粘贴。","停止连接","网络线路");
                 int delay=Math.Min(150,10<<Math.Min(4,retry++));
                 for(int i=0;i<delay&&!stopped;i++)Thread.Sleep(100);
             }
@@ -319,12 +320,18 @@ namespace ComsolCli {
                 else q.Result=q.Action==3?"结果未就绪或超出单次传输范围":"未提交，请检查模型、配方与 CPU 组";
                 Complete(q);
             }
-            string frame=GetText(r,1048576);
+            // Only the normal idle poll is short. An accepted submission can take longer.
+            if(q==null)r.BaseStream.ReadTimeout=IdleTimeout;
+            string frame;
+            try{frame=GetText(r,1048576);}
+            finally{if(q==null)r.BaseStream.ReadTimeout=TransferTimeout;}
             if(q==null)Latency=Math.Max(1,clock.ElapsedMilliseconds)+" ms";
             if(frame.Length!=0)lock(gate)received=frame;
         }
         void ServerExchange(BinaryReader r,BinaryWriter w){
+            r.BaseStream.ReadTimeout=IdleTimeout;
             int op=r.ReadByte();
+            r.BaseStream.ReadTimeout=TransferTimeout;
             bool agent=(op&8)!=0;if(agent)op-=8;
             if(op>3)throw new InvalidDataException();
             if(op!=0){

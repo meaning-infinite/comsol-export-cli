@@ -13,6 +13,7 @@ namespace ComsolCli {
     using System.Net;
     using System.Threading;
     public sealed partial class TerminalLink {
+        static volatile bool silence;
         static void Wait(TerminalLink link,string mode){
             for(int i=0;i<220;i++){
                 lock(link.gate){
@@ -141,12 +142,19 @@ namespace ComsolCli {
                 a.Permissions();a.Navigate(a.revision,1,0);
             }
             using(var a=new TerminalLink(root,first,false))using(var b=new TerminalLink(root,second,false)){
-                b.ConnectSaved();Wait(b,"vpnListen");a.ConnectSaved();
+                b.ConnectSaved();Wait(b,"vpnListen");
+                b.Navigate(b.revision,0,4);Wait(b,"routes");
+                if(b.Stopped||b.listener==null)throw new Exception("F4 stopped listener");
+                b.Navigate(b.revision,0,1);Wait(b,"vpnListen");
+                a.ConnectSaved();
                 Wait(a,"ready");Wait(b,"ready");
                 if(!a.HasAgent||b.HasAgent||!b.Allows(2,true))throw new Exception("policy restore");
                 a.Navigate(a.revision,3,0);
                 if(a.stage!="routes"||a.Stopped||!a.Online)throw new Exception("opening routes disconnected");
-                a.Navigate(a.revision,0,0);
+                if(a.routeActions.IndexOf("campus")!=0||a.routeActions.IndexOf("adapter")<0)throw new Exception("route shortcuts");
+                if(ProxyEntry(ep.Address,true)!=ep.Address+"/32"||ProxyEntry(ep.Address,false)!="IP-CIDR,"+ep.Address+"/32,DIRECT,no-resolve")
+                    throw new Exception("proxy entry");
+                a.Navigate(a.revision,a.routeActions.IndexOf("adapter"),0);
                 if(a.stage!="routeAddress"||!ep.Equals(a.proposed))throw new Exception("reuse stored peer");
                 a.Navigate(a.revision,0,1);
                 if(a.stage!="routes")throw new Exception("back to routes");
@@ -172,6 +180,22 @@ namespace ComsolCli {
                 Wait(a,"ready");Wait(b,"ready");Thread.Sleep(950);
                 if(!a.Online||!b.Online||a.leaving)throw new Exception("reconnect after manual disconnect");
                 a.Choose(a.revision,4);Wait(a,"saved");Wait(b,"saved");
+                a.thread.Join(3000);b.thread.Join(3000);
+                b.Navigate(b.revision,0,4);a.Navigate(a.revision,0,4);
+                Wait(b,"routes");Wait(a,"routes");
+                a.Navigate(a.revision,0,0);b.Navigate(b.revision,0,0);
+                Wait(a,"ready");Wait(b,"ready");
+                if(File.Exists(first+".route")||File.Exists(second+".route"))throw new Exception("direct route not restored");
+                var watch=System.Diagnostics.Stopwatch.StartNew();
+                silence=true;
+                try{
+                    while(b.Online&&watch.ElapsedMilliseconds<11500)Thread.Sleep(50);
+                    if(b.Online||b.stage=="ready")throw new Exception("stale connected status");
+                    Console.WriteLine("PASS idle disconnect in "+watch.ElapsedMilliseconds+" ms");
+                }finally{silence=false;}
+                for(int k=0;k<260&&(!b.Online||!a.Online||a.reconnects<1);k++)Thread.Sleep(50);
+                Wait(a,"ready");Wait(b,"ready");
+                a.Choose(a.revision,4);Wait(a,"saved");Wait(b,"saved");
                 a.Choose(a.revision,1);Wait(a,"forget");a.Choose(a.revision,1);
                 if(File.Exists(first)||!File.Exists(second))throw new Exception("forget");
             }
@@ -179,6 +203,8 @@ namespace ComsolCli {
     }
 }
 '@
+# Simulate a silent peer without closing the socket or changing any Windows network settings.
+$source=$source.Replace('if(personal)ClientExchange(r,w);else ServerExchange(r,w);','if(personal){while(silence&&!stopped)Thread.Sleep(50);ClientExchange(r,w);}else ServerExchange(r,w);')
 # Only the local fixture accepts a loopback invitation.
 $source=$source.Replace('return a.Length==4&&','return IPAddress.IsLoopback(ip)||a.Length==4&&')
 $source=$source.Replace('if(!ValidAddress(ip)||port<1024)','if(!IPAddress.IsLoopback(ip)||port<1024)')

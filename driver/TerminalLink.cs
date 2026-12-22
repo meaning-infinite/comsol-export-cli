@@ -43,9 +43,19 @@ namespace ComsolCli {
             folder=models;
             StartPage();
         }
+        LinkScreen backgroundWait;
+        void KeepWaiting(){
+            if(stage=="waiting"||stage=="vpnListen")
+                backgroundWait=new LinkScreen{Stage=stage,Status=status,Note=note,Choices=choices};
+        }
         void Display(string mode,string title,string detail,params string[] options) {
             lock(gate) {
                 if(stopped)return;
+                if(backgroundWait!=null&&(mode=="waiting"||mode=="vpnListen")){
+                    backgroundWait=new LinkScreen{Stage=mode,Status=title,Note=detail,Choices=options};
+                    return;
+                }
+                if(mode=="ready"||mode=="saved"||mode=="error")backgroundWait=null;
                 stage=mode;status=title;note=detail;choices=options;focus=-1;
                 if(mode!="review"&&mode!="receive") items=new string[0];
                 percent=-1;revision++;
@@ -90,7 +100,7 @@ namespace ComsolCli {
                       ex is SocketException?"连接未建立，请核对校园网和系统访问权限。":
                       "连接中断或文件不可用，请重新配对。";
                     if(paired&&reverse!=null&&ex is SocketException&&!personal)Saved("接收地址或端口不可用。请在网络线路重新选择计算端网卡。");
-                    else if(paired)Saved(ex is SocketException&&personal?"地址或端口不可用，请检查原网络或是否重复打开。":"无法连接，请检查网络和已保存的配对。");
+                    else if(paired)Saved(ex is SocketException&&personal?"接收地址不可用。按 F4 更换本机接收地址。":"无法连接，请检查网络和已保存的配对。");
                     else Display("error","配对未完成",why,"返回");
                 } finally {CloseNetwork();}
             });
@@ -111,7 +121,7 @@ namespace ComsolCli {
                     }
                     if(stage=="vpnListen"&&index==0){CopyRoute();return;}
                     if((stage=="waiting"&&index==1)||(stage=="vpnListen"&&index==2)){
-                        OpenNetwork=true;Dispose();return;
+                        KeepWaiting();RoutePage();return;
                     }
                     if(stage=="browse"){StepBrowser(index,false);return;}
                     if(stage=="policy"){ChangePermission(index);return;}
@@ -122,13 +132,7 @@ namespace ComsolCli {
                         if(index==0)ConnectSaved();
                         else if(index==1)Display("forget","取消配对","仅在本机删除授权，下次连接需要重新配对。","保留配对","确认删除");
                         else if(personal)Interfaces();
-                        else {
-                            IPAddress next;
-                            if(!IPAddress.TryParse(Clipboard.GetText().Trim(),out next)||!ValidAddress(next)){
-                                note="先复制控制端显示的新地址。";revision++;return;
-                            }
-                            ReplaceAddress(next);
-                        }
+                        else PasteCampus();
                         return;
                     }
                     if(stage=="forget"){
@@ -149,12 +153,16 @@ namespace ComsolCli {
                     }
                     if(stage=="address"){
                         IPAddress ip=addresses[index];
-                        if(paired){ReplaceAddress(ip);return;}
+                        if(paired){
+                            ReplaceAddress(ip);
+                            CopySetting(ip.ToString(),"已复制。请在计算端按 F4 粘贴控制端新地址。");
+                            UseRoute(null,"",null);return;
+                        }
                         personal=true;
                         Display("busy","正在生成邀请","正在准备配对。","取消");
                         Start(delegate{Host(ip);});return;
                     }
-                    if(stage=="newAddress"&&index==1){ConnectSaved();return;}
+                    if(stage=="newAddress"&&index==1){UseRoute(null,"",null);return;}
                     if((stage=="invite"||stage=="newAddress")&&index==0){
                         var data=new DataObject();
                         data.SetText(invitation,TextDataFormat.UnicodeText);
@@ -192,7 +200,7 @@ namespace ComsolCli {
         public bool Stopped {get{return stopped;}}
         public void ClearCopy(){
             lock(gate) {
-                if(copied.Length==0||(stage=="invite"||stage=="newAddress"||stage=="vpnListen")&&!stopped)return;
+                if(copied.Length==0||(stage=="invite"||stage=="newAddress"||stage=="vpnListen"||stage=="routes")&&!stopped)return;
                 try{if(Clipboard.GetText()==copied)Clipboard.Clear();}catch(Exception){}
                 copied="";
             }
@@ -216,8 +224,17 @@ namespace ComsolCli {
         static byte[] ReadBytes(BinaryReader r,int count){
             byte[] a=r.ReadBytes(count);if(a.Length!=count)throw new EndOfStreamException();return a;
         }
+        const int IdleTimeout=8000,TransferTimeout=240000;
         static void Configure(TcpClient c){
             c.NoDelay=true;c.SendTimeout=c.ReceiveTimeout=12000;
+            // Long file approval waits still need TCP to notice a vanished peer.
+            try{
+                byte[] keep=new byte[12];
+                Buffer.BlockCopy(BitConverter.GetBytes(1),0,keep,0,4);
+                Buffer.BlockCopy(BitConverter.GetBytes(5000),0,keep,4,4);
+                Buffer.BlockCopy(BitConverter.GetBytes(1000),0,keep,8,4);
+                c.Client.IOControl(IOControlCode.KeepAliveValues,keep,null);
+            }catch(SocketException){}catch(NotSupportedException){}
         }
         sealed class Batch {
             public readonly List<string> Names=new List<string>();
@@ -313,8 +330,8 @@ namespace ComsolCli {
         }
         string Role { get{return personal?"控制端":"计算端";} }
         void Ready(string msg){
-            if(personal)Display("ready","本机是控制端",msg,"进入远程工作区","单独发送模型","Agent 权限","网络线路","断开连接");
-            else Display("ready","本机是计算端",msg,"发送结果文件夹","访问范围与 Agent 权限","网络线路","断开连接");
+            if(personal)Display("ready","控制端    "+RouteName,msg,"进入远程工作区","单独发送模型","Agent 权限","网络线路","断开连接");
+            else Display("ready","计算端    "+RouteName,msg,"发送结果文件夹","访问范围与 Agent 权限","网络线路","断开连接");
         }
         bool Confirm(Batch b,bool incoming){
             lock(gate){
@@ -394,10 +411,11 @@ namespace ComsolCli {
             catch(SessionEnded){if(paired)Saved("连接已断开");else Display("closed","已断开","本次会话已结束。","返回");}
             catch(IOException){
                 if(stopped)return false;
+                online=false;Latency="";
                 if(leaving||++reconnects>12)throw;
                 lock(gate){
                     answer=source=destination="";
-                    Display("busy",Role+"  /  正在重连","中断的传输不会自动重发。","断开连接");
+                    Display("waiting",Role+" · 已掉线","自动重连中。未确认的作业请先查进度。","停止连接","网络线路");
                 }
                 return true;
             }
@@ -405,7 +423,7 @@ namespace ComsolCli {
             return false;
         }
         void Loop(SslStream stream){
-            stream.ReadTimeout=240000;stream.WriteTimeout=30000;
+            stream.ReadTimeout=TransferTimeout;stream.WriteTimeout=30000;
             var r=new BinaryReader(stream);var w=new BinaryWriter(stream);
             Ready(reconnects==0?(personal?"进入远程工作区，选好模型后按 Enter 提交。":"本机运行作业。远程只能使用配对工作区。"):"已重连，请核对进度后再提交。");
             while(!stopped){

@@ -19,7 +19,6 @@ namespace ComsolCli {
         string networkId="";
         IPAddress sourceAddress;
         readonly List<string> networkIds=new List<string>();
-        public bool OpenNetwork {get;private set;}
         static bool Internal(IPAddress ip){
             byte[] a=ip.GetAddressBytes();
             return a.Length==4&&(a[0]==10||a[0]==172&&a[1]>=16&&a[1]<=31||
@@ -64,17 +63,93 @@ namespace ComsolCli {
                 ReopenRoute=true;Dispose();
             }else ConnectSaved();
         }
+        readonly List<string> routeActions=new List<string>();
+        string RouteName {get{return reverse==null?"校园直连":"飞连 / VPN";}}
+        void AddRoute(List<string> labels,string id,string title){
+            routeActions.Add(id);labels.Add(title);
+        }
+        IPEndPoint CampusEndpoint(){
+            byte[] plain=ProtectedData.Unprotect(File.ReadAllBytes(profile),Purpose,DataProtectionScope.CurrentUser);
+            try{
+                using(var reader=new BinaryReader(new MemoryStream(plain))){
+                    if(new Guid(ReadBytes(reader,16)).ToString("N")!=workspace||reader.ReadBoolean()!=personal)
+                        throw new InvalidDataException();
+                    return new IPEndPoint(new IPAddress(ReadBytes(reader,4)),reader.ReadUInt16());
+                }
+            }finally{Array.Clear(plain,0,plain.Length);}
+        }
+        static bool AddressPresent(IPAddress ip){
+            foreach(var adapter in NetworkInterface.GetAllNetworkInterfaces()){
+                if(adapter.OperationalStatus!=OperationalStatus.Up)continue;
+                foreach(var ua in adapter.GetIPProperties().UnicastAddresses)if(ip.Equals(ua.Address))return true;
+            }
+            return false;
+        }
+        [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+        [System.Runtime.InteropServices.DllImport("iphlpapi.dll",ExactSpelling=true)]
+        static extern uint GetBestInterface(uint destination,out uint index);
+        // OS routing-table lookup only. This is not proof the peer is reachable.
+        string RouteHint(){
+            string intro="两端选同一线路。恢复校园直连无需重新配对。";
+            if(!personal||reverse==null)return intro;
+            try{
+                uint index;
+                if(GetBestInterface(BitConverter.ToUInt32(reverse.Address.GetAddressBytes(),0),out index)!=0)
+                    return "Windows 未找到到计算端的路由。请检查飞连是否已连接。";
+                string best="",selected=networkId==""?"自动":"指定网卡已离线";
+                foreach(var n in NetworkInterface.GetAllNetworkInterfaces()){
+                    if(n.OperationalStatus!=OperationalStatus.Up||!n.Supports(NetworkInterfaceComponent.IPv4))continue;
+                    if(n.GetIPProperties().GetIPv4Properties().Index==index)best=Clean(n.Name);
+                    if(n.Id==networkId)selected=Clean(n.Name);
+                }
+                if(best!="")return "Windows 首选  "+best+"     /     程序选用  "+selected;
+            }catch(Exception){}
+            return intro;
+        }
+        static string ProxyEntry(IPAddress ip,bool tun){
+            if(!Internal(ip))throw new InvalidDataException();
+            return tun?ip+"/32":"IP-CIDR,"+ip+"/32,DIRECT,no-resolve";
+        }
+        void CopySetting(string value,string tip){
+            var data=new System.Windows.Forms.DataObject();
+            data.SetText(value,System.Windows.Forms.TextDataFormat.UnicodeText);
+            data.SetData("ExcludeClipboardContentFromMonitorProcessing",false,new MemoryStream(new byte[4]));
+            System.Windows.Forms.Clipboard.SetDataObject(data,true,3,60);
+            note=tip;revision++;
+        }
         public void RoutePage(){
             if(!paired)return;
-            if(!online)try{LoadRoute();}catch(Exception){reverse=null;}
+            if(!online&&backgroundWait==null)try{LoadRoute();}catch(Exception){reverse=null;}
+            routeActions.Clear();
             var options=new List<string>();
-            if(personal&&reverse!=null)options.Add("更换出站网卡");
-            options.Add(personal?"粘贴计算端线路":"选择计算端网卡");
-            if(reverse!=null)options.Add("恢复校园直连");
-            options.Add("返回");
-            Display("routes","网络线路 · "+(reverse==null?"校园直连":"VPN / 组网"),
-                personal?(reverse!=null?"计算端地址已保存。换网后可直接改出站网卡。":"先在计算端选择网卡并复制线路。"):
-                "选择控制端可访问的网卡，再复制线路。",options.ToArray());
+            AddRoute(options,"campus","校园  ·  "+(online&&reverse==null?"已连接 · 返回概览":"恢复校园直连"));
+            AddRoute(options,"address","校园  ·  "+(personal?"更换本机接收地址":"粘贴控制端新地址"));
+            if(personal)AddRoute(options,"copyCampus","校园  ·  复制接收地址");
+            AddRoute(options,"vpn","飞连  ·  "+(personal?"粘贴计算端线路":"选择本机接收网卡"));
+            if(reverse!=null){
+                if(personal){
+                    AddRoute(options,"adapter","飞连  ·  更换出站网卡");
+                    AddRoute(options,"exclude","飞连  ·  复制 TUN 排除地址");
+                    AddRoute(options,"rule","飞连  ·  复制规则模式直连条目");
+                }else AddRoute(options,"copyVpn","飞连  ·  复制线路给控制端");
+            }
+            Display("routes",Role+"    "+(online?"已连接":"已选")+" · "+RouteName,
+                RouteHint(),options.ToArray());
+            focus=reverse==null?0:routeActions.IndexOf(personal?"adapter":"copyVpn");
+        }
+        void SelectCampus(){
+            if(online&&reverse==null){Home();return;}
+            if(personal&&!AddressPresent(CampusEndpoint().Address)){
+                Interfaces();note="原地址已失效。选择当前校园网地址后，复制给计算端。";return;
+            }
+            UseRoute(null,"",null);
+        }
+        void PasteCampus(){
+            IPAddress next;
+            if(!IPAddress.TryParse(System.Windows.Forms.Clipboard.GetText().Trim(),out next)||!ValidAddress(next)){
+                note="请先在控制端点击「复制接收地址」。";revision++;return;
+            }
+            ReplaceAddress(next);UseRoute(null,"",null);
         }
         static IPEndPoint ParseRoute(string text){
             if(!text.StartsWith(RoutePrefix,StringComparison.Ordinal)||text.Length>96)return null;
@@ -86,12 +161,28 @@ namespace ComsolCli {
         }
         void RouteChoice(int index){
             if(stage=="routes"){
-                if(index==choices.Length-1){Home();return;}
-                if(reverse!=null&&index==choices.Length-2){UseRoute(null,"",null);return;}
+                string action=routeActions[index];
+                focus=index;
+                if(action=="campus"){SelectCampus();return;}
+                if(action=="address"){
+                    if(personal)Interfaces();else PasteCampus();
+                    return;
+                }
+                if(action=="copyCampus"){
+                    IPAddress ip=CampusEndpoint().Address;
+                    if(!AddressPresent(ip)){note="原地址已失效，请点「更换本机接收地址」。";revision++;return;}
+                    CopySetting(ip.ToString(),"地址已复制。在计算端点「粘贴控制端新地址」。");return;
+                }
+                if(action=="copyVpn"){CopyRoute();return;}
+                if(action=="exclude"||action=="rule"){
+                    bool tun=action=="exclude";
+                    CopySetting(ProxyEntry(reverse.Address,tun),tun?"已复制单机 /32，添加到 TUN 的 route-exclude-address。":
+                        "已复制。仅规则模式有效，放在其他匹配规则前。");return;
+                }
                 if(personal){
-                    proposed=reverse!=null&&index==0?reverse:ParseRoute(System.Windows.Forms.Clipboard.GetText().Trim());
+                    proposed=action=="adapter"?reverse:ParseRoute(System.Windows.Forms.Clipboard.GetText().Trim());
                     if(proposed==null){
-                        note="剪贴板中没有有效线路。请在计算端点「复制线路」。";revision++;return;
+                        note="请先在计算端选择接收网卡，复制线路。";revision++;return;
                     }
                 }
                 addresses.Clear();networkIds.Clear();
@@ -119,21 +210,10 @@ namespace ComsolCli {
                 if(online&&proposed.Equals(reverse)&&networkIds[index]==networkId&&Object.Equals(addresses[index],sourceAddress)){Home();return;}
                 UseRoute(proposed,networkIds[index],addresses[index]);return;
             }
-            byte[] profileData=ProtectedData.Unprotect(File.ReadAllBytes(profile),Purpose,DataProtectionScope.CurrentUser);
-            try{
-                using(var reader=new BinaryReader(new MemoryStream(profileData))){
-                    reader.BaseStream.Position=21;
-                    UseRoute(new IPEndPoint(addresses[index],reader.ReadUInt16()),"",null);
-                }
-            }finally{Array.Clear(profileData,0,profileData.Length);}
+            UseRoute(new IPEndPoint(addresses[index],CampusEndpoint().Port),"",null);
         }
         void CopyRoute(){
-            string text=RoutePrefix+reverse;
-            var data=new System.Windows.Forms.DataObject();
-            data.SetText(text,System.Windows.Forms.TextDataFormat.UnicodeText);
-            data.SetData("ExcludeClipboardContentFromMonitorProcessing",false,new MemoryStream(new byte[4]));
-            System.Windows.Forms.Clipboard.SetDataObject(data,true,3,60);
-            copied=text;note="到控制端，选择「网络线路 → 粘贴计算端线路」。";revision++;
+            CopySetting(RoutePrefix+reverse,"线路已复制。在控制端按 F4，点「粘贴计算端线路」。");
         }
         void BindAdapter(TcpClient client){
             if(networkId=="")return;

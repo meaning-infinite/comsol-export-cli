@@ -40,22 +40,34 @@ function Get-WorkspaceJobId([string]$path) {
     try { [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($path))).Replace('-','') }
     finally { $sha.Dispose() }
 }
-function Get-WorkspaceRows($state,$limits=$null) {
+function Get-WorkspaceRows($state,$limits=$null,$ui=$null) {
     $prefix=if($state.LocalOutput){$state.LocalOutput}else{Join-Path $state.Root 'output\'}
     $prefix=$prefix.TrimEnd('\')+'\'
-    $jobs=@(Get-Queue | Where-Object {
-        if (!$_.jobDir -or ![IO.Path]::GetFullPath($_.jobDir).StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {return $false}
-        $result=if ($_.resultDir) {$_.resultDir}else{$_.jobDir}
-        !$limits -or $limits.VisibleJob($_.model,$result)
+    $watch=$state.Monitor
+    $mirror=$limits -and $limits.ShareWindow -and $watch -and $watch.Dirs
+    $paired=@{}
+    $jobs=@(foreach ($candidate in Get-Queue) {
+        if (!$candidate.jobDir) {continue}
+        $path=[IO.Path]::GetFullPath($candidate.jobDir)
+        if ($path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {
+            $result=if ($candidate.resultDir) {$candidate.resultDir}else{$path}
+            if ($limits -and !$limits.VisibleJob($candidate.model,$result)) {continue}
+            $paired[$path]=$true
+        } elseif (!$mirror -or !$watch.Dirs.Contains($path)) {continue}
+        if ($ui -and $ui.IsDismissed($path)) {continue}
+        $candidate
     })
     $map=@{}
     $rows=@(foreach ($job in @(Get-NewestTerminalJobs $jobs | Select-Object -First 200)) {
         $row=ConvertTo-TerminalRow $job
         $id=Get-WorkspaceJobId $job.jobDir
-        $map[$id]=$job
-        [ordered]@{Dir=$id; Name=[IO.Path]::GetFileName($row.Name); Status=$row.Status; Stage=$row.Stage;
+        $readOnly=!$paired.ContainsKey([IO.Path]::GetFullPath($job.jobDir))
+        if (!$readOnly) {$map[$id]=$job}
+        # Mirror progress only. Never publish log text, full paths or download handles for window jobs.
+        $safeStage=if ($row.Status -eq 'pending') {'排队'}else{$row.Stage}
+        [ordered]@{Dir=$id; Name=[IO.Path]::GetFileName($row.Name); Status=$row.Status; Stage=$safeStage;
             When=$row.When; Group=$row.Group; Pct=$row.Pct; Elapsed=$row.Elapsed; Eta=$row.Eta;
-            RoughEta=$row.RoughEta; Export=$row.Export}
+            RoughEta=$row.RoughEta; Export=$row.Export; MonitorOnly=$readOnly}
     })
     $state.Map=$map
     $rows
@@ -67,7 +79,7 @@ function Publish-Workspace($link,$state,$ui) {
     $groups=@(foreach ($g in $cpu) { @{Id=[int]$g.Id; Count=$g.Count; Idle=$g.Idle} })
     $models=@(Get-WorkspaceFolders (Join-Path $state.Root 'models') | Where-Object { $link.ModelAllowed($_.Id) } | Sort-Object Id -Descending | Select-Object -First 512 -Property Id,Name)
     $recipes=@(Get-Recipes -NamesOnly | ForEach-Object { [string]$_.Name })
-    $rows=@(Get-WorkspaceRows $state $link)
+    $rows=@(Get-WorkspaceRows $state $link $ui)
     $view=@{Protocol=28; AllowUpload=$link.Allows(2,$false); AgentMask=$link.AgentMask; RemoteMask=$link.RemoteMask; Groups=$groups; Models=$models; Recipes=$recipes; Jobs=$rows; Tick=[datetime]::UtcNow.Ticks}
     $link.Publish((ConvertTo-Json -InputObject $view -Compress -Depth 5))
 }
@@ -134,6 +146,7 @@ function Step-WorkspaceServer($link,$state,$session,$ui,$controllers) {
     if ($state.Key -ne $link.Workspace) {
         Close-WorkspaceState $state
         $state.Key=$link.Workspace
+        $state.Monitor=$session
         $state.Root=Join-Path $session.Folder ('workspaces\'+$state.Key)
         foreach ($name in 'models','output') { [void][IO.Directory]::CreateDirectory((Join-Path $state.Root $name)) }
         foreach ($name in 'models','output') {if (![ComsolCli.TerminalLink]::Inside($state.Root,(Join-Path $state.Root $name))) {throw 'directory'}}
@@ -212,6 +225,8 @@ function Show-Workspace($state,$catalog,$ui) {
         $row=[ComsolCli.UiJob]::new()
         foreach($k in 'Dir','Name','When','Status','Stage'){$row.$k=ConvertTo-WorkspaceText $item.$k}
         foreach($k in 'Group','Pct','Elapsed','Eta','RoughEta','Export'){$row.$k=$item.$k}
+        $row.MonitorOnly=[bool]$item.MonitorOnly
+        if($row.MonitorOnly){$row.Detail='计算端本窗口 · 仅同步进度'}
         $row.At=[datetime]::UtcNow
         $row
     })
@@ -233,6 +248,7 @@ function Invoke-WorkspaceClient($link,$state,$cmd,$ui,$catalog) {
             return
         }
         'Download' {
+            if (@($state.Rows | Where-Object { $_.Dir -eq $cmd.JobDir -and $_.MonitorOnly }).Count) {throw '此项仅同步进度，请从计算端发送结果'}
             $q=[ComsolCli.WorkspaceRequest]::new()
             $q.Action=3;$q.Job=$cmd.JobDir
             $q.LocalFolder=Join-Path $JobsDir '远程计算'
@@ -281,7 +297,7 @@ function Step-WorkspaceClient($link,$state,$ui,$catalog) {
         $state.Frame=$data
         Show-Workspace $state $catalog $ui
         foreach($job in $data.Jobs){
-            if(!$state.Awaiting.ContainsKey($job.Dir)){continue}
+            if($job.MonitorOnly -or !$state.Awaiting.ContainsKey($job.Dir)){continue}
             if($job.Status -in 'failed','killed'){$state.Awaiting.Remove($job.Dir);continue}
             if($job.Status -ne 'done'){continue}
             $q=[ComsolCli.WorkspaceRequest]::new()

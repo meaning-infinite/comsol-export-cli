@@ -346,26 +346,64 @@ namespace ComsolCli
                     Label(g,state,small,i==1&&ui.linked?Mint:Soft,x,top,w-U(22),step,StringAlignment.Far);
                 }
             }
+            void RouteCards(Graphics g,Terminal ui,int x,int w){
+                int h=CellHeight,half=w/2,top=(ui.linkY-3)*h;
+                int count=Math.Max(ui.campusCount,ui.linkActions.Length-ui.campusCount);
+                int step=h*ui.linkStep;
+                for(int col=0;col<2;col++){
+                    bool campus=col==0;
+                    int first=campus?0:ui.campusCount,last=campus?ui.campusCount:ui.linkActions.Length;
+                    int left=x+half*col+(campus?0:CellWidth),width=half-CellWidth;
+                    int ink=campus?Sky:Mint;
+                    bool active=ui.linkTitle.Contains(campus?"校园直连":"飞连");
+                    Box(g,left,top,width,3*h+step*count+U(6),U(12),Card,active?(campus?Azure:0x38736f):Edge);
+                    Label(g,campus?"校园直连":"飞连 / VPN",nav,ink,left+U(16),top+U(4),width-U(24),h);
+                    if(active)Label(g,ui.linked?"已连接":"已选",small,ink,left,top+U(5),width-U(16),h,StringAlignment.Far);
+                    string hint=campus?(ui.canRemote?"先在本机恢复，再在计算端恢复":"先让控制端恢复，再点下方恢复"):
+                        (ui.canRemote?"先连飞连，再粘贴计算端线路":"先选网卡，再复制线路给控制端");
+                    Label(g,hint,small,Soft,left+U(16),top+h+U(4),width-U(28),h);
+                    for(int j=first;j<last;j++){
+                        int yy=top+3*h+step*(j-first);
+                        bool chosen=ui.linkChoice==j;
+                        int margin=ui.linkStep==2?U(4):1;
+                        Box(g,left+U(8),yy+margin,width-U(16),step-margin*2,U(8),
+                            chosen?(campus?Active:Focus):Raised,chosen?(campus?Azure:0x38736f):0);
+                        if(chosen)Symbol(g,"arrow",ink,left+U(15),yy+step/2,U(15));
+                        string title=ui.linkActions[j];
+                        int dot=title.IndexOf('·');
+                        Label(g,dot<0?title:title.Substring(dot+1).Trim(),chosen?strong:body,chosen?ink:Text,
+                            left+U(37),yy,width-U(52),step);
+                    }
+                }
+            }
             void Preferences(Graphics g,Terminal ui,int x,int y) {
                 x+=ui.settingsX*CellWidth;
                 int w=ui.settingsWidth*CellWidth,h=CellHeight,end=x+w-U(20);
                 int side=ui.settingsSide*CellWidth;
                 if(side>0){
                     Label(g,"设置",nav,Text,x,y,side,h);
-                    for(int k=0;k<2;k++){
-                        bool selected=ui.linkPage==(k==1);
+                    int section=!ui.linkPage?0:ui.sideCount<4?1:ui.routeSection?2:ui.accessSection?3:1;
+                    for(int k=0;k<ui.sideCount;k++){
+                        bool selected=section==k;
                         int row=(ui.settingY+k*2)*h;
                         if(selected)Box(g,x,row+U(3),side-U(20),2*h-U(6),U(9),Active);
-                        Label(g,k==0?"常规与更新":"远程连接",strong,selected?Sky:Soft,x+U(14),row,side-U(34),2*h);
+                        string name=k==0?"常规与更新":k==1?"远程连接":k==2?"网络线路":"访问权限";
+                        Label(g,name,strong,selected?Sky:Soft,x+U(12),row,side-U(32),2*h);
+                        if(side>U(165))Label(g,k==0?"F2":k==1?"F3":k==2?"F4":"F6",small,selected?Sky:Soft,x,row,side-U(34),2*h,StringAlignment.Far);
                     }
                     x+=side;w-=side;
                 }
                 if(ui.linkPage){
-                    Label(g,ui.linkStage=="browse"?"选择文件与目录":ui.linkStage=="policy"?"访问权限":"远程连接",nav,Text,x,y,w,h);
-                    Label(g,ui.linked?"已连接":ui.remembered?"已配对":"未配对",strong,ui.linked?Mint:Soft,x,y,w-U(8),h,StringAlignment.Far);
+                    string heading=ui.linkStage=="browse"?"选择文件与目录":ui.routeSection?"网络线路":ui.accessSection?"访问权限":"远程连接";
+                    Label(g,heading,nav,Text,x,y,w-U(96),h);
+                    int back=Math.Min(13*CellWidth,U(110));
+                    Box(g,x+w-back,y+1,back,h-2,U(7),Raised,Edge);
+                    Label(g,"返回   Esc",strong,Sky,x+w-back,y,back,h,StringAlignment.Center);
+                    if(!ui.routeGrid&&w>U(320))Label(g,ui.linked?"已连接":ui.remembered?"未连接":"未配对",strong,ui.linked?Mint:Soft,x,y,w-back-U(18),h,StringAlignment.Far);
                     int row=ui.settingY*h;
                     Label(g,ui.linkTitle,strong,Text,x+U(8),row,w-U(12),h);
                     Label(g,ui.linkNote,small,Soft,x+U(8),row+h,w-U(12),h);
+                    if(ui.routeGrid){RouteCards(g,ui,x,w);return;}
                     row=ui.linkY*h;
                     for(int j=ui.linkTop;j<ui.linkTop+ui.linkCount;j++){
                         bool sel=j==ui.linkChoice;
