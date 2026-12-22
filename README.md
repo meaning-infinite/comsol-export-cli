@@ -1,11 +1,11 @@
 <h1 align="center">COMSOL TUI</h1>
 
 <p align="center">
-  批量求解模型，实时查看 CPU 负载和预计完成时间，按配方导出表格、光谱与场图。
+  批量求解模型，实时查看 CPU 负载和预计完成时间，按配方导出表格、光谱与场图。按 F3 可测试两台电脑间的模型与结果传输。
 </p>
 
 <p align="center">
-  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.5.0" src="https://img.shields.io/badge/version-v2.5.0-70DCC5?style=flat-square"></a>
+  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.6.0" src="https://img.shields.io/badge/version-v2.6.0-70DCC5?style=flat-square"></a>
   <img alt="Windows PowerShell 5.1" src="https://img.shields.io/badge/Windows-PowerShell%205.1-87B7FA?style=flat-square">
   <img alt="COMSOL 6.1–6.4" src="https://img.shields.io/badge/COMSOL-6.1%E2%80%936.4-F2BE70?style=flat-square">
 </p>

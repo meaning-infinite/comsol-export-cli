@@ -300,6 +300,49 @@ namespace ComsolCli
         static readonly string[] options = { "自动更新", "自动检测在线更新", "自动检测离线更新", "下载线路",
             "自动归档已求解完成的模型", "立即检查", "安装并重启" };
         bool settings, checking, installing, history;
+        bool linkPage, linkActive;
+        int linkChoice, linkRevision, linkOffset, linkY, linkTop, linkVisible, linkPct=-1;
+        string linkTitle="联机", linkNote="正在准备…";
+        string[] linkActions=new string[0], linkItems=new string[0];
+        string LinkBadge { get {
+            return linkPage?"F3 返回":linkItems.Length>0?"F3 待确认":linkPct>=0?"F3 "+linkPct+"%":
+                linkTitle.EndsWith("已连接")?"F3 已连接":linkActive?"F3 联机中":"F3 联机";
+        } }
+        public void SetLink(int revision,string title,string detail,string[] actions,string[] files,int percent,bool active=false) {
+            lock(sync) {
+                linkActive=active;
+                if(linkTitle!=title || !Object.ReferenceEquals(linkActions,actions)) linkChoice=linkOffset=0;
+                linkRevision=revision;linkTitle=title;linkNote=detail;linkActions=actions;linkItems=files;linkPct=percent;
+                dirty=true;
+            }
+        }
+        void LinkKey(ConsoleKey key,bool shift) {
+            int step=key==ConsoleKey.UpArrow || key==ConsoleKey.W || key==ConsoleKey.Tab && shift ? -1 :
+                key==ConsoleKey.DownArrow || key==ConsoleKey.S || key==ConsoleKey.Tab ? 1 : 0;
+            if(step!=0)linkChoice=Wrap(linkChoice+step,linkActions.Length);
+            if(key==ConsoleKey.PageDown || key==ConsoleKey.PageUp)
+                linkOffset=Math.Max(0,Math.Min(Math.Max(0,linkItems.Length-linkVisible),linkOffset+(key==ConsoleKey.PageUp?-1:1)*linkVisible));
+            if(key==ConsoleKey.Enter && linkChoice<linkActions.Length)
+                Send(new UiCommand{Kind="Link",Mode=linkRevision,Groups=new[]{linkChoice}});
+        }
+        void LinkPanel(List<string> lines,int h) {
+            lines.Add(Section(true,linkTitle," F3 ",inner));
+            lines.Add(Muted+Fit("  "+linkNote,inner));
+            if(h>=17)lines.Add("");
+            int count=Math.Min(linkActions.Length,Math.Max(1,h-3-lines.Count));
+            linkTop=Math.Max(0,linkChoice-count+1);
+            linkY=lines.Count;
+            for(int i=linkTop;i<linkTop+count;i++)
+                lines.Add((i==linkChoice?Cursor:Panel)+Fit((i==linkChoice?" "+pointer+" ":"   ")+linkActions[i],inner));
+            if(linkPct>=0){
+                int w=inner-9, filled=w*linkPct/100;
+                lines.Add(Accent+"  "+new String('━',filled)+Muted+new String('─',w-filled)+" "+linkPct+"%");
+            }
+            linkVisible=Math.Max(1,h-2-lines.Count);
+            linkOffset=Math.Min(linkOffset,Math.Max(0,linkItems.Length-linkVisible));
+            for(int i=linkOffset;i<Math.Min(linkItems.Length,linkOffset+linkVisible);i++)
+                lines.Add(Muted+Name("  "+(i+1)+"  "+linkItems[i],inner));
+        }
         string repository = "未检测", updateVersion = "", updateMessage = "";
         int setting, settingY, settingStep, badgeX, badgeY, record, recordY, recordCount;
         UiJob[] records = new UiJob[0];
@@ -319,7 +362,7 @@ namespace ComsolCli
         }
         public bool ReserveInstall() {
             lock (sync) {
-                if (busy || installing || pendingConfirmation != null) return false;
+                if (busy || installing || pendingConfirmation != null || linkActive) return false;
                 installing = dirty = true;
                 return true;
             }
@@ -352,6 +395,7 @@ namespace ComsolCli
         }
         void SettingAction() {
             if (busy || installing) return;
+            if (setting==Install && linkActive) {notice="请先断开联机再安装更新";dirty=true;return;}
             if (setting < switches.Length) Send(new UiCommand { Kind = "Toggle", Mode = setting });
             else if (!checking && setting == Install && updateVersion.Length != 0) Send(new UiCommand { Kind = "Install" });
             else if (!checking) Send(new UiCommand { Kind = "Check" });
@@ -546,6 +590,16 @@ namespace ComsolCli
                 if (!busy) notice = confirmation = "";
                 if (key == ConsoleKey.Q || (ctrl && key == ConsoleKey.C)) {
                     if (!busy && !installing) commands.Add(new UiCommand { Kind = "Quit" });
+                    return;
+                }
+                if (key==ConsoleKey.F3 && !busy && !installing) {
+                    linkPage=!linkPage;
+                    if(linkPage)commands.Add(new UiCommand{Kind="Link",Mode=-1});
+                    return;
+                }
+                if(linkPage) {
+                    if(key==ConsoleKey.Escape)linkPage=false;
+                    else if(!busy)LinkKey(key,shift);
                     return;
                 }
                 if (key == ConsoleKey.P) { Page(View.Progress); return; }
@@ -760,7 +814,7 @@ namespace ComsolCli
             return navWidth >= 14 ? "模型归档" : "归档";
         }
         string TabLabel(View tab) {
-            bool current = !settings && view == tab;
+            bool current = !linkPage && !settings && view == tab;
             string label = TabName(tab);
             int gap = navWidth >= 9 ? 2 : 1;
             int spare = navWidth - Width(label) - 1 - gap;
@@ -772,7 +826,8 @@ namespace ComsolCli
         void Header(List<string> lines, int h) {
             int reserve = inner >= 84 ? 22 : inner >= 66 ? 17 : Product.Length;
             string right = inner - reserve - version.Length >= 26 ? version : "";
-            int room = inner - reserve - right.Length;
+            if(inner>=96)right=LinkBadge+"   "+right;
+            int room = inner - reserve - Width(right);
             navGap = room >= 31 ? 1 : 0;
             navWidth = Math.Min(18, (room - 2 * navGap - 2) / 3);
             int span = 3 * navWidth + 2 * navGap;
@@ -782,7 +837,7 @@ namespace ComsolCli
             if (navHeight == 3) lines.Add("");
             lines.Add(Accent + Product + Base + Spaces(navX-Product.Length) + TabLabel(View.Workspace) +
                 Base + Spaces(navGap) + TabLabel(View.Progress) + Base + Spaces(navGap) + TabLabel(View.Archive) +
-                Muted + Spaces(inner-navX-span-right.Length) + right);
+                Muted + Spaces(inner-navX-span-Width(right)) + right);
             if (navHeight == 3) lines.Add("");
             if (h >= 15) lines.Add("");
         }
@@ -1116,7 +1171,8 @@ namespace ComsolCli
                 inner = w - inset * 2;
                 var lines = new List<string>();
                 Header(lines, h);
-                if (settings) Settings(lines, h);
+                if (linkPage) LinkPanel(lines,h);
+                else if (settings) Settings(lines, h);
                 else if (history) History(lines, h);
                 else if (monitor) Progress(lines, h);
                 else if (inArchive) ArchivePage(lines, h);
@@ -1127,7 +1183,8 @@ namespace ComsolCli
                 else if (notice.Length != 0) lines.Add(Gold + Fit(" " + notice, inner));
                 else if (!padBottom) lines.Add("");
                 badgeY = lines.Count;
-                if (settings) lines.Add(Hints("Esc","返回","Enter","选择","Tab","移动","Q","退出"));
+                if (linkPage) lines.Add(Hints("Esc","返回","Enter","选择","Tab","移动","PgUp/Dn","清单"));
+                else if (settings) lines.Add(Hints("F3","联机","Esc","返回","Enter","选择","Tab","移动","Q","退出"));
                 else if (history) lines.Add(Hints("H","返回","W/S","移动","PgUp/Dn","翻页","Q","退出"));
                 else if (monitor) lines.Add(ProgressHints());
                 else if (inArchive) lines.Add(Hints("Enter","恢复到工作区","空格","多选","A","全选","F5","刷新","W/S","移动","Esc","返回","Q","退出"));
@@ -1222,6 +1279,18 @@ namespace ComsolCli
                 if (x < 0 || x >= inner) return;
                 bool wheel = (e.Control & 4) != 0;
                 if (!wheel && (e.Control != 0 || (e.Repeat & 1) == 0)) return;
+                if(linkPage) {
+                    if(wheel)Key(e.Wheel>0?ConsoleKey.PageUp:ConsoleKey.PageDown,(char)0,false,false);
+                    else if(y>=linkY && y<linkY+Math.Min(linkActions.Length-linkTop,Math.Max(1,height-3-linkY))){
+                        linkChoice=linkTop+y-linkY;
+                        Key(ConsoleKey.Enter,(char)0,false,false);
+                    } else if(y<navY+navHeight || y==badgeY)Key(ConsoleKey.Escape,(char)0,false,false);
+                    return;
+                }
+                if(!wheel && y>=navY && y<navY+navHeight &&
+                    (x<navX || (inner>=96 && x>=navX+3*navWidth+2*navGap))) {
+                    Key(ConsoleKey.F3,(char)0,false,false);return;
+                }
                 if (!wheel && y >= navY && y < navY + navHeight) {
                     int pos = x - navX, stride = navWidth + navGap;
                     if (pos >= 0 && pos / stride < PageKeys.Length && pos % stride < navWidth)

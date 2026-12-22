@@ -27,6 +27,20 @@ try {
     Assert ($first -match 'COMSOL TUI' -and $first -match '(?m)v9\.8\.7\r?$' -and $first -match '总占用 63%' -and
         $first -match 'G0 16核 .*50%' -and $first -match 'G1 8核 .*88%') 'raised title, version and weighted CPU levels'
     Assert ($first -match 'N +工作区 +P +作业进度 +G +模型归档' -and (Frame 42 12) -match 'N +工作区 +P +进度 +G +归档') 'three tabs with compact labels in narrow consoles'
+    Press F2
+    Press F3
+    Assert ($ui.Next(0).Kind -eq 'Link') 'open the built-in connection page from settings'
+    $ui.SetLink(12,'联机','核对清单',@('拒绝接收','选择接收目录'),@('结果.csv'),-1,$true)
+    Assert ((Frame 42 12) -match '结果.csv' -and !$ui.ReserveInstall()) 'narrow transfer preview and defer updates'
+    Press Tab
+    Press Enter
+    $decision=$ui.Next(0)
+    Assert ($decision.Kind -eq 'Link' -and $decision.Mode -eq 12 -and $decision.Groups[0] -eq 1) 'confirm only the displayed request'
+    $ui.Notify('')
+    $ui.SetLink(13,'联机','已断开',@(),@(),-1,$false)
+    Press Escape
+    Assert ((Frame) -match '自动更新') 'return to settings'
+    Press Escape
     Press G
     Assert ($ui.Next(0).Kind -eq 'ListArchive') 'load archived files only on demand'
     $ui.SetArchive(@('old.mph','two.mph','three.mph'))

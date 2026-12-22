@@ -145,7 +145,7 @@ namespace ComsolCli
                 Label(g,text,text=="空格"?small:key,active ? 0xcce3ff : Text,x,cy-h/2,w,h,StringAlignment.Center);
             }
             void Tab(Graphics g,Terminal ui,View tab,int x,int cy,int h) {
-                bool current=!ui.settings && tab==ui.view;
+                bool current=!ui.linkPage && !ui.settings && tab==ui.view;
                 int w=ui.navWidth*CellWidth;
                 if(current) Box(g,x,cy-h/2,w,h,U(9),0x274366,0x3e6088);
                 string name=ui.TabName(tab);
@@ -182,6 +182,13 @@ namespace ComsolCli
                 if(tall) Box(g,tx-U(4),cy-tabH/2-U(4),end-tx+U(8),tabH+U(8),U(13),Card,Edge);
                 for(int i=0;i<PageKeys.Length;i++) Tab(g,ui,(View)i,tx+i*stride,cy,tabH);
                 int right=(ui.inset+ui.inner)*CellWidth;
+                int badgeWidth=right-end-(ui.version.Length+2)*CellWidth;
+                if(ui.inner>=96 && badgeWidth>U(74)) {
+                    bool incoming=ui.linkItems.Length!=0;
+                    int bw=Math.Min(badgeWidth,U(118));
+                    Box(g,end+U(4),cy-U(16),bw-U(6),U(32),U(8),incoming?Gold:Active);
+                    Label(g,ui.LinkBadge,strong,incoming?Bg:Sky,end,cy-U(16),bw,U(32),StringAlignment.Center);
+                }
                 if(right-end >= (ui.version.Length+1)*CellWidth)
                     Label(g,ui.version,versionFont,Soft,end,y,right-end,h,StringAlignment.Far);
                 if(tall) Line(g,Edge,ui.inset*CellWidth,y+h-1,w);
@@ -373,7 +380,7 @@ namespace ComsolCli
             public Rectangle PaintFrame(Terminal ui,Graphics g,int cols,int rows,ref string[] previous) {
                 lock(ui.sync) {
                     string[] lines=ui.Frame(cols,rows);
-                    int page=cols<42 || rows<12 ? -1 : ui.settings?3:ui.history?2:ui.inArchive?4:ui.monitor?1:0;
+                    int page=cols<42 || rows<12 ? -1 : ui.linkPage?5:ui.settings?3:ui.history?2:ui.inArchive?4:ui.monitor?1:0;
                     bool full=previous==null || lines.Length!=previous.Length || page!=previousPage;
                     g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
                     g.SmoothingMode=SmoothingMode.AntiAlias;
@@ -403,6 +410,12 @@ namespace ComsolCli
                         if(page<0) Label(g,Sgr.Replace(lines[row],""),body,Text,0,y,cols*CellWidth,h);
                         else if(row==0) Header(g,ui,x,y,w,n*h);
                         else if(row==ui.badgeY) Footer(g,ui,x,y,w);
+                        else if(page==5) {
+                            string text=Sgr.Replace(lines[row],"").Trim();
+                            bool selected=row==ui.linkY+ui.linkChoice-ui.linkTop && ui.linkActions.Length!=0;
+                            if(selected)Box(g,x,y,w,h,U(6),Focus);
+                            Label(g,text,selected?strong:body,selected?Mint:row==ui.linkY-2?Sky:Text,x+U(10),y,w-U(20),h);
+                        }
                         else if(page==3 && row==ui.navHeight) Preferences(g,ui,x,(ui.settingY-1)*h);
                         else if((page==0 || page==1) && row==cpuTop) Cpu(g,ui,x,y,w);
                         else if(page==0 && row==ui.modeY) ModeBar(g,ui,x,y,w);

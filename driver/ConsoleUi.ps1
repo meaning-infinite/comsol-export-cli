@@ -249,6 +249,8 @@ function Start-Terminal {
     $controllers = [Collections.ArrayList]::new()
     $session = New-TerminalSession
     $updates = $null
+    $link = $null
+    $linkRev = -1
     try {
         $opened = $false
         if ($window -and $ui.PSObject.Methods['StartWindow']) {
@@ -275,6 +277,22 @@ function Start-Terminal {
                 if ($request.Kind -eq 'Error') { throw $request.JobDir }
                 try {
                     switch ($request.Kind) {
+                        'Link' {
+                            if ($request.Mode -eq -1 -and !$link) {
+                                if (!('ComsolCli.TerminalLink' -as [type])) {
+                                    $source = [IO.File]::ReadAllText((Join-Path $ScriptDir 'driver/TerminalLink.cs'))
+                                    Add-Type -TypeDefinition $source -ReferencedAssemblies System.dll,System.Core.dll,System.Security.dll,System.Windows.Forms.dll -ErrorAction Stop
+                                }
+                                $link = [ComsolCli.TerminalLink]::new($Models)
+                            } elseif ($link -and $request.Mode -ge 0) {
+                                $link.Choose($request.Mode,$request.Groups[0])
+                                if ($link.Stopped) {
+                                    $link = [ComsolCli.TerminalLink]::new($Models)
+                                    $linkRev = -1
+                                }
+                            }
+                            $ui.Notify('')
+                        }
                         'Refresh' {
                             $next = Get-TerminalCatalog $Models
                             if ($request.PreserveSelection) { Set-TerminalCatalog $ui $next $catalog }
@@ -316,8 +334,21 @@ function Start-Terminal {
                             $ui.Notify($message)
                         }
                     }
-                } catch { $ui.Notify($_.Exception.Message) }
+                } catch {
+                    if ($request.Kind -eq 'Link') {
+                        $ui.SetLink(-1,'联机不可用','请检查 Windows PowerShell 和 .NET Framework 4.8。',@(),@(),-1)
+                        $ui.Notify('')
+                    } else { $ui.Notify($_.Exception.Message) }
+                }
                 $last = $null
+            }
+            if ($link) {
+                $link.ClearCopy()
+                $screen = $link.Read($linkRev)
+                if ($screen) {
+                    $linkRev = $screen.Revision
+                    $ui.SetLink($linkRev,$screen.Status,$screen.Note,$screen.Choices,$screen.Items,$screen.Percent,$screen.Active)
+                }
             }
             try { Step-TerminalUpdate $updates $ui }
             catch { $ui.Notify($_.Exception.Message) }
@@ -352,6 +383,7 @@ function Start-Terminal {
                     else { [guid]::NewGuid().ToString('N') }
         Save-TerminalSession $session $ui $saveName
     } finally {
+        if ($link) { $link.Dispose() }
         $ui.Dispose()
         foreach ($lease in $session.Leases.Values) { $lease.Dispose() }
         foreach ($controller in $controllers) { $controller.Dispose() }
