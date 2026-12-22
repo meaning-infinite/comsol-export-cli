@@ -21,7 +21,11 @@ $tools=@(
         job=$idSchema;file=$idSchema;offset=@{type='integer';minimum=0;maximum=67108864}
     } @('job')
 )
+$firstLine=$true
 while ($null -ne ($line=[Console]::ReadLine())) {
+    # Windows clients may prepend the UTF-8 signature to the first JSON-RPC message.
+    if ($firstLine -and $line.Length -gt 0 -and $line[0] -eq [char]0xFEFF) { $line=$line.Substring(1) }
+    $firstLine=$false
     $message=$null
     $response=@{jsonrpc='2.0';id=$null}
     try {
@@ -34,7 +38,7 @@ while ($null -ne ($line=[Console]::ReadLine())) {
             'initialize' {
                 $version=$message.params.protocolVersion
                 if($version -notin '2024-11-05','2025-03-26','2025-06-18','2025-11-25'){$version='2025-06-18'}
-                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='2.8.1'};capabilities=@{tools=@{}}}
+                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='2.8.2'};capabilities=@{tools=@{}}}
             }
             'ping' { $response.result=@{} }
             'tools/list' { $response.result=@{tools=$tools} }

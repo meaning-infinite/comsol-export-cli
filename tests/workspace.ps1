@@ -5,7 +5,7 @@ $repo=Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'driver/CpuPlacement.ps1')
 . (Join-Path $repo 'driver/ConsoleUi.ps1')
 Import-CliRuntime
-$script:CliVersion='v2.8.1'
+$script:CliVersion='v2.8.2'
 $base=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_devices_'+[guid]::NewGuid().ToString('N'))
 $modelsHome=Join-Path $base 'models'
 $JobsDir=Join-Path $base 'output'
@@ -56,8 +56,15 @@ namespace ComsolCli {
             b.Start(delegate{b.Join(code);});
             for(int i=0;i<300&&(!a.Online||!b.Online);i++)Thread.Sleep(50);
             if(!a.Online||!b.Online)throw new Exception("pair");
-            lock(a.gate)a.agentMask=15;
-            lock(b.gate)b.agentMask=7;
+            for(int i=0;i<300&&(a.Read(-1).Stage!="ready"||b.Read(-1).Stage!="ready");i++)Thread.Sleep(50);
+            if(a.HasAgent||b.AgentMask!=0)throw new Exception("default grant");
+            a.Navigate(a.Read(-1).Revision,2,0);
+            b.Navigate(b.Read(-1).Revision,1,0);
+            for(int i=0;i<4;i++)a.Navigate(a.Read(-1).Revision,i,0);
+            for(int i=6;i<9;i++)b.Navigate(b.Read(-1).Revision,i,0);
+            a.Navigate(a.Read(-1).Revision,0,1);
+            b.Navigate(b.Read(-1).Revision,0,1);
+            if(a.AgentMask!=15||b.AgentMask!=7||b.HasAgent)throw new Exception("grant through settings");
         }
     }
 }
@@ -158,16 +165,26 @@ try {
     $rows=Call-Fixture read_result @{target='local';job=$jobId;file=$tables.files[0].id}
     Verify-Device ($rows.text -eq '数据,42') 'read table'
     Verify-Denied read_result @{target='local';job=$jobId;file='..\secret.key'}
+    # Isolate the test pipe from any running TUI in the source installation.
+    $agentDir=[IO.Directory]::CreateDirectory((Join-Path $base 'mcp')).FullName
+    foreach ($file in 'AgentMcp.ps1','AgentPipe.cs','AgentControl.ps1'){
+        [IO.File]::Copy((Join-Path $repo "driver\$file"),(Join-Path $agentDir $file))
+    }
+    . (Join-Path $agentDir 'AgentControl.ps1')
     Step-Agent $agent $pair $state $session $ui $controllers
     $psi=[Diagnostics.ProcessStartInfo]::new()
     $psi.FileName=Join-Path $PSHOME 'powershell.exe'
-    $psi.Arguments='-NoProfile -NonInteractive -File "'+(Join-Path $repo 'driver\AgentMcp.ps1')+'"'
+    $psi.Arguments='-NoProfile -NonInteractive -File "'+(Join-Path $agentDir 'AgentMcp.ps1')+'"'
     $psi.UseShellExecute=$false
     $psi.CreateNoWindow=$true
     $psi.RedirectStandardInput=$psi.RedirectStandardOutput=$psi.RedirectStandardError=$true
     $psi.StandardOutputEncoding=[Text.Encoding]::UTF8
     $proc=[Diagnostics.Process]::Start($psi)
     try {
+        # Test UTF-8 with an explicit preamble regardless of the test host's code page.
+        if (!$proc.StandardInput.Encoding.GetPreamble().Length) {
+            $proc.StandardInput.BaseStream.Write([byte[]](239,187,191),0,3)
+        }
         $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}')
         $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
         $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
@@ -198,33 +215,53 @@ try {
         for ($i=0;$i -lt 500;$i++) {
             Step-WorkspaceServer $worker $serverState $workerSession $ui $controllers
             Step-WorkspaceClient $client $peerState $ui $null
+            Step-Agent $agent $client $peerState $session $ui $controllers
             if (& $check) {return}
             Start-Sleep -Milliseconds 25
         }
         throw 'remote timeout'
     }
-    function Invoke-FixtureRemote($name,$params) {
-        $params.target='remote'
-        $call=[pscustomobject]@{tool=$name;params=[pscustomobject]$params}
-        Invoke-AgentCommand $call $agent $client $peerState $session $ui $controllers
-    }
+    # Exercise the published stdio interface and named pipe, including asynchronous replies.
+    # The fixture never puts a download receipt into the controller on the agent's behalf.
     Pump-Remote {$peerState.Frame}
+    $remoteProc=[Diagnostics.Process]::Start($psi)
+    # Keep the remote session UTF-8 without a preamble, including Chinese recipe names.
+    $writer=[IO.StreamWriter]::new($remoteProc.StandardInput.BaseStream,[Text.UTF8Encoding]::new($false),1024,$true)
+    $writer.AutoFlush=$true
+    $writer.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}')
+    $hello=$remoteProc.StandardOutput.ReadLineAsync()
+    Pump-Remote {$hello.IsCompleted}
+    Verify-Device ((ConvertFrom-Json -InputObject $hello.Result).result.serverInfo.name -eq 'comsol-tui') 'remote MCP initialized'
+    $writer.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+    $rpc=@{Id=1}
+    function Invoke-FixtureRemote($name,$params,[switch]$ExpectDenied) {
+        $params.target='remote'
+        $rpc.Id++
+        $msg=@{jsonrpc='2.0';id=$rpc.Id;method='tools/call';params=@{name=$name;arguments=$params}}
+        $writer.WriteLine((ConvertTo-Json -InputObject $msg -Compress -Depth 7))
+        $line=$remoteProc.StandardOutput.ReadLineAsync()
+        Pump-Remote {$line.IsCompleted}
+        if (!$line.Result) {throw "MCP process stopped on $name"}
+        $reply=ConvertFrom-Json -InputObject $line.Result
+        if ($reply.id -ne $rpc.Id -or $reply.error -or !$reply.result.content) {throw "Unexpected MCP response for $name"}
+        $body=ConvertFrom-Json -InputObject $reply.result.content[0].text
+        if ($ExpectDenied) {
+            if (!$reply.result.isError -or !$body.error) {throw "Expected a permission denial for $name"}
+            return
+        }
+        if ($reply.result.isError) {throw "MCP failed on $name"}
+        $body
+    }
     $remoteList=Invoke-FixtureRemote get_workspace @{}
     Verify-Device ($remoteList.models.Count -eq 1) 'remote agent catalog'
     $expectedRoot=$serverState.Root
-    $null=Invoke-FixtureRemote submit_job @{model=$remoteList.models[0].id;mode='solve'}
-    Pump-Remote {$peerState.AgentDone}
-    $submitted=$peerState.AgentDone
-    Verify-Device ($submitted.Accepted -and $submitted.Job.Length -eq 64 -and $dispatches -eq 3) 'remote agent -> upload -> mock scheduler'
-    $peerState.AgentDone=$null
+    $submitted=Invoke-FixtureRemote submit_job @{model=$remoteList.models[0].id;mode='solve'}
+    Verify-Device ($submitted.submitted -and $submitted.job.Length -eq 64 -and $dispatches -eq 3) 'remote MCP -> upload -> mock scheduler'
     Pump-Remote {$peerState.Frame.Jobs.Count -eq 1}
     $remoteJob=(Invoke-FixtureRemote get_jobs @{}).jobs[0].id
-    Verify-Device ($remoteJob -eq $submitted.Job) 'remote progress'
-    $null=Invoke-FixtureRemote download_results @{job=$remoteJob}
-    Pump-Remote {$peerState.AgentDone}
-    $receipt=$peerState.AgentDone
-    Verify-Device ($receipt.Accepted -and [IO.File]::ReadAllText((Join-Path $receipt.LocalFolder 'remote.csv')) -eq 'OK,28') 'remote result received and verified'
-    $agent.Files['remote|'+$remoteJob]=$receipt.LocalFolder
+    Verify-Device ($remoteJob -eq $submitted.job) 'remote progress'
+    $receipt=Invoke-FixtureRemote download_results @{job=$remoteJob}
+    Verify-Device ($receipt.collected -and $receipt.job -eq $remoteJob) 'remote collection receipt'
     $resultList=Invoke-FixtureRemote read_result @{job=$remoteJob}
     $page=Invoke-FixtureRemote read_result @{job=$remoteJob;file=$resultList.files[0].id}
     Verify-Device ($page.text -eq 'OK,28') 'remote agent readback'
@@ -240,14 +277,24 @@ try {
     Pump-Remote {$peerState.Frame.Jobs.Count -eq 0}
     $visible=Invoke-FixtureRemote get_jobs @{}
     Verify-Device ($visible.jobs.Count -eq 0 -and !$serverState.Map.ContainsKey($remoteJob)) 'hide out-of-scope jobs from agent and queue map'
-    $denied=$false
-    try { $null=Invoke-FixtureRemote download_results @{job=$remoteJob} } catch {$denied=$true}
-    Verify-Device $denied 'deny previously visible result'
+    Invoke-FixtureRemote download_results @{job=$remoteJob} -ExpectDenied
+    'PASS deny previously visible result'
     $worker.Navigate($worker.Read(-1).Revision,5,0)
     $worker.Navigate($worker.Read(-1).Revision,0,0)
     Pump-Remote {$peerState.Frame.Jobs.Count -eq 1}
     Verify-Device ($peerState.Frame.Jobs[0].Dir -eq $remoteJob) 'restore authorized view without reconnect'
+    $worker.Navigate($worker.Read(-1).Revision,7,0)
+    Pump-Remote {!($peerState.Frame.AgentMask -band 2)}
+    Invoke-FixtureRemote submit_job @{model=$remoteList.models[0].id;mode='solve'} -ExpectDenied
+    Verify-Device ($dispatches -eq 3) 'revoked submission never reaches scheduler'
+    $writer.Dispose()
+    $remoteProc.StandardInput.BaseStream.Close()
+    if (!$remoteProc.WaitForExit(5000) -or $remoteProc.ExitCode -ne 0) {throw 'MCP shutdown'}
 } finally {
+    if ($remoteProc) {
+        if (!$remoteProc.HasExited) {$remoteProc.Kill()}
+        $remoteProc.Dispose()
+    }
     if($worker){$worker.Dispose()}
     if($client){$client.Dispose()}
     if($agent.Pipe){$agent.Pipe.Dispose()}
