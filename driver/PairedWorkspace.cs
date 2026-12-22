@@ -90,6 +90,7 @@ namespace ComsolCli {
         }
         void ConnectSaved(){
             if(thread!=null && thread.IsAlive)return;
+            leaving=false;reconnects=0;Latency="";
             Display("waiting","连接中","正在恢复已配对的设备","停止连接");
             Start(delegate{
                 if(new FileInfo(profile).Length>65536)throw new InvalidDataException();
@@ -193,8 +194,11 @@ namespace ComsolCli {
                     using(peer=new TcpClient(AddressFamily.InterNetwork)){
                         if(stopped)return;
                         var ar=peer.BeginConnect(ep.Address,ep.Port,null,null);
-                        using(var done=ar.AsyncWaitHandle)if(!done.WaitOne(30000))throw new TimeoutException();
-                        peer.EndConnect(ar);Configure(peer);
+                        using(var done=ar.AsyncWaitHandle){
+                            if(!done.WaitOne(30000))throw new TimeoutException();
+                            peer.EndConnect(ar);
+                        }
+                        Configure(peer);
                         using(var tls=new SslStream(peer.GetStream(),false,delegate(object o,X509Certificate cert,X509Chain chain,SslPolicyErrors errors){
                             return cert!=null&&Same(pin,Hash(cert.GetRawCertData()));
                         })){
@@ -358,7 +362,10 @@ namespace ComsolCli {
                 w.Write(q.Accepted);
                 if(result!=null)SendFiles(w,result);
                 else if(q.Accepted)PutText(w,q.Job);
-                Ready(q.Accepted?(op==3?"已回传结果":"已接收作业"):"请求未完成");
+                lock(gate){
+                    if(stage=="busy"||stage=="ready")
+                        Ready(q.Accepted?(op==3?"已回传结果":"已接收作业"):"请求未完成");
+                }
             }
             string frame;
             lock(gate)frame=Allows(0,false)?published:"{\"Restricted\":true}";

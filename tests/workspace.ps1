@@ -5,7 +5,7 @@ $repo=Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'driver/CpuPlacement.ps1')
 . (Join-Path $repo 'driver/ConsoleUi.ps1')
 Import-CliRuntime
-$script:CliVersion='v2.8.0'
+$script:CliVersion='v2.8.1'
 $base=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_devices_'+[guid]::NewGuid().ToString('N'))
 $modelsHome=Join-Path $base 'models'
 $JobsDir=Join-Path $base 'output'
@@ -228,6 +228,25 @@ try {
     $resultList=Invoke-FixtureRemote read_result @{job=$remoteJob}
     $page=Invoke-FixtureRemote read_result @{job=$remoteJob;file=$resultList.files[0].id}
     Verify-Device ($page.text -eq 'OK,28') 'remote agent readback'
+
+    # Change permissions in the same running session. The old job must disappear at both ends.
+    $null=[IO.Directory]::CreateDirectory((Join-Path $serverState.Root 'output\restricted'))
+    $worker.Navigate($worker.Read(-1).Revision,1,0)
+    $worker.Navigate($worker.Read(-1).Revision,5,0)
+    $screen=$worker.Read(-1)
+    $idx=[array]::IndexOf($screen.Choices,'▸  restricted')
+    Verify-Device ($screen.Stage -eq 'browse' -and $idx -gt 0) 'open result scope within paired output'
+    $worker.Navigate($screen.Revision,$idx,2)
+    Pump-Remote {$peerState.Frame.Jobs.Count -eq 0}
+    $visible=Invoke-FixtureRemote get_jobs @{}
+    Verify-Device ($visible.jobs.Count -eq 0 -and !$serverState.Map.ContainsKey($remoteJob)) 'hide out-of-scope jobs from agent and queue map'
+    $denied=$false
+    try { $null=Invoke-FixtureRemote download_results @{job=$remoteJob} } catch {$denied=$true}
+    Verify-Device $denied 'deny previously visible result'
+    $worker.Navigate($worker.Read(-1).Revision,5,0)
+    $worker.Navigate($worker.Read(-1).Revision,0,0)
+    Pump-Remote {$peerState.Frame.Jobs.Count -eq 1}
+    Verify-Device ($peerState.Frame.Jobs[0].Dir -eq $remoteJob) 'restore authorized view without reconnect'
 } finally {
     if($worker){$worker.Dispose()}
     if($client){$client.Dispose()}

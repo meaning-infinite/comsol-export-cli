@@ -34,7 +34,7 @@ while ($null -ne ($line=[Console]::ReadLine())) {
             'initialize' {
                 $version=$message.params.protocolVersion
                 if($version -notin '2024-11-05','2025-03-26','2025-06-18','2025-11-25'){$version='2025-06-18'}
-                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='2.8.0'};capabilities=@{tools=@{}}}
+                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='2.8.1'};capabilities=@{tools=@{}}}
             }
             'ping' { $response.result=@{} }
             'tools/list' { $response.result=@{tools=$tools} }

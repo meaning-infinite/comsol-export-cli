@@ -13,6 +13,17 @@ namespace ComsolCli {
         string[] pickPaths=new string[0];
         string permittedOutput="", permitKey="", modelScope="", resultScope="";
         public bool ModelAllowed(string id){return modelScope==""||String.Equals(modelScope,id,StringComparison.OrdinalIgnoreCase);}
+        public bool VisibleJob(string model,string result){
+            try{
+                if(modelScope!=""){
+                    if(String.IsNullOrEmpty(model))return false;
+                    string expected=Path.Combine(PairRoot,"models",modelScope);
+                    if(!String.Equals(Path.GetDirectoryName(Path.GetFullPath(model)),expected,StringComparison.OrdinalIgnoreCase))return false;
+                }
+                if(resultScope!="")PermittedResult(result);
+                return true;
+            }catch(Exception){return false;}
+        }
         public string PermittedResult(string requested){
             string root=Path.Combine(PairRoot,"output");
             if(!Inside(root,requested)||!Directory.Exists(requested))throw new InvalidDataException();
@@ -30,6 +41,7 @@ namespace ComsolCli {
         public string ExportRoot {get{return permittedOutput.Length==0?OutputRoot:Child(OutputRoot,permittedOutput);}}
         public bool HasAgent {get{return agentMask!=0 && (!paired||personal);}}
         public int AgentMask {get{return agentMask;}}
+        public int AccessRevision {get;private set;}
         public int RemoteMask {get{return peerMask;}}
         public bool Allows(int operation,bool agent) {
             if(operation<0||operation>3||operation==2&&modelScope!="")return false;
@@ -81,6 +93,8 @@ namespace ComsolCli {
                 }
                 ReplacePreference(tmp,PolicyFile);
                 permitKey=Identity;
+                AccessRevision++;
+                if(paired&&!personal){published="";lastSent="";}
             }catch{
                 permitKey="";LoadPermissions();throw;
             }finally{if(File.Exists(tmp))File.Delete(tmp);}
@@ -103,6 +117,17 @@ namespace ComsolCli {
             return File.Exists(file)&&Inside(root,file)&&(File.GetAttributes(file)&(FileAttributes.System|FileAttributes.Hidden))==0;
         }
         static string Flag(bool value){return value?"开":"关";}
+        static string ModelLabel(string path){
+            try{
+                Batch.Local(path);
+                string[] files=Directory.GetFiles(path,"*.mph");
+                string folderName=Path.GetFileName(path);
+                if(files.Length!=1||!AllowedFile(path,files[0])||folderName.Length<18)return null;
+                string date=folderName.Substring(7,2)+"-"+folderName.Substring(9,2);
+                string time=folderName.Substring(12,2)+":"+folderName.Substring(14,2)+":"+folderName.Substring(16,2);
+                return Clean(Path.GetFileName(files[0]))+"    "+date+" "+time;
+            }catch(Exception){return null;}
+        }
         void Permissions(){
             LoadPermissions();
             var entries=new List<string>();
@@ -112,7 +137,7 @@ namespace ComsolCli {
                 entries.Add("写入 models 并提交计算    "+Flag((peerMask&Submit)!=0));
                 entries.Add("下载 output 中的结果    "+Flag((peerMask&Download)!=0));
                 entries.Add("手动发送范围    output"+(permittedOutput==""?"":"\\"+permittedOutput));
-                entries.Add("远程模型    "+(modelScope==""?"配对区 / models":"仅 "+modelScope+"  ·  禁止上传"));
+                entries.Add("远程模型    "+(modelScope==""?"配对区 / models":"仅 "+(ModelLabel(Path.Combine(PairRoot,"models",modelScope))??"原模型已移除")+"  ·  禁止上传"));
                 entries.Add("远程下载    配对区 / output"+(resultScope==""?"":" / "+resultScope));
             }
             entries.Add("Agent    查看模型、配方与进度    "+Flag((agentMask&Inspect)!=0));
@@ -175,35 +200,58 @@ namespace ComsolCli {
                 labels.Add(scope?(current==root?"允许整个目录":"只允许此目录及子目录"):"发送此目录");paths.Add("");
             }
             foreach(string p in models){labels.Add(Path.GetFileName(p));paths.Add(p);}
-            foreach(string p in dirs){labels.Add("▸  "+Path.GetFileName(p));paths.Add(p);}
+            foreach(string p in dirs){
+                if(kind=="modelScope"){
+                    string label=ModelLabel(p);
+                    if(label==null)continue;
+                    labels.Add(label+(Path.GetFileName(p)==modelScope?"    当前":""));
+                }else labels.Add("▸  "+Path.GetFileName(p));
+                paths.Add(p);
+            }
             labels.Add(current==root?"返回":"上一级");paths.Add(null);
             pickRoot=root;pickDir=current;pickKind=kind;pickPaths=paths.ToArray();
             string pathLabel=(files?"models":"output")+(current==root?"":current.Substring(root.Length));
             if(kind=="result"&&permittedOutput!="")pathLabel="output\\"+permittedOutput+current.Substring(root.Length);
             if(kind=="modelScope"||kind=="resultScope")pathLabel="配对区 / "+(kind=="modelScope"?"models":"output")+current.Substring(root.Length);
-            Display("browse",kind=="modelScope"?"模型范围 · 选定单个目录后禁止上传":kind=="resultScope"?"远程下载范围":files?"发送模型":kind=="scope"?"限制手动发送范围":"发送结果文件夹",
+            Display("browse",kind=="modelScope"?"选择一个模型后将禁止上传新模型":kind=="resultScope"?"远程下载范围":files?"发送模型":kind=="scope"?"限制手动发送范围":"发送结果文件夹",
                     pathLabel,labels.ToArray());
+            if(scope && current==root){
+                string permitted=kind=="modelScope"?modelScope:kind=="resultScope"?resultScope:permittedOutput;
+                if(permitted!=""){
+                    int index=paths.IndexOf(Path.Combine(root,permitted.Split('\\')[0]));
+                    focus=index>0?index:paths.Count-1;
+                }
+            }
         }
         void StepBrowser(int index,bool select){
             string path=pickPaths[index];
             if(path==null){
-                if(pickDir!=pickRoot)Browse(pickKind,pickRoot,Path.GetDirectoryName(pickDir));
-                else if(pickKind=="scope"||pickKind=="resultScope"||pickKind=="modelScope")Permissions();else Home();
+                if(pickDir!=pickRoot){
+                    string previous=pickDir;
+                    Browse(pickKind,pickRoot,Path.GetDirectoryName(previous));
+                    focus=Array.IndexOf(pickPaths,previous);
+                }else if(pickKind=="scope"||pickKind=="resultScope"||pickKind=="modelScope"){
+                    Permissions();focus=pickKind=="scope"?3:pickKind=="modelScope"?4:5;
+                }else Home();
                 return;
             }
             if(path=="")path=pickDir;
             if(path!=pickRoot&&!Inside(pickRoot,path))throw new InvalidDataException();
-            if(path!=pickDir&&Directory.Exists(path)&&(!select||pickKind=="model")){
+            if(path!=pickDir&&pickKind!="modelScope"&&Directory.Exists(path)&&(!select||pickKind=="model")){
                 Browse(pickKind,pickRoot,path);return;
             }
             if(pickKind=="modelScope"||pickKind=="resultScope"){
                 string selected=path==pickRoot?"":path.Substring(pickRoot.Length).TrimStart('\\');
-                if(pickKind=="modelScope")modelScope=selected;else resultScope=selected;
-                SavePermissions();Permissions();return;
+                if(!Directory.Exists(path))throw new InvalidDataException();
+                if(pickKind=="modelScope"){
+                    if(selected!=""&&ModelLabel(path)==null)throw new InvalidDataException();
+                    modelScope=selected;
+                }else resultScope=selected;
+                SavePermissions();Permissions();focus=pickKind=="modelScope"?4:5;return;
             }
             if(pickKind=="scope"){
                 permittedOutput=path==pickRoot?"":path.Substring(pickRoot.Length).TrimStart('\\');
-                SavePermissions();Permissions();return;
+                SavePermissions();Permissions();focus=3;return;
             }
             if(pickKind=="model"&&!AllowedFile(folder,path))throw new InvalidDataException();
             if(pickKind=="result"&&(!Directory.Exists(path)||path!=ExportRoot&&!Inside(ExportRoot,path)))throw new InvalidDataException();
@@ -218,7 +266,8 @@ namespace ComsolCli {
                         StepBrowser(mode==1?pickPaths.Length-1:index,mode==2);return;
                     }
                     if(mode==1){
-                        if(stage=="routes"||stage=="routeAddress"||stage=="policy"||stage=="address"||stage=="grant"||stage=="forget"){Home();return;}
+                        if(stage=="routeAddress"){RoutePage();return;}
+                        if(stage=="routes"||stage=="policy"||stage=="address"||stage=="grant"||stage=="forget"){Home();return;}
                         if(stage=="review"||stage=="receive"){Choose(rev,0);return;}
                     }
                     Choose(rev,index);

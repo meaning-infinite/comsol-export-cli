@@ -310,12 +310,13 @@ function Start-Terminal {
                                 $link.Navigate($request.Mode,$request.Groups[0],$nav)
                                 if ($link.Stopped) {
                                     $routes = $link.OpenNetwork
+                                    $resumeLine = $link.ReopenRoute
                                     if (![IO.File]::Exists($pairFile)) {
                                         $ui.ForgetRemote()
                                         Close-WorkspaceState $workspace
                                         $workspace=New-WorkspaceState
                                     }
-                                    $link = New-WorkspaceLink $Models $pairFile $false
+                                    $link = New-WorkspaceLink $Models $pairFile $resumeLine
                                     if ($routes) { $link.RoutePage() }
                                     $linkRev = -1
                                 }
@@ -383,7 +384,7 @@ function Start-Terminal {
                 $screen = $link.Read($linkRev)
                 if ($screen) {
                     $linkRev = $screen.Revision
-                    $ui.SetLink($linkRev,$screen.Status,$screen.Note,$screen.Choices,$screen.Items,$screen.Percent,$screen.Active,$screen.Stage)
+                    $ui.SetLink($linkRev,$screen.Status,$screen.Note,$screen.Choices,$screen.Items,$screen.Percent,$screen.Active,$screen.Stage,$screen.Focus)
                 }
             }
             try { Step-TerminalUpdate $updates $ui }

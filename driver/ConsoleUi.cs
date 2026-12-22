@@ -409,10 +409,11 @@ namespace ComsolCli
             return DeviceName+(remembered&&canRemote?" ▾":"");
         } }
         string linkStage="";
-        public void SetLink(int revision,string title,string detail,string[] actions,string[] files,int percent,bool active=false,string stage="") {
+        public void SetLink(int revision,string title,string detail,string[] actions,string[] files,int percent,bool active=false,string stage="",int focus=-1) {
             lock(sync) {
                 linkActive=active;
-                if(stage!="policy"||linkStage!=stage)linkChoice=linkOffset=linkTop=0;
+                if(linkStage!=stage||(stage!="policy"&&stage!="waiting"))linkChoice=linkOffset=linkTop=0;
+                if(focus>=0)linkChoice=focus;
                 if(stage=="review")linkChoice=1;
                 linkStage=stage;
                 linkChoice=Math.Min(linkChoice,Math.Max(0,actions.Length-1));
@@ -610,6 +611,12 @@ namespace ComsolCli
                 string dir = submittedDir ?? (job < jobs.Length ? jobs[job].Dir : null);
                 // The polling thread reuses the array and replaces live rows on each tick.
                 snapshot = next == null ? new UiJob[0] : (UiJob[])next.Clone();
+                if(remote && history){
+                    string previous=record>=0 && record<records.Length ? records[record].Dir : null;
+                    records=Array.FindAll(snapshot,j=>j.Status=="done"||j.Status=="failed"||j.Status=="killed");
+                    record=Math.Max(0,Array.FindIndex(records,j=>j.Dir==previous));
+                    dirty=true;
+                }
                 totalSubmitted = total < 0 ? snapshot.Length : total;
                 totalEnded = ended;
                 SelectJob(dir);

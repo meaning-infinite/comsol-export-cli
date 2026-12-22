@@ -15,7 +15,7 @@ namespace ComsolCli {
     using System.Windows.Forms;
 
     public sealed class LinkScreen {
-        public int Revision;
+        public int Revision, Focus;
         public string Status, Note, Stage;
         public string[] Choices, Items;
         public int Percent;
@@ -38,7 +38,7 @@ namespace ComsolCli {
         string invitation="", copied="", stage="", answer="", source="", destination="";
         string[] choices=new string[0], items=new string[0];
         string status="", note="";
-        int revision, percent=-1;
+        int revision, percent=-1, focus=-1;
         public TerminalLink(string models) {
             folder=models;
             StartPage();
@@ -46,7 +46,7 @@ namespace ComsolCli {
         void Display(string mode,string title,string detail,params string[] options) {
             lock(gate) {
                 if(stopped)return;
-                stage=mode;status=title;note=detail;choices=options;
+                stage=mode;status=title;note=detail;choices=options;focus=-1;
                 if(mode!="review"&&mode!="receive") items=new string[0];
                 percent=-1;revision++;
             }
@@ -54,7 +54,7 @@ namespace ComsolCli {
         public LinkScreen Read(int old) {
             lock(gate) {
                 if(old==revision)return null;
-                return new LinkScreen{Stage=stage,Revision=revision,Status=status,Note=note,Choices=choices,Items=items,Percent=percent,
+                return new LinkScreen{Stage=stage,Revision=revision,Focus=focus,Status=status,Note=note,Choices=choices,Items=items,Percent=percent,
                     Active=thread!=null&&stage!="error"&&stage!="closed"&&stage!="saved"&&stage!="forget"};
             }
         }
@@ -89,7 +89,8 @@ namespace ComsolCli {
                       ex is AuthenticationException||ex is CryptographicException?"系统未能完成加密验证。":
                       ex is SocketException?"连接未建立，请核对校园网和系统访问权限。":
                       "连接中断或文件不可用，请重新配对。";
-                    if(paired)Saved(ex is SocketException&&personal?"地址或端口不可用，请检查原网络或是否重复打开。":"无法连接，请检查网络和已保存的配对。");
+                    if(paired&&reverse!=null&&ex is SocketException&&!personal)Saved("接收地址或端口不可用。请在网络线路重新选择计算端网卡。");
+                    else if(paired)Saved(ex is SocketException&&personal?"地址或端口不可用，请检查原网络或是否重复打开。":"无法连接，请检查网络和已保存的配对。");
                     else Display("error","配对未完成",why,"返回");
                 } finally {CloseNetwork();}
             });
@@ -104,7 +105,7 @@ namespace ComsolCli {
                         if(personal && index==0)return;
                         int pos=index-(personal?1:0);
                         if(pos==1){Permissions();return;}
-                        if(pos==2){OpenNetwork=true;Dispose();return;}
+                        if(pos==2){RoutePage();return;}
                         if(pos==3){leaving=true;Display("closing","正在断开","等待对端结束本次会话。","立即关闭");return;}
                         index=0;
                     }
@@ -312,8 +313,8 @@ namespace ComsolCli {
         }
         string Role { get{return personal?"控制端":"计算端";} }
         void Ready(string msg){
-            if(personal)Display("ready","本机是控制端",msg,"进入远程工作区","单独发送模型","Agent 权限","切换网络线路（断开当前连接）","断开连接");
-            else Display("ready","本机是计算端",msg,"发送结果文件夹","访问范围与 Agent 权限","切换网络线路（断开当前连接）","断开连接");
+            if(personal)Display("ready","本机是控制端",msg,"进入远程工作区","单独发送模型","Agent 权限","网络线路","断开连接");
+            else Display("ready","本机是计算端",msg,"发送结果文件夹","访问范围与 Agent 权限","网络线路","断开连接");
         }
         bool Confirm(Batch b,bool incoming){
             lock(gate){

@@ -40,11 +40,13 @@ function Get-WorkspaceJobId([string]$path) {
     try { [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($path))).Replace('-','') }
     finally { $sha.Dispose() }
 }
-function Get-WorkspaceRows($state) {
+function Get-WorkspaceRows($state,$limits=$null) {
     $prefix=if($state.LocalOutput){$state.LocalOutput}else{Join-Path $state.Root 'output\'}
     $prefix=$prefix.TrimEnd('\')+'\'
     $jobs=@(Get-Queue | Where-Object {
-        $_.jobDir -and [IO.Path]::GetFullPath($_.jobDir).StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)
+        if (!$_.jobDir -or ![IO.Path]::GetFullPath($_.jobDir).StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {return $false}
+        $result=if ($_.resultDir) {$_.resultDir}else{$_.jobDir}
+        !$limits -or $limits.VisibleJob($_.model,$result)
     })
     $map=@{}
     $rows=@(foreach ($job in @(Get-NewestTerminalJobs $jobs | Select-Object -First 200)) {
@@ -63,10 +65,9 @@ function Publish-Workspace($link,$state,$ui) {
     $cpu=$ui.LocalSample
     if (!$cpu) { $cpu=[ComsolCli.CpuGroups]::Topology() }
     $groups=@(foreach ($g in $cpu) { @{Id=[int]$g.Id; Count=$g.Count; Idle=$g.Idle} })
-    $models=@(Get-WorkspaceFolders (Join-Path $state.Root 'models') | Sort-Object Id -Descending | Select-Object -First 512 -Property Id,Name)
-    $models=@($models | Where-Object { $link.ModelAllowed($_.Id) })
+    $models=@(Get-WorkspaceFolders (Join-Path $state.Root 'models') | Where-Object { $link.ModelAllowed($_.Id) } | Sort-Object Id -Descending | Select-Object -First 512 -Property Id,Name)
     $recipes=@(Get-Recipes -NamesOnly | ForEach-Object { [string]$_.Name })
-    $rows=@(Get-WorkspaceRows $state)
+    $rows=@(Get-WorkspaceRows $state $link)
     $view=@{Protocol=28; AllowUpload=$link.Allows(2,$false); AgentMask=$link.AgentMask; RemoteMask=$link.RemoteMask; Groups=$groups; Models=$models; Recipes=$recipes; Jobs=$rows; Tick=[datetime]::UtcNow.Ticks}
     $link.Publish((ConvertTo-Json -InputObject $view -Compress -Depth 5))
 }
@@ -145,13 +146,19 @@ function Step-WorkspaceServer($link,$state,$session,$ui,$controllers) {
         try {
             if (!$link.Allows($q.Action,$q.Agent)) {throw 'denied'}
             if ($q.Action -ne 3 -and !$link.ModelAllowed($q.Model)) {throw 'scope'}
+            if ($q.Action -eq 3) {
+                $job=$state.Map[$q.Job]
+                $path=if ($job.resultDir) {$job.resultDir}else{$job.jobDir}
+                if (!$job -or !$link.VisibleJob($job.model,$path)) {throw 'scope'}
+            }
             Invoke-WorkspaceRequest $q $state $ui $controllers
             $q.Accepted=$true
         } catch { $q.Accepted=$false }
         finally { $q.Completed=$true }
         $state.Next=[datetime]::MinValue
     }
-    if ([datetime]::UtcNow -ge $state.Next) {
+    if ($state.SettingsRevision -ne $link.AccessRevision -or [datetime]::UtcNow -ge $state.Next) {
+        $state.SettingsRevision=$link.AccessRevision
         $state.Next=[datetime]::UtcNow.AddSeconds(2)
         Publish-Workspace $link $state $ui
     }
@@ -167,6 +174,7 @@ function Show-Workspace($state,$catalog,$ui) {
     if ($view.Restricted) {
         $ui.SetCatalog(@(),@(),@())
         $ui.SetJobs(@())
+        $ui.SetHistory(@())
         $state.Rows=@(); $state.Models=@(); $state.Recipes=@(); $state.Revision=''
         $ui.Notify('计算端已关闭远程访问')
         return

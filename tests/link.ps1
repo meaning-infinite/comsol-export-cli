@@ -102,6 +102,13 @@ namespace ComsolCli {
             var probe=new System.Net.Sockets.TcpListener(IPAddress.Loopback,0);
             probe.Start();var ep=(IPEndPoint)probe.LocalEndpoint;probe.Stop();
             using(var a=new TerminalLink(root,first,false))using(var b=new TerminalLink(root,second,false)){
+                if(!ep.Equals(ParseRoute(RoutePrefix+ep))||ParseRoute(RoutePrefix+"127.1:4444")!=null||
+                    ParseRoute(RoutePrefix+"localhost:3000")!=null||ParseRoute(RoutePrefix+"127.0.0.1:80")!=null)
+                    throw new Exception("route validation");
+                a.SaveRoute(ep,"adapter-for-fixture",IPAddress.Loopback);
+                a.LoadRoute();
+                if(!IPAddress.Loopback.Equals(a.sourceAddress)||a.networkId!="adapter-for-fixture")
+                    throw new Exception("lost source address");
                 a.SaveRoute(ep,"");b.SaveRoute(ep,"");
                 b.ConfigurePaths(root);
                 b.Permissions();
@@ -117,9 +124,19 @@ namespace ComsolCli {
                 string blocked=Directory.CreateDirectory(Path.Combine(b.PairRoot,"output","other")).FullName;
                 try{b.PermittedResult(blocked);throw new Exception("unsafe sibling");}catch(InvalidDataException){}
                 if(Path.GetFileName(b.PermittedResult(Path.Combine(b.PairRoot,"output","allowed")))!="allowed")throw new Exception("scope");
-                b.Navigate(b.revision,4,0);b.Navigate(b.revision,1,2);
+                b.Navigate(b.revision,4,0);
+                if(!b.choices[1].StartsWith("测试.mph")||b.choices[1].Contains("模型_"))throw new Exception("unreadable label");
+                b.Navigate(b.revision,1,0);
+                if(b.stage!="policy"||b.Read(-1).Focus!=4)throw new Exception("one click model scope");
                 if(b.Allows(2,false)||b.ModelAllowed("nonexistent"))throw new Exception("model scope");
-                b.Navigate(b.revision,4,0);b.Navigate(b.revision,0,0);
+                b.Navigate(b.revision,4,0);
+                if(b.Read(-1).Focus!=1||!b.choices[1].Contains("当前"))throw new Exception("scope focus");
+                b.Navigate(b.revision,0,0);
+                b.Navigate(b.revision,5,0);
+                b.Navigate(b.revision,1,0);
+                b.Navigate(b.revision,0,1);
+                if(b.Read(-1).Focus!=1||b.stage!="browse")throw new Exception("folder focus");
+                b.Navigate(b.revision,0,1);
                 a.ConfigurePaths(root);
                 a.Permissions();a.Navigate(a.revision,1,0);
             }
@@ -127,10 +144,21 @@ namespace ComsolCli {
                 b.ConnectSaved();Wait(b,"vpnListen");a.ConnectSaved();
                 Wait(a,"ready");Wait(b,"ready");
                 if(!a.HasAgent||b.HasAgent||!b.Allows(2,true))throw new Exception("policy restore");
+                a.Navigate(a.revision,3,0);
+                if(a.stage!="routes"||a.Stopped||!a.Online)throw new Exception("opening routes disconnected");
+                a.Navigate(a.revision,0,0);
+                if(a.stage!="routeAddress"||!ep.Equals(a.proposed))throw new Exception("reuse stored peer");
+                a.Navigate(a.revision,0,1);
+                if(a.stage!="routes")throw new Exception("back to routes");
+                a.Navigate(a.revision,0,1);
+                Wait(a,"ready");
+                b.Navigate(b.revision,1,0);Wait(b,"policy");
                 var req=new WorkspaceRequest{Action=3,Agent=true,Job="denied"};
                 if(!a.Queue(req))throw new Exception("queue download");
                 Wait(a,"ready");
                 if(a.Finish().Accepted||b.Take()!=null)throw new Exception("agent denial");
+                if(b.stage!="policy")throw new Exception("request closed settings");
+                b.Navigate(b.revision,0,1);Wait(b,"ready");
                 req=new WorkspaceRequest{Action=1,Mode=1,Agent=true,Model="fake",Recipes=new string[0]};
                 if(!a.Queue(req))throw new Exception("queue agent");
                 WorkspaceRequest received=null;
@@ -138,6 +166,11 @@ namespace ComsolCli {
                 if(received==null||!received.Agent)throw new Exception("agent submit");
                 received.Job="fixture";received.Accepted=true;received.Completed=true;Wait(a,"ready");
                 if(!a.Finish().Accepted)throw new Exception("accepted agent");
+                a.Choose(a.revision,4);Wait(a,"saved");Wait(b,"saved");
+                a.thread.Join(3000);b.thread.Join(3000);
+                b.ConnectSaved();Wait(b,"vpnListen");a.ConnectSaved();
+                Wait(a,"ready");Wait(b,"ready");Thread.Sleep(950);
+                if(!a.Online||!b.Online||a.leaving)throw new Exception("reconnect after manual disconnect");
                 a.Choose(a.revision,4);Wait(a,"saved");Wait(b,"saved");
                 a.Choose(a.revision,1);Wait(a,"forget");a.Choose(a.revision,1);
                 if(File.Exists(first)||!File.Exists(second))throw new Exception("forget");
@@ -154,8 +187,10 @@ Add-Type -TypeDefinition ($source+[Environment]::NewLine+$fixture) -ReferencedAs
 $root=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_link_'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($root)
 try {
+    $env:HTTP_PROXY='http://127.0.0.1:1'
+    $env:HTTPS_PROXY=$env:ALL_PROXY=$env:HTTP_PROXY
     [ComsolCli.TerminalLink]::Test($root)
-    'PASS reverse route, embedded browser, Agent permissions, restart without invitation, scoped upload, download, forget, TLS loopback, model, authenticated reconnect, results, decline, path restrictions, disconnect'
+    'PASS route reuse, manual reconnect, proxy environment, browser focus, Agent permissions, restart without invitation, scoped upload, download, forget, TLS loopback, model, authenticated reconnect, results, decline, path restrictions, disconnect'
 } finally {
     if([IO.Path]::GetFileName($root) -match '^TEMP_link_[0-9a-f]{32}$' -and (Split-Path -Parent $root) -eq [IO.Path]::GetTempPath().TrimEnd('\')){
         Remove-Item -LiteralPath $root -Recurse -Force
