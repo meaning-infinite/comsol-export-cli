@@ -2,6 +2,7 @@
 $ErrorActionPreference='Stop'
 $repo=Split-Path -Parent $PSScriptRoot
 $source=[IO.File]::ReadAllText((Join-Path $repo 'driver/TerminalLink.cs'))
+$source += [Environment]::NewLine+[IO.File]::ReadAllText((Join-Path $repo 'driver/PairedWorkspace.cs'))
 $fixture=@'
 namespace ComsolCli {
     using System;
@@ -40,7 +41,8 @@ namespace ComsolCli {
             string src=Directory.CreateDirectory(Path.Combine(root,"结果")).FullName;
             File.WriteAllText(Path.Combine(src,"光谱.csv"),"sample");
             File.WriteAllText(Path.Combine(src,"ignore.exe"),"sample");
-            using(var a=new TerminalLink(root))using(var b=new TerminalLink(root)){
+            string first=Path.Combine(root,"a.pair"), second=Path.Combine(root,"b.pair");
+            using(var a=new TerminalLink(root,first,false))using(var b=new TerminalLink(root,second,false)){
                 a.personal=true;
                 a.Start(delegate{a.Host(IPAddress.Loopback);});
                 Wait(a,"invite");
@@ -61,7 +63,37 @@ namespace ComsolCli {
                 Wait(a,"review");Approve(a,"");Wait(b,"receive");b.Choose(b.revision,0);Wait(a,"ready");
                 if(Directory.GetDirectories(root,"模型_*").Length!=1)throw new Exception("decline");
                 a.Choose(a.revision,1);
-                Wait(a,"closed");Wait(b,"closed");
+                Wait(a,"saved");Wait(b,"saved");
+                a.thread.Join(3000);b.thread.Join(3000);
+            }
+            using(var a=new TerminalLink(root,first,false))using(var b=new TerminalLink(root,second,false)){
+                if(!a.Personal||b.Personal)throw new Exception("role");
+                a.ReplaceAddress(IPAddress.Loopback);
+                b.ReplaceAddress(IPAddress.Loopback);
+            }
+            using(var a=new TerminalLink(root,first,true))using(var b=new TerminalLink(root,second,true)){
+                Wait(a,"ready");Wait(b,"ready");
+                if(!a.Paired||!b.Paired||!a.Online||!b.Online||!a.Personal||b.Personal)throw new Exception("restore");
+                b.Publish("snapshot");
+                var q=new WorkspaceRequest{Action=2,Mode=1,Group=-1,LocalFile=model,Recipes=new string[0]};
+                if(!a.Queue(q))throw new Exception("queue");
+                WorkspaceRequest inbound=null;
+                for(int i=0;i<200&&inbound==null;i++){Thread.Sleep(40);inbound=b.Take();}
+                if(inbound==null||inbound.Action!=2||!Same(sample,File.ReadAllBytes(Path.Combine(root,"workspaces",b.Workspace,"models",inbound.Model,"测试.mph"))))throw new Exception("upload");
+                inbound.Accepted=true;inbound.Completed=true;
+                Wait(a,"ready");
+                if(!a.Finish().Accepted)throw new Exception("reply");
+                q=new WorkspaceRequest{Action=3,Job="mock",LocalFolder=Path.Combine(root,"download")};
+                if(!a.Queue(q))throw new Exception("download");
+                inbound=null;
+                for(int i=0;i<200&&inbound==null;i++){Thread.Sleep(40);inbound=b.Take();}
+                if(inbound==null||inbound.Job!="mock")throw new Exception("result id");
+                inbound.LocalFolder=src;inbound.Accepted=true;inbound.Completed=true;
+                Wait(a,"ready");
+                if(!a.Finish().Accepted||File.ReadAllText(Path.Combine(q.LocalFolder,"光谱.csv"))!="sample")throw new Exception("download data");
+                a.Choose(a.revision,1);Wait(a,"saved");Wait(b,"saved");
+                a.Choose(a.revision,1);Wait(a,"forget");a.Choose(a.revision,1);
+                if(File.Exists(first)||!File.Exists(second))throw new Exception("forget");
             }
         }
     }
@@ -69,12 +101,13 @@ namespace ComsolCli {
 '@
 # Only the local fixture accepts a loopback invitation.
 $source=$source.Replace('if(!ValidAddress(ip)||port<1024)','if(!IPAddress.IsLoopback(ip)||port<1024)')
+$source=$source.Replace('if(!ValidAddress(next))','if(!IPAddress.IsLoopback(next))')
 Add-Type -TypeDefinition ($source+[Environment]::NewLine+$fixture) -ReferencedAssemblies System.dll,System.Core.dll,System.Security.dll,System.Windows.Forms.dll
 $root=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_link_'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($root)
 try {
     [ComsolCli.TerminalLink]::Test($root)
-    'PASS TLS loopback, model, authenticated reconnect, results, decline, path restrictions, disconnect'
+    'PASS restart without invitation, scoped upload, download, forget, TLS loopback, model, authenticated reconnect, results, decline, path restrictions, disconnect'
 } finally {
     if([IO.Path]::GetFileName($root) -match '^TEMP_link_[0-9a-f]{32}$' -and (Split-Path -Parent $root) -eq [IO.Path]::GetTempPath().TrimEnd('\')){
         Remove-Item -LiteralPath $root -Recurse -Force

@@ -1,0 +1,362 @@
+// Windows CurrentUser protection. Only the established peer is saved, never the invitation.
+namespace ComsolCli {
+    using System;
+    using System.IO;
+    using System.Net;
+    using System.Net.Sockets;
+    using System.Net.Security;
+    using System.Security.Cryptography;
+    using System.Security.Cryptography.X509Certificates;
+    using System.Security.Authentication;
+    using System.Threading;
+
+    public sealed partial class TerminalLink {
+        readonly string profile;
+        volatile bool paired, online;
+        string workspace="";
+        public bool Online { get {return online;} }
+        public string Latency {get;private set;}
+        public bool Personal { get {return personal;} }
+        public bool Paired { get {return paired;} }
+        public string Workspace { get {return workspace;} }
+        public TerminalLink(string models,string file,bool resume) : this(models) {
+            profile=file;
+            if(!File.Exists(file))return;
+            paired=true;
+            if(resume)ConnectSaved();
+            else {
+                try {
+                    byte[] data=ProtectedData.Unprotect(File.ReadAllBytes(file),Purpose,DataProtectionScope.CurrentUser);
+                    try{
+                        using(var r=new BinaryReader(new MemoryStream(data))){
+                            workspace=new Guid(ReadBytes(r,16)).ToString("N");personal=r.ReadBoolean();
+                        }
+                    }finally{Array.Clear(data,0,data.Length);}
+                    Saved("配对已保留");
+                }catch(Exception){Saved("配对信息无法读取，请取消配对并重新连接。");}
+            }
+        }
+        void Saved(string message){
+            Display("saved","已配对",message,"重新连接","取消配对",personal?"更换网卡地址":"粘贴新地址");
+        }
+        void ReplaceAddress(IPAddress next){
+            if(!ValidAddress(next))throw new InvalidDataException();
+            byte[] data=ProtectedData.Unprotect(File.ReadAllBytes(profile),Purpose,DataProtectionScope.CurrentUser);
+            string tmp=profile+".tmp-"+Guid.NewGuid().ToString("N");
+            try{
+                using(var mem=new MemoryStream(data))
+                using(var r=new BinaryReader(mem)){
+                    if(new Guid(ReadBytes(r,16)).ToString("N")!=workspace||r.ReadBoolean()!=personal)
+                        throw new InvalidDataException();
+                    mem.Write(next.GetAddressBytes(),0,4);
+                }
+                File.WriteAllBytes(tmp,ProtectedData.Protect(data,Purpose,DataProtectionScope.CurrentUser));
+                // Keep the old profile intact if a scanner holds either file.
+                for(int attempt=0;;attempt++){
+                    try{File.Replace(tmp,profile,null);break;}
+                    catch(IOException ex){
+                        int code=ex.HResult&65535;
+                        if((code!=32&&code!=33)||attempt==6)throw;
+                        Thread.Sleep(20<<attempt);
+                    }
+                }
+            }finally{Array.Clear(data,0,data.Length);if(File.Exists(tmp))File.Delete(tmp);}
+            if(personal){
+                invitation=next.ToString();
+                Display("newAddress","我的电脑","将新地址发到课题组电脑，配对保持不变。","复制新地址","重新连接");
+            }else Saved("地址已更新，原配对已保留。");
+        }
+        static readonly byte[] Purpose=Utf8.GetBytes("COMSOL TUI paired workspace 1");
+        void SavePair(IPEndPoint endpoint,byte[] pin,byte[] secret,byte[] pfx){
+            if(String.IsNullOrEmpty(profile))return;
+            lock(gate){
+                if(stopped)throw new IOException();
+                var id=Guid.NewGuid();
+                byte[] encrypted;
+                using(var mem=new MemoryStream())
+                using(var w=new BinaryWriter(mem)){
+                    w.Write(id.ToByteArray());w.Write(personal);w.Write(endpoint.Address.GetAddressBytes());
+                    w.Write((ushort)endpoint.Port);w.Write(pin);w.Write(secret);w.Write(pfx.Length);w.Write(pfx);
+                    try{encrypted=ProtectedData.Protect(mem.ToArray(),Purpose,DataProtectionScope.CurrentUser);}
+                    finally{Array.Clear(mem.GetBuffer(),0,(int)mem.Length);}
+                }
+                string temp=profile+".tmp-"+Guid.NewGuid().ToString("N");
+                try {
+                    File.WriteAllBytes(temp,encrypted);
+                    File.Move(temp,profile);
+                }finally{if(File.Exists(temp))File.Delete(temp);}
+                workspace=id.ToString("N");paired=true;
+            }
+        }
+        void ConnectSaved(){
+            if(thread!=null && thread.IsAlive)return;
+            Display("waiting","连接中","正在恢复已配对的设备","停止连接");
+            Start(delegate{
+                if(new FileInfo(profile).Length>65536)throw new InvalidDataException();
+                byte[] plain=ProtectedData.Unprotect(File.ReadAllBytes(profile),Purpose,DataProtectionScope.CurrentUser);
+                byte[] pin,secret,pfx;IPEndPoint ep;
+                try{
+                    using(var r=new BinaryReader(new MemoryStream(plain))){
+                        workspace=new Guid(ReadBytes(r,16)).ToString("N");personal=r.ReadBoolean();
+                        var ip=new IPAddress(ReadBytes(r,4));int port=r.ReadUInt16();
+                        if(!ValidAddress(ip)||port<1024)throw new InvalidDataException();
+                        ep=new IPEndPoint(ip,port);pin=ReadBytes(r,32);secret=ReadBytes(r,32);
+                        int len=r.ReadInt32();
+                        if(len<0||len>60000||personal!=(len>0))throw new InvalidDataException();
+                        pfx=ReadBytes(r,len);
+                    }
+                }finally{Array.Clear(plain,0,plain.Length);}
+                try {
+                    if(personal){
+                        using(var cert=new X509Certificate2(pfx,(string)null,X509KeyStorageFlags.UserKeySet)){
+                            if(!Same(pin,Hash(cert.RawData)))throw new AuthenticationException();
+                            Listen(ep,cert,pfx,secret,true);
+                        }
+                    }else Dial(ep,pin,secret,true);
+                }finally{Array.Clear(pfx,0,pfx.Length);Array.Clear(secret,0,secret.Length);}
+            });
+        }
+        void Host(IPAddress ip){
+            using(RSA key=RSA.Create()){
+                key.KeySize=2048;
+                var request=new CertificateRequest("CN=ctui.invalid",key,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+                using(var generated=request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-2),DateTimeOffset.UtcNow.AddYears(5))){
+                    byte[] pfx=generated.Export(X509ContentType.Pfx);
+                    try{
+                        using(var cert=new X509Certificate2(pfx,(string)null,X509KeyStorageFlags.UserKeySet))
+                            Listen(new IPEndPoint(ip,0),cert,pfx,RandomBytes(32),false);
+                    }finally{Array.Clear(pfx,0,pfx.Length);}
+                }
+            }
+        }
+        void Listen(IPEndPoint bind,X509Certificate2 cert,byte[] pfx,byte[] secret,bool known){
+            listener=new TcpListener(bind);
+            listener.ExclusiveAddressUse=true;
+            if(stopped)return;
+            listener.Start(2);
+            var ep=(IPEndPoint)listener.LocalEndpoint;
+            byte[] pin=Hash(cert.RawData);
+            if(!known){
+                using(var stream=new MemoryStream())
+                using(var w=new BinaryWriter(stream)){
+                    w.Write(ep.Address.GetAddressBytes());w.Write((ushort)ep.Port);w.Write(pin);w.Write(secret);
+                    invitation=Signature+Convert.ToBase64String(stream.ToArray());
+                }
+                Display("invite","我的电脑","在课题组电脑打开设置，选择「粘贴邀请并配对」。","复制一次性邀请","取消");
+            }else Display("waiting","课题组电脑","等待对方打开 TUI","停止连接");
+            DateTime until=DateTime.UtcNow.AddMinutes(3);
+            int failures=0;
+            while(!stopped){
+                if(failures>=8)throw new AuthenticationException();
+                while(!stopped&&!listener.Pending()){
+                    if(!known&&DateTime.UtcNow>until)throw new TimeoutException();
+                    Thread.Sleep(150);
+                }
+                if(stopped)return;
+                using(peer=listener.AcceptTcpClient()){
+                    Configure(peer);
+                    using(var tls=new SslStream(peer.GetStream(),false)){
+                        failures++;
+                        try{
+                            tls.AuthenticateAsServer(cert,false,SslProtocols.Tls12,false);
+                            if(!Same(ReadBytes(new BinaryReader(tls),32),secret))continue;
+                        }catch(IOException){continue;}catch(AuthenticationException){continue;}
+                        failures=0;
+                        invitation="";
+                        if(!known)secret=RandomBytes(32);
+                        tls.WriteByte(1);tls.Write(secret,0,secret.Length);
+                        if(!known){
+                            if(tls.ReadByte()!=1)throw new AuthenticationException();
+                            SavePair(ep,pin,secret,pfx);known=true;
+                            tls.WriteByte(1);
+                        }
+                        if(!RunSession(tls))return;
+                    }
+                }
+            }
+        }
+        void Join(string code){
+            byte[] data;
+            try{data=Convert.FromBase64String(code.Substring(Signature.Length));}catch(FormatException){throw new InvalidDataException();}
+            if(data.Length!=70)throw new InvalidDataException();
+            using(var r=new BinaryReader(new MemoryStream(data))){
+                var ip=new IPAddress(ReadBytes(r,4));int port=r.ReadUInt16();
+                if(!ValidAddress(ip)||port<1024)throw new InvalidDataException();
+                Dial(new IPEndPoint(ip,port),ReadBytes(r,32),ReadBytes(r,32),false);
+            }
+        }
+        void Dial(IPEndPoint ep,byte[] pin,byte[] secret,bool known){
+            int retry=0;
+            while(!stopped){
+                try{
+                    using(peer=new TcpClient(AddressFamily.InterNetwork)){
+                        if(stopped)return;
+                        var ar=peer.BeginConnect(ep.Address,ep.Port,null,null);
+                        using(var done=ar.AsyncWaitHandle)if(!done.WaitOne(30000))throw new TimeoutException();
+                        peer.EndConnect(ar);Configure(peer);
+                        using(var tls=new SslStream(peer.GetStream(),false,delegate(object o,X509Certificate cert,X509Chain chain,SslPolicyErrors errors){
+                            return cert!=null&&Same(pin,Hash(cert.GetRawCertData()));
+                        })){
+                            tls.AuthenticateAsClient("ctui.invalid",null,SslProtocols.Tls12,false);
+                            tls.Write(secret,0,secret.Length);
+                            if(tls.ReadByte()!=1)throw new AuthenticationException();
+                            byte[] next=ReadBytes(new BinaryReader(tls),32);
+                            if(!known){
+                                secret=next;
+                                SavePair(ep,pin,secret,new byte[0]);
+                                tls.WriteByte(1);
+                                if(tls.ReadByte()!=1)throw new AuthenticationException();
+                                known=true;
+                            }else if(!Same(secret,next))throw new AuthenticationException();
+                            retry=0;
+                            if(!RunSession(tls))return;
+                        }
+                    }
+                }catch(SocketException){if(!known)throw;}
+                catch(TimeoutException){if(!known)throw;}
+                Display("waiting","我的电脑","等待对方上线 · 自动重试","停止连接");
+                int delay=Math.Min(150,10<<Math.Min(4,retry++));
+                for(int i=0;i<delay&&!stopped;i++)Thread.Sleep(100);
+            }
+        }
+    }
+}
+namespace ComsolCli {
+    using System;
+    using System.IO;
+    using System.Threading;
+
+    // No commands, scripts, credentials or local paths are interpreted from a peer.
+    public sealed class WorkspaceRequest {
+        public int Action,Mode,Group;
+        public string Model,Job,LocalFile,LocalFolder;
+        public string[] Recipes;
+        public volatile bool Completed;
+        public bool Accepted;
+        public string Result="";
+    }
+    public sealed partial class TerminalLink {
+        WorkspaceRequest request, incoming, finished;
+        string published="", received="", lastSent="";
+        public void Publish(string value){lock(gate)published=value;}
+        public string Snapshot(){lock(gate){var v=received;received="";return v;}}
+        public WorkspaceRequest Take(){lock(gate){var q=incoming;incoming=null;return q;}}
+        public WorkspaceRequest Finish(){lock(gate){var q=finished;finished=null;return q;}}
+        public bool Queue(WorkspaceRequest q){
+            lock(gate){
+                if(!online||!personal||stage!="ready"||request!=null||finished!=null||source!="")return false;
+                request=q;
+                Display("busy",q.Action==3?"取回结果":"提交作业","课题组电脑","断开连接");
+                return true;
+            }
+        }
+        void ResetExchange(){
+            lock(gate){
+                incoming=null;lastSent=received="";
+                if(request!=null){request.Result="连接中断，请核对远程进度。";finished=request;request=null;}
+            }
+        }
+        static void PutText(BinaryWriter w,string value){
+            byte[] bytes=Utf8.GetBytes(value??"");
+            if(bytes.Length>1048576)throw new InvalidDataException();
+            w.Write(bytes.Length);w.Write(bytes);
+        }
+        static string GetText(BinaryReader r,int limit){
+            int n=r.ReadInt32();if(n<0||n>limit)throw new InvalidDataException();
+            return Utf8.GetString(ReadBytes(r,n));
+        }
+        void SendFiles(BinaryWriter w,Batch b){
+            w.Write(b.Names.Count);
+            for(int i=0;i<b.Names.Count;i++){PutText(w,b.Names[i]);w.Write(b.Sizes[i]);}
+            w.Write(b.Digest);Payload(w.BaseStream,b,true);
+        }
+        Batch ReadFiles(BinaryReader r,bool model){
+            int count=r.ReadInt32();
+            if(count<1||count>MaxCount||model&&count!=1)throw new InvalidDataException();
+            Batch b=new Batch();
+            for(int i=0;i<count;i++)b.Add(GetText(r,960),r.ReadInt32(),model);
+            b.Digest=ReadBytes(r,32);Payload(r.BaseStream,b,false);
+            if(!Same(Hash(b.Data),b.Digest))throw new InvalidDataException();
+            return b;
+        }
+        void Complete(WorkspaceRequest q){
+            lock(gate){
+                finished=q;request=null;
+                Ready(q.Result);
+            }
+        }
+        void ClientExchange(BinaryReader r,BinaryWriter w){
+            WorkspaceRequest q;lock(gate)q=request;
+            Batch data=null;
+            if(q!=null&&q.Action==2){
+                try{data=Batch.Load(q.LocalFile,true);}
+                catch(Exception){q.Result="无法读取本机模型，单次上限 64 MiB";Complete(q);q=null;}
+            }
+            var clock=System.Diagnostics.Stopwatch.StartNew();
+            w.Write((byte)(q==null?0:q.Action));
+            if(q!=null){
+                if(q.Action==3)PutText(w,q.Job);
+                else {
+                    w.Write(q.Mode);w.Write(q.Group);w.Write(q.Recipes.Length);
+                    foreach(string name in q.Recipes)PutText(w,name);
+                    if(q.Action==2)SendFiles(w,data);else PutText(w,q.Model);
+                }
+                q.Accepted=r.ReadBoolean();
+                if(q.Accepted&&q.Action==3){
+                    Batch b=ReadFiles(r,false);
+                    try{
+                        Directory.CreateDirectory(q.LocalFolder);
+                        string dir=b.Save(q.LocalFolder,false);
+                        q.LocalFolder=Path.Combine(q.LocalFolder,dir);
+                        q.Result="已保存  "+dir+(b.Skipped==0?"":"  ·  跳过 "+b.Skipped+" 项");
+                    }catch(Exception){q.Accepted=false;q.Result="无法保存结果，检查接收目录";}
+                }else if(q.Accepted){q.Job=GetText(r,128);q.Result="已提交至课题组电脑";}
+                else q.Result=q.Action==3?"结果未就绪或超出单次传输范围":"未提交，请检查模型、配方与 CPU 组";
+                Complete(q);
+            }
+            string frame=GetText(r,1048576);
+            if(q==null)Latency=Math.Max(1,clock.ElapsedMilliseconds)+" ms";
+            if(frame.Length!=0)lock(gate)received=frame;
+        }
+        void ServerExchange(BinaryReader r,BinaryWriter w){
+            int op=r.ReadByte();
+            if(op>3)throw new InvalidDataException();
+            if(op!=0){
+                var q=new WorkspaceRequest{Action=op};
+                if(op==3)q.Job=GetText(r,128);
+                else{
+                    q.Mode=r.ReadInt32();q.Group=r.ReadInt32();
+                    int count=r.ReadInt32();
+                    if(q.Mode<0||q.Mode>2||q.Group< -1||q.Group>65535||count<0||count>32||
+                       (q.Mode==1?count!=0:count==0))throw new InvalidDataException();
+                    q.Recipes=new string[count];
+                    for(int i=0;i<count;i++)q.Recipes[i]=GetText(r,960);
+                    if(op==2){
+                        var b=ReadFiles(r,true);
+                        string dir=Path.Combine(Path.GetDirectoryName(profile),"workspaces",workspace,"models");
+                        Directory.CreateDirectory(dir);
+                        q.Model=b.Save(dir,true);
+                    }else q.Model=GetText(r,128);
+                }
+                lock(gate)incoming=q;
+                DateTime limit=DateTime.UtcNow.AddMinutes(2);
+                while(!stopped&&!q.Completed){
+                    if(DateTime.UtcNow>limit)throw new TimeoutException();
+                    Thread.Sleep(30);
+                }
+                if(stopped)throw new IOException();
+                Batch result=null;
+                if(op==3&&q.Accepted){
+                    try{result=Batch.Load(q.LocalFolder,false);}catch(Exception){q.Accepted=false;}
+                }
+                w.Write(q.Accepted);
+                if(result!=null)SendFiles(w,result);
+                else if(q.Accepted)PutText(w,q.Job);
+                Ready(q.Accepted?(op==3?"已回传结果":"已接收作业"):"请求未完成");
+            }
+            string frame;
+            lock(gate)frame=published;
+            PutText(w,frame==lastSent?"":frame);lastSent=frame;
+        }
+    }
+}

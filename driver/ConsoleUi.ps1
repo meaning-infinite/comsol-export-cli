@@ -1,6 +1,7 @@
 ﻿#requires -Version 5.1
 . (Join-Path $PSScriptRoot 'TerminalState.ps1')
 . (Join-Path $PSScriptRoot 'TerminalUpdates.ps1')
+. (Join-Path $PSScriptRoot 'Workspace.ps1')
 # Console input and rendering run independently. Only this thread touches the queue.
 function Get-TerminalCatalog([string]$folder) {
     $archive = Join-Path $folder 'archive'
@@ -251,6 +252,8 @@ function Start-Terminal {
     $updates = $null
     $link = $null
     $linkRev = -1
+    $pairFile = Join-Path $session.Folder 'device.pair'
+    $workspace = New-WorkspaceState
     try {
         $opened = $false
         if ($window -and $ui.PSObject.Methods['StartWindow']) {
@@ -266,6 +269,10 @@ function Start-Terminal {
             Restore-TerminalSession $session $restart 3>$null
             if ($session.Dirs.Count) { $ui.Submitted($session.Focus) }
         } catch { $ui.Notify($_.Exception.Message) }
+        if ([IO.File]::Exists($pairFile)) {
+            try { $link = New-WorkspaceLink $Models $pairFile $true }
+            catch { $ui.Notify('配对信息未加载，请在设置中查看远程连接') }
+        }
         $last = $null
         $poll = [datetime]::MinValue
         $archivePoll = [datetime]::MinValue
@@ -276,18 +283,35 @@ function Start-Terminal {
                 if ($request.Kind -eq 'Quit') { break }
                 if ($request.Kind -eq 'Error') { throw $request.JobDir }
                 try {
+                    if ($request.Remote) {
+                        try {
+                            if ($request.Kind -eq 'Refresh') { $catalog = Get-TerminalCatalog $Models }
+                            Invoke-WorkspaceClient $link $workspace $request $ui $catalog
+                        } catch { $ui.Notify($_.Exception.Message) }
+                        continue
+                    }
                     switch ($request.Kind) {
+                        'Switch' {
+                            $ui.SwitchDevice($request.Mode -eq 1)
+                            if ($ui.Remote) { Show-Workspace $workspace $catalog $ui }
+                            else {
+                                $next=Get-TerminalCatalog $Models
+                                Set-TerminalCatalog $ui $next $catalog
+                                $catalog=$next
+                            }
+                        }
                         'Link' {
                             if ($request.Mode -eq -1 -and !$link) {
-                                if (!('ComsolCli.TerminalLink' -as [type])) {
-                                    $source = [IO.File]::ReadAllText((Join-Path $ScriptDir 'driver/TerminalLink.cs'))
-                                    Add-Type -TypeDefinition $source -ReferencedAssemblies System.dll,System.Core.dll,System.Security.dll,System.Windows.Forms.dll -ErrorAction Stop
-                                }
-                                $link = [ComsolCli.TerminalLink]::new($Models)
+                                $link = New-WorkspaceLink $Models $pairFile $false
                             } elseif ($link -and $request.Mode -ge 0) {
                                 $link.Choose($request.Mode,$request.Groups[0])
                                 if ($link.Stopped) {
-                                    $link = [ComsolCli.TerminalLink]::new($Models)
+                                    if (![IO.File]::Exists($pairFile)) {
+                                        $ui.ForgetRemote()
+                                        Close-WorkspaceState $workspace
+                                        $workspace=New-WorkspaceState
+                                    }
+                                    $link = New-WorkspaceLink $Models $pairFile $false
                                     $linkRev = -1
                                 }
                             }
@@ -344,6 +368,11 @@ function Start-Terminal {
             }
             if ($link) {
                 $link.ClearCopy()
+                $ui.SetDevice($link.Paired,$link.Online,$link.Personal,$link.Latency)
+                try {
+                    if ($link.Personal) { Step-WorkspaceClient $link $workspace $ui $catalog }
+                    elseif ($link.Online) { Step-WorkspaceServer $link $workspace $session $ui $controllers }
+                } catch { $ui.Notify('远程工作区刷新失败，请检查连接和目录') }
                 $screen = $link.Read($linkRev)
                 if ($screen) {
                     $linkRev = $screen.Revision
@@ -353,7 +382,7 @@ function Start-Terminal {
             try { Step-TerminalUpdate $updates $ui }
             catch { $ui.Notify($_.Exception.Message) }
             if ($updates.Restart) { break }
-            if ([datetime]::UtcNow -ge $archivePoll) {
+            if (!$ui.Remote -and [datetime]::UtcNow -ge $archivePoll) {
                 $archivePoll = [datetime]::UtcNow.AddSeconds(1)
                 try { Sync-TerminalArchive $ui $catalog } catch { Write-Verbose $_.Exception.Message }
             }
@@ -381,9 +410,11 @@ function Start-Terminal {
         $saveName = if (-not $updates.Restart) { 'last' }
                     elseif ($managed) { $ticket }
                     else { [guid]::NewGuid().ToString('N') }
+        if ($ui.Remote) { $ui.SwitchDevice($false) }
         Save-TerminalSession $session $ui $saveName
     } finally {
         if ($link) { $link.Dispose() }
+        Close-WorkspaceState $workspace
         $ui.Dispose()
         foreach ($lease in $session.Leases.Values) { $lease.Dispose() }
         foreach ($controller in $controllers) { $controller.Dispose() }

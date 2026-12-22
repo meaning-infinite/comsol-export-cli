@@ -23,7 +23,7 @@ namespace ComsolCli {
     }
 
     public sealed partial class TerminalLink : IDisposable {
-        const string Signature="CTUI26.";
+        const string Signature="CTUI27.";
         const int MaxBytes=64*1024*1024, MaxCount=1024;
         static readonly UTF8Encoding Utf8=new UTF8Encoding(false,true);
         readonly object gate=new object();
@@ -41,7 +41,7 @@ namespace ComsolCli {
         int revision, percent=-1;
         public TerminalLink(string models) {
             folder=models;
-            Display("start","联机  /  直连测试","先在个人电脑生成邀请，再用实验室电脑连接。","个人电脑   ·   生成邀请","实验室电脑   ·   从剪贴板连接");
+            Display("start","添加设备","首次配对后，打开 TUI 自动重连。","我的电脑    生成邀请","课题组电脑    粘贴邀请并配对");
         }
         void Display(string mode,string title,string detail,params string[] options) {
             lock(gate) {
@@ -55,7 +55,7 @@ namespace ComsolCli {
             lock(gate) {
                 if(old==revision)return null;
                 return new LinkScreen{Revision=revision,Status=status,Note=note,Choices=choices,Items=items,Percent=percent,
-                    Active=thread!=null&&stage!="error"&&stage!="closed"};
+                    Active=thread!=null&&stage!="error"&&stage!="closed"&&stage!="saved"&&stage!="forget"};
             }
         }
         static bool ValidAddress(IPAddress ip) {
@@ -73,7 +73,7 @@ namespace ComsolCli {
                 }
             }
             if(names.Count==0)throw new IOException();
-            Display("address","个人电脑  /  选择校园网卡","只监听选中的地址，邀请有效期 3 分钟。",names.ToArray());
+            Display("address","我的电脑  /  选择校园网卡",paired?"选择新地址，保留原配对。":"只监听选中的地址，邀请有效期 3 分钟。",names.ToArray());
         }
         static string Clean(string s) {
             var b=new StringBuilder();
@@ -89,7 +89,8 @@ namespace ComsolCli {
                       ex is AuthenticationException||ex is CryptographicException?"系统未能完成加密验证。":
                       ex is SocketException?"连接未建立，请核对校园网和系统访问权限。":
                       "连接中断或文件不可用，请重新配对。";
-                    Display("error","联机已停止",why,"返回联机首页");
+                    if(paired)Saved(ex is SocketException&&personal?"地址或端口不可用，请检查原网络或是否重复打开。":"无法连接，请检查网络和已保存的配对。");
+                    else Display("error","配对未完成",why,"返回");
                 } finally {CloseNetwork();}
             });
             thread.IsBackground=true;thread.Start();
@@ -99,24 +100,46 @@ namespace ComsolCli {
             lock(gate) {
                 if(stopped||rev!=revision||index<0||index>=choices.Length)return;
                 try {
+                    if(stage=="saved"){
+                        if(index==0)ConnectSaved();
+                        else if(index==1)Display("forget","取消配对","仅在本机删除授权，下次连接需要重新配对。","保留配对","确认删除");
+                        else if(personal)Interfaces();
+                        else {
+                            IPAddress next;
+                            if(!IPAddress.TryParse(Clipboard.GetText().Trim(),out next)||!ValidAddress(next)){
+                                note="请先复制我的电脑上的新地址。";revision++;return;
+                            }
+                            ReplaceAddress(next);
+                        }
+                        return;
+                    }
+                    if(stage=="forget"){
+                        if(index==0){Saved("配对已保留");return;}
+                        File.Delete(profile);paired=false;Dispose();return;
+                    }
+                    if(stage=="grant"){
+                        if(index==0){Dispose();return;}
+                        StartPair();return;
+                    }
                     if(stage=="start"&&index==0){Interfaces();return;}
                     if(stage=="start"){
-                        string code=Clipboard.GetText().Trim();
-                        if(!code.StartsWith(Signature,StringComparison.Ordinal)||code.Length>240)throw new InvalidDataException();
-                        Display("busy","实验室电脑  /  连接中","最多等待 30 秒。","断开连接");
-                        Start(delegate{Join(code);});return;
+                        Display("grant","授权我的电脑","允许对方在专属目录提交 COMSOL 作业、查看进度并取回结果。","取消","信任此设备并配对");return;
                     }
                     if(stage=="address"){
-                        IPAddress ip=addresses[index];personal=true;
-                        Display("busy","正在生成邀请","仅本次连接有效。","取消");
+                        IPAddress ip=addresses[index];
+                        if(paired){ReplaceAddress(ip);return;}
+                        personal=true;
+                        Display("busy","正在生成邀请","正在准备配对。","取消");
                         Start(delegate{Host(ip);});return;
                     }
-                    if(stage=="invite"&&index==0){
+                    if(stage=="newAddress"&&index==1){ConnectSaved();return;}
+                    if((stage=="invite"||stage=="newAddress")&&index==0){
                         var data=new DataObject();
                         data.SetText(invitation,TextDataFormat.UnicodeText);
                         data.SetData("ExcludeClipboardContentFromMonitorProcessing",false,new MemoryStream(new byte[4]));
                         Clipboard.SetDataObject(data,true,3,60);copied=invitation;
-                        note="已复制，请在实验室电脑选择「从剪贴板连接」。";revision++;return;
+                        note=stage=="invite"?"已复制，请在课题组电脑选择「粘贴邀请并配对」。":"已复制，请在课题组电脑选择「粘贴新地址」。";
+                        revision++;return;
                     }
                     if(stage=="ready"&&index==0){
                         string path;
@@ -143,9 +166,17 @@ namespace ComsolCli {
                     }
                     Dispose();
                 } catch(Exception) {
-                    note=stage=="start"?"请先复制个人电脑生成的完整邀请。":"操作未完成，请检查剪贴板或本机目录。";revision++;
+                    note=stage=="start"?"请先复制我的电脑生成的完整邀请。":"操作未完成，请检查剪贴板或本机目录。";revision++;
                 }
             }
+        }
+        void StartPair(){
+            string code=Clipboard.GetText().Trim();
+            if(!code.StartsWith(Signature,StringComparison.Ordinal)||code.Length>240){
+                note="请先复制我的电脑生成的邀请。";revision++;return;
+            }
+            Display("busy","课题组电脑","正在验证邀请","取消");
+            Start(delegate{Join(code);});
         }
         static string Pick(string text){
             using(var d=new FolderBrowserDialog{Description=text})return d.ShowDialog()==DialogResult.OK?d.SelectedPath:"";
@@ -153,7 +184,7 @@ namespace ComsolCli {
         public bool Stopped {get{return stopped;}}
         public void ClearCopy(){
             lock(gate) {
-                if(copied.Length==0||stage=="invite"&&!stopped)return;
+                if(copied.Length==0||(stage=="invite"||stage=="newAddress")&&!stopped)return;
                 try{if(Clipboard.GetText()==copied)Clipboard.Clear();}catch(Exception){}
                 copied="";
             }
@@ -164,7 +195,7 @@ namespace ComsolCli {
         }
         public void Dispose(){
             lock(gate){stopped=true;Monitor.PulseAll(gate);}
-            CloseNetwork(); ClearCopy();
+            online=false;CloseNetwork();ClearCopy();
         }
         static byte[] RandomBytes(int count){
             byte[] a=new byte[count];using(var r=RandomNumberGenerator.Create())r.GetBytes(a);return a;
@@ -179,83 +210,6 @@ namespace ComsolCli {
         }
         static void Configure(TcpClient c){
             c.NoDelay=true;c.SendTimeout=c.ReceiveTimeout=12000;
-        }
-        void Host(IPAddress ip){
-            using(RSA key=RSA.Create()){
-                key.KeySize=2048;
-                var request=new CertificateRequest("CN=ctui.invalid",key,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
-                // Schannel needs a user key container on Windows PowerShell 5.1.
-                // Do not install a trusted root or request PersistKeySet.
-                using(var generated=request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-2),DateTimeOffset.UtcNow.AddMinutes(10)))
-                using(var cert=ImportSessionCertificate(generated)){
-                    byte[] secret=RandomBytes(32);
-                    listener=new TcpListener(ip,0);
-                    listener.ExclusiveAddressUse=true;
-                    if(stopped)return;
-                    listener.Start(2);
-                    var ep=(IPEndPoint)listener.LocalEndpoint;
-                    using(var stream=new MemoryStream())
-                    using(var w=new BinaryWriter(stream)){
-                        w.Write(ip.GetAddressBytes());w.Write((ushort)ep.Port);w.Write(Hash(cert.RawData));w.Write(secret);
-                        invitation=Signature+Convert.ToBase64String(stream.ToArray());
-                    }
-                    Display("invite","个人电脑  /  等待实验室电脑","请通过可信渠道传递邀请。","复制一次性邀请","取消");
-                    DateTime until=DateTime.UtcNow.AddMinutes(3);
-                    for(int attempt=0;attempt<8&&!stopped;attempt++){
-                        while(!stopped&&!listener.Pending()){
-                            if(DateTime.UtcNow>until)throw new TimeoutException();
-                            Thread.Sleep(100);
-                        }
-                        if(stopped)return;
-                        using(peer=listener.AcceptTcpClient()){
-                            Configure(peer);
-                            using(var tls=new SslStream(peer.GetStream(),false)){
-                                try{
-                                    tls.AuthenticateAsServer(cert,false,SslProtocols.Tls12,false);
-                                    if(!Same(ReadBytes(new BinaryReader(tls),32),secret))continue;
-                                }catch(IOException){continue;}catch(AuthenticationException){continue;}
-                                invitation="";
-                                if(reconnects==0)secret=RandomBytes(32);
-                                tls.WriteByte(1);tls.Write(secret,0,secret.Length);
-                                if(!RunSession(tls))return;
-                                until=DateTime.UtcNow.AddSeconds(45);
-                            }
-                        }
-                    }
-                    throw new AuthenticationException();
-                }
-            }
-        }
-        static X509Certificate2 ImportSessionCertificate(X509Certificate2 generated){
-            byte[] bytes=generated.Export(X509ContentType.Pfx);
-            try{return new X509Certificate2(bytes,(string)null,X509KeyStorageFlags.UserKeySet);}
-            finally{Array.Clear(bytes,0,bytes.Length);}
-        }
-        void Join(string code){
-            byte[] data;
-            try{data=Convert.FromBase64String(code.Substring(Signature.Length));}catch(FormatException){throw new InvalidDataException();}
-            if(data.Length!=70)throw new InvalidDataException();
-            using(var r=new BinaryReader(new MemoryStream(data))){
-                var ip=new IPAddress(ReadBytes(r,4));int port=r.ReadUInt16();
-                if(!ValidAddress(ip)||port<1024)throw new InvalidDataException();
-                byte[] pin=ReadBytes(r,32),secret=ReadBytes(r,32);
-                do using(peer=new TcpClient(AddressFamily.InterNetwork)){
-                    if(stopped)return;
-                    var ar=peer.BeginConnect(ip,port,null,null);
-                    using(var done=ar.AsyncWaitHandle)if(!done.WaitOne(30000))throw new TimeoutException();
-                    peer.EndConnect(ar);Configure(peer);
-                    using(var tls=new SslStream(peer.GetStream(),false,delegate(object o,X509Certificate cert,X509Chain chain,SslPolicyErrors errors){
-                        return cert!=null && Same(pin,Hash(cert.GetRawCertData()));
-                    })){
-                        tls.AuthenticateAsClient("ctui.invalid",null,SslProtocols.Tls12,false);
-                        tls.Write(secret,0,secret.Length);
-                        if(tls.ReadByte()!=1)throw new AuthenticationException();
-                        secret=ReadBytes(new BinaryReader(tls),32);
-                        if(!RunSession(tls))return;
-                        Thread.Sleep(900);
-                    }
-                }while(!stopped);
-            }
         }
         sealed class Batch {
             public readonly List<string> Names=new List<string>();
@@ -349,9 +303,9 @@ namespace ComsolCli {
                 }catch{try{Directory.Delete(temp,true);}catch(IOException){}throw;}
             }
         }
-        string Role { get{return personal?"个人电脑":"实验室电脑";} }
+        string Role { get{return personal?"我的电脑":"课题组电脑";} }
         void Ready(string msg){
-            Display("ready",Role+"  /  已连接",msg,personal?"发送模型":"回传结果文件夹","断开连接");
+            Display("ready",personal?"课题组电脑":"我的电脑",msg,personal?"单独发送模型":"手动回传结果文件夹","断开连接");
         }
         bool Confirm(Batch b,bool incoming){
             lock(gate){
@@ -371,13 +325,21 @@ namespace ComsolCli {
         void Payload(Stream s,Batch b,bool tx){
             Display("busy",Role+(tx?"  /  正在发送":"  /  正在接收"),b.Names.Count+" 个文件","断开连接");
             int pos=0;
+            var watch=System.Diagnostics.Stopwatch.StartNew();
             if(!tx)b.Data=new byte[b.Size];
             while(pos<b.Size){
                 int n=Math.Min(65536,b.Size-pos);
                 if(tx)s.Write(b.Data,pos,n);
                 else {n=s.Read(b.Data,pos,n);if(n<=0)throw new EndOfStreamException();}
                 pos+=n;
-                lock(gate){int p=(int)(99L*pos/b.Size);if(p!=percent){percent=p;revision++;}}
+                lock(gate){
+                    int p=(int)(99L*pos/b.Size);
+                    if(p==percent)continue;
+                    percent=p;revision++;
+                    double speed=pos/Math.Max(.001,watch.Elapsed.TotalSeconds);
+                    note=String.Format("{0}  ·  {1:F2} / {2:F2} MB  ·  {3:F2} MB/s  ·  剩余 {4:0} s",
+                        tx?"发送":"接收",pos/1e6,b.Size/1e6,speed/1e6,Math.Ceiling((b.Size-pos)/speed));
+                }
             }
         }
         void SendBatch(BinaryReader r,BinaryWriter w){
@@ -419,24 +381,26 @@ namespace ComsolCli {
         }
         sealed class SessionEnded : Exception {}
         bool RunSession(SslStream stream){
-            try{Loop(stream);}
-            catch(SessionEnded){Display("closed","已断开","本次会话已结束。","返回联机首页");}
+            try{online=true;Loop(stream);}
+            catch(SessionEnded){if(paired)Saved("连接已断开");else Display("closed","已断开","本次会话已结束。","返回");}
             catch(IOException){
                 if(stopped)return false;
-                if(leaving||++reconnects>3)throw;
+                if(leaving||++reconnects>12)throw;
                 lock(gate){
                     answer=source=destination="";
                     Display("busy",Role+"  /  正在重连","中断的传输不会自动重发。","断开连接");
                 }
                 return true;
             }
+            finally{online=false;ResetExchange();}
             return false;
         }
         void Loop(SslStream stream){
             stream.ReadTimeout=240000;stream.WriteTimeout=30000;
             var r=new BinaryReader(stream);var w=new BinaryWriter(stream);
-            Ready(reconnects==0?"加密直连  ·  双方确认后传输":"已重新验证连接，请先核对已保存文件再重发。");
+            Ready(reconnects==0?(personal?"按 Ctrl+D 切换到课题组电脑，直接提交作业。":"已授权对方在独立工作区提交作业。"):"已重连，请核对进度后再提交。");
             while(!stopped){
+                if(personal)ClientExchange(r,w);else ServerExchange(r,w);
                 if(personal){SendBatch(r,w);ReceiveBatch(r,w);Thread.Sleep(300);}
                 else{ReceiveBatch(r,w);SendBatch(r,w);}
             }

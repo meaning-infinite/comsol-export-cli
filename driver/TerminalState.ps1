@@ -63,7 +63,7 @@ function Restore-TerminalSession($session, [string]$restart) {
     $legacy = $null
     $driverPath = Join-Path $ScriptDir 'driver'
     foreach ($row in $queue) {
-        if ($row.driverDir -ne $driverPath) { continue }
+        if ($row.driverDir -ne $driverPath -or $row.jobDir -match '[\\/]tui-[a-f0-9]{16}[\\/]workspaces[\\/]') { continue }
         $active = $row.status -in @('running','pending')
         if (-not $active -and -not $keep.Contains($row.jobDir)) { continue }
         # v1.23 had no origin field. Only an exact live -DispatchBatch command proves it came from that TUI.
@@ -97,7 +97,7 @@ function Get-NewestTerminalJobs($jobs) {
 }
 
 function Get-TerminalHistory {
-    $ended = @(Get-Queue | Where-Object { $_.status -in @('done','failed','killed') })
+    $ended = @(Get-Queue | Where-Object { $_.status -in @('done','failed','killed') -and $_.jobDir -notmatch '[\\/]tui-[a-f0-9]{16}[\\/]workspaces[\\/]' })
     foreach ($item in Get-NewestTerminalJobs $ended) { ConvertTo-TerminalRow $item }
 }
 

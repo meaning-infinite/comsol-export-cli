@@ -9,7 +9,7 @@ namespace ComsolCli
     {
         public string Kind, Policy, JobDir;
         public int Mode;
-        public bool StayOnCreate, PreserveSelection;
+        public bool StayOnCreate, PreserveSelection, Remote;
         public int[] Models, Recipes, Groups;
         public CpuGroup[] Sample;
     }
@@ -267,13 +267,13 @@ namespace ComsolCli
         readonly BlockingCollection<UiCommand> commands = new BlockingCollection<UiCommand>();
         readonly ManualResetEvent stop = new ManualResetEvent(false);
         readonly string version;
-        readonly CpuGroup[] layout;
+        CpuGroup[] layout;
         CpuGroup[] sample;
         long sampleTick;
         string sampledAt = "";
         Dictionary<int,WorkerCpu> workerCpu = new Dictionary<int,WorkerCpu>();
         // Only this terminal's rows reach the UI. Hiding a result never issues a queue command.
-        readonly HashSet<string> dismissed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> dismissed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly List<int> jobHits = new List<int>();
         UiJob[] snapshot = new UiJob[0], jobs = new UiJob[0];
         string submittedDir, undoDir;
@@ -304,9 +304,109 @@ namespace ComsolCli
         int linkChoice, linkRevision, linkOffset, linkY, linkTop, linkVisible, linkPct=-1;
         string linkTitle="联机", linkNote="正在准备…";
         string[] linkActions=new string[0], linkItems=new string[0];
+        bool deviceMenu,remote,linked,remembered,canRemote;
+        int deviceIndex,deviceY,deviceX,deviceWidth,deviceStep;
+        string latency="";
+        Terminal parked;
+        public bool Remote {get{lock(sync)return remote;}}
+        public void ReportTransfer(string message){lock(sync){if(!busy){notice=message;dirty=true;}}}
+        public bool CanRefreshRemote {get{lock(sync)return remote&&!busy&&!invalidNumber&&pendingConfirmation==null;}}
+        public void ForgetRemote(){
+            lock(sync){
+                SwitchDevice(false);
+                if(parked!=null){parked.Dispose();parked=null;}
+                remembered=linked=canRemote=false;
+            }
+        }
+        public CpuGroup[] LocalSample {get{lock(sync)return remote?parked.sample:sample;}}
+        public void SetDevice(bool saved,bool online,bool controller,string ping){
+            lock(sync){
+                if(remembered==saved&&linked==online&&canRemote==controller&&latency==ping)return;
+                remembered=saved;linked=online;canRemote=controller;latency=ping??"";
+                if(!online&&remote){sample=null;sampledAt="";}
+                dirty=true;
+            }
+        }
+        static void Exchange<T>(ref T here,ref T there){T temp=here;here=there;there=temp;}
+        public void SwitchDevice(bool next){
+            lock(sync){
+                if(next==remote){Notify("");return;}
+                if(next&&(!linked||!canRemote)){Notify("课题组电脑离线");return;}
+                if(parked==null)parked=new Terminal(version,layout);
+                Exchange(ref models,ref parked.models);
+                Exchange(ref exports,ref parked.exports);
+                Exchange(ref recipes,ref parked.recipes);
+                Exchange(ref archived,ref parked.archived);
+                Exchange(ref sample,ref parked.sample);
+                Exchange(ref sampleTick,ref parked.sampleTick);
+                Exchange(ref sampledAt,ref parked.sampledAt);
+                Exchange(ref workerCpu,ref parked.workerCpu);
+                Exchange(ref layout,ref parked.layout);
+                Exchange(ref dismissed,ref parked.dismissed);
+                Exchange(ref snapshot,ref parked.snapshot);
+                Exchange(ref jobs,ref parked.jobs);
+                Exchange(ref submittedDir,ref parked.submittedDir);
+                Exchange(ref undoDir,ref parked.undoDir);
+                Exchange(ref firstJob,ref parked.firstJob);
+                Exchange(ref totalSubmitted,ref parked.totalSubmitted);
+                Exchange(ref totalEnded,ref parked.totalEnded);
+                Exchange(ref mode,ref parked.mode);
+                Exchange(ref pane,ref parked.pane);
+                Exchange(ref cpu,ref parked.cpu);
+                Exchange(ref job,ref parked.job);
+                Exchange(ref cpuStart,ref parked.cpuStart);
+                Exchange(ref view,ref parked.view);
+                Exchange(ref submitted,ref parked.submitted);
+                Exchange(ref invalidNumber,ref parked.invalidNumber);
+                Exchange(ref history,ref parked.history);
+                Exchange(ref records,ref parked.records);
+                Exchange(ref record,ref parked.record);
+                remote=next;settings=linkPage=deviceMenu=false;
+                confirmation="";pendingConfirmation=null;
+                Notify("");
+            }
+        }
+        public void SetRemoteCpu(CpuGroup[] groups){
+            lock(sync){
+                if(!remote||!linked||groups==null||groups.Length==0)return;
+                layout=groups;if(cpu>layout.Length)cpu=0;
+                SetSample(groups);
+            }
+        }
+        string DeviceName {get{return remote?"课题组电脑":"我的电脑";}}
+        string DeviceLine(int i){
+            if(i==0)return (remote?"   ":" "+tick+" ")+"我的电脑";
+            if(i==1)return (remote?" "+tick+" ":"   ")+"课题组电脑   "+(linked&&canRemote?latency:remembered?"离线":"未配对");
+            return remembered?"   管理设备":"   ＋ 添加设备";
+        }
+        void DeviceKey(ConsoleKey key,bool shift){
+            if(key==ConsoleKey.Escape)deviceMenu=false;
+            if(key==ConsoleKey.W||key==ConsoleKey.UpArrow||key==ConsoleKey.Tab&&shift)deviceIndex=Wrap(deviceIndex-1,3);
+            else if(key==ConsoleKey.S||key==ConsoleKey.DownArrow||key==ConsoleKey.Tab)deviceIndex=Wrap(deviceIndex+1,3);
+            else if(key==ConsoleKey.Enter){
+                deviceMenu=false;
+                if(deviceIndex==2||deviceIndex==1&&(!linked||!canRemote)){
+                    linkPage=true;commands.Add(new UiCommand{Kind="Link",Mode=-1});
+                }else if(remote!=(deviceIndex==1)) Send(new UiCommand{Kind="Switch",Mode=deviceIndex});
+            }
+            dirty=true;
+        }
+        void DevicePanel(List<string> lines,int h){
+            deviceWidth=Math.Min(inner,34);
+            deviceX=Math.Max(0,inner-deviceWidth);
+            deviceY=navHeight;
+            deviceStep=windowHint!=""&&h>=18?2:1;
+            if(windowHint!="")return;
+            for(int i=0;i<3;i++){
+                while(lines.Count<=deviceY+i*deviceStep)lines.Add("");
+                lines[deviceY+i*deviceStep]=Spaces(deviceX)+(deviceIndex==i?Cursor:Panel)+Fit(DeviceLine(i),deviceWidth);
+            }
+        }
         string LinkBadge { get {
-            return linkPage?"F3 返回":linkItems.Length>0?"F3 待确认":linkPct>=0?"F3 "+linkPct+"%":
-                linkTitle.EndsWith("已连接")?"F3 已连接":linkActive?"F3 联机中":"F3 联机";
+            if(linkItems.Length>0)return "待确认";
+
+            if(remote&&!linked)return "课题组 · 离线";
+            return DeviceName+" ▾";
         } }
         public void SetLink(int revision,string title,string detail,string[] actions,string[] files,int percent,bool active=false) {
             lock(sync) {
@@ -325,15 +425,28 @@ namespace ComsolCli
             if(key==ConsoleKey.Enter && linkChoice<linkActions.Length)
                 Send(new UiCommand{Kind="Link",Mode=linkRevision,Groups=new[]{linkChoice}});
         }
+        int settingsSide,linkCount,linkStep;
+        void SettingsArea(){
+            settingsWidth=windowHint.Length==0?inner:Math.Min(inner,106);
+            settingsX=(inner-settingsWidth)/2;
+            settingsSide=windowHint.Length!=0 && inner>=72?21:0;
+        }
         void LinkPanel(List<string> lines,int h) {
-            lines.Add(Section(true,linkTitle," F3 ",inner));
-            lines.Add(Muted+Fit("  "+linkNote,inner));
+            SettingsArea();
+            lines.Add(Section(true,"设置   /   远程连接",linked?"在线  ":remembered?"已配对  ":"",inner));
             if(h>=17)lines.Add("");
-            int count=Math.Min(linkActions.Length,Math.Max(1,h-3-lines.Count));
-            linkTop=Math.Max(0,linkChoice-count+1);
+            settingY=lines.Count;
+            lines.Add(Accent+Fit("  "+linkTitle,inner));
+            lines.Add(Muted+Fit("  "+linkNote,inner));
+            if(h>=19)lines.Add("");
+            linkStep=h>=20 && linkActions.Length<=4?2:1;
+            linkCount=Math.Min(linkActions.Length,Math.Max(1,(h-3-lines.Count)/linkStep));
+            linkTop=Math.Max(0,linkChoice-linkCount+1);
             linkY=lines.Count;
-            for(int i=linkTop;i<linkTop+count;i++)
+            for(int i=linkTop;i<linkTop+linkCount;i++){
                 lines.Add((i==linkChoice?Cursor:Panel)+Fit((i==linkChoice?" "+pointer+" ":"   ")+linkActions[i],inner));
+                if(linkStep==2)lines.Add("");
+            }
             if(linkPct>=0){
                 int w=inner-9, filled=w*linkPct/100;
                 lines.Add(Accent+"  "+new String('━',filled)+Muted+new String('─',w-filled)+" "+linkPct+"%");
@@ -547,7 +660,7 @@ namespace ComsolCli
                 if (stayOnCreate) confirmation = "已提交 " + count + " 个作业    P 查看进度";
             }
         }
-        public bool Watching { get { lock (sync) return monitor; } }
+        public bool Watching { get { lock (sync) return !remote && monitor; } }
         public UiCommand Next(int ms) {
             UiCommand command;
             return commands.TryTake(out command, ms) ? command : null;
@@ -558,6 +671,11 @@ namespace ComsolCli
         }
         void Send(UiCommand cmd) {
             if (busy) return;
+            if(remote && cmd.Kind!="Switch" && cmd.Kind!="Link" && cmd.Kind!="Toggle" && cmd.Kind!="Install" && cmd.Kind!="Check"){
+                cmd.Remote=true;
+                if(!linked){notice="课题组电脑离线，已保留上次进度";return;}
+                if(cmd.Kind=="Kill"||cmd.Kind=="Archive"||cmd.Kind=="Restore"){notice="请在课题组电脑管理此项";return;}
+            }
             busy = true;
             notice = cmd.Kind == "Submit" ? "正在提交…" : "正在处理…";
             commands.Add(cmd);
@@ -592,6 +710,10 @@ namespace ComsolCli
                     if (!busy && !installing) commands.Add(new UiCommand { Kind = "Quit" });
                     return;
                 }
+                if(ctrl && key==ConsoleKey.D && !busy && !installing){
+                    deviceMenu=!deviceMenu;deviceIndex=remote?1:0;return;
+                }
+                if(deviceMenu){DeviceKey(key,shift);return;}
                 if (key==ConsoleKey.F3 && !busy && !installing) {
                     linkPage=!linkPage;
                     if(linkPage)commands.Add(new UiCommand{Kind="Link",Mode=-1});
@@ -599,6 +721,7 @@ namespace ComsolCli
                 }
                 if(linkPage) {
                     if(key==ConsoleKey.Escape)linkPage=false;
+                    else if(key==ConsoleKey.LeftArrow||key==ConsoleKey.F2){linkPage=false;settings=true;setting=SettingCount-1;}
                     else if(!busy)LinkKey(key,shift);
                     return;
                 }
@@ -611,6 +734,7 @@ namespace ComsolCli
                 int pg = key == ConsoleKey.PageUp ? -1 : key == ConsoleKey.PageDown ? 1 : 0;
                 if (settings) {
                     if (key == ConsoleKey.Tab) step = shift ? -1 : 1;
+                    if(key==ConsoleKey.RightArrow||key==ConsoleKey.LeftArrow){Key(ConsoleKey.F3,(char)0,false,false);return;}
                     if (step != 0) setting = Wrap(setting + step, SettingCount);
                     if (key == ConsoleKey.Enter || key == ConsoleKey.Spacebar) SettingAction();
                     return;
@@ -640,6 +764,12 @@ namespace ComsolCli
                     if (key == ConsoleKey.Home) job = 0;
                     if (key == ConsoleKey.End) job = jobs.Length - 1;
                     if (busy || installing) return;
+                    if(remote && key==ConsoleKey.O && jobs[job].Status=="done"){
+                        Send(new UiCommand{Kind="OpenResult",JobDir=jobs[job].Dir});return;
+                    }
+                    if(remote && key==ConsoleKey.D && !ctrl && jobs[job].Status=="done"){
+                        Send(new UiCommand{Kind="Download",JobDir=jobs[job].Dir});return;
+                    }
                     if (key == ConsoleKey.Delete && jobs[job].CanDismiss) {
                         undoDir = jobs[job].Dir;
                         dismissed.Add(undoDir);
@@ -826,7 +956,8 @@ namespace ComsolCli
         void Header(List<string> lines, int h) {
             int reserve = inner >= 84 ? 22 : inner >= 66 ? 17 : Product.Length;
             string right = inner - reserve - version.Length >= 26 ? version : "";
-            if(inner>=96)right=LinkBadge+"   "+right;
+            if(inner>=78)right=LinkBadge+"   "+right;
+            else if(remote)right=inner>=58?(linked?"课题组":"离线"):"";
             int room = inner - reserve - Width(right);
             navGap = room >= 31 ? 1 : 0;
             navWidth = Math.Min(18, (room - 2 * navGap - 2) / 3);
@@ -1095,8 +1226,7 @@ namespace ComsolCli
             }
         }
         void Settings(List<string> lines, int h) {
-            settingsWidth = windowHint.Length == 0 ? inner : Math.Min(82,inner);
-            settingsX = (inner-settingsWidth)/2;
+            SettingsArea();
             string status = "GitHub  " + repository + " ";
             lines.Add(Section(true, "设置", status, inner));
             if (h >= 15) lines.Add("");
@@ -1178,14 +1308,22 @@ namespace ComsolCli
                 else if (inArchive) ArchivePage(lines, h);
                 else EditPage(lines, h);
                 while (lines.Count < h - 2) lines.Add("");
-                bool padBottom = h >= 17 && pendingConfirmation == null && notice.Length == 0;
+                bool padBottom = h >= 17 && pendingConfirmation == null && notice.Length == 0 && (linkPct<0||linkPage);
                 if (pendingConfirmation != null) lines.Add((pendingConfirmation.Kind == "Kill" ? Red : Gold) + Fit(prompt, inner));
+                else if(linkPct>=0&&!linkPage){
+                    int barSize=Math.Max(6,inner/4),fill=barSize*linkPct/100;
+                    lines.Add(Accent+new String('━',fill)+Muted+new String('─',barSize-fill)+Base+Fit("  "+linkPct+"%   "+linkNote,inner-barSize));
+                }
                 else if (notice.Length != 0) lines.Add(Gold + Fit(" " + notice, inner));
                 else if (!padBottom) lines.Add("");
                 badgeY = lines.Count;
-                if (linkPage) lines.Add(Hints("Esc","返回","Enter","选择","Tab","移动","PgUp/Dn","清单"));
-                else if (settings) lines.Add(Hints("F3","联机","Esc","返回","Enter","选择","Tab","移动","Q","退出"));
+                if (deviceMenu) lines.Add(Hints("Enter","切换","W/S","移动","Esc","取消"));
+                else if (linkPage && linkItems.Length>0) lines.Add(Hints("Esc","返回","Enter","选择","Tab","移动","PgUp/Dn","清单"));
+                else if (linkPage) lines.Add(Hints("Esc","返回","Enter","选择","Tab","移动","Ctrl+D","设备"));
+                else if (settings) lines.Add(Hints("F3","远程连接","Esc","返回","Enter","选择","Tab","移动","Q","退出"));
                 else if (history) lines.Add(Hints("H","返回","W/S","移动","PgUp/Dn","翻页","Q","退出"));
+                else if (monitor && remote) lines.Add(Hints("D","下载结果","O","打开目录","W/S","移动","H","历史","Ctrl+D","设备","Q","退出"));
+                else if(remote&&!inArchive)lines.Add(Hints("Enter","远程提交","Tab","切区","Ctrl+D","设备","W/S","移动","空格","选择","F5","刷新"));
                 else if (monitor) lines.Add(ProgressHints());
                 else if (inArchive) lines.Add(Hints("Enter","恢复到工作区","空格","多选","A","全选","F5","刷新","W/S","移动","Esc","返回","Q","退出"));
                 else {
@@ -1195,6 +1333,7 @@ namespace ComsolCli
                     else lines.Add(Hints("Enter","提交","Ctrl+Enter",stay,"Tab","切区","空格","多选","W/S","移动","A","全选","F5","刷新","Q","退出"));
                 }
                 if (padBottom) lines.Add("");
+                if(deviceMenu)DevicePanel(lines,h);
                 for (int i = 0; i < lines.Count; i++) lines[i] = Spaces(inset) + lines[i];
                 return lines.ToArray();
             }
@@ -1279,18 +1418,33 @@ namespace ComsolCli
                 if (x < 0 || x >= inner) return;
                 bool wheel = (e.Control & 4) != 0;
                 if (!wheel && (e.Control != 0 || (e.Repeat & 1) == 0)) return;
+                if(deviceMenu){
+                    if(wheel)DeviceKey(e.Wheel>0?ConsoleKey.UpArrow:ConsoleKey.DownArrow,false);
+                    else if(x>=deviceX && y>=deviceY && y<deviceY+3*deviceStep){
+                        deviceIndex=(y-deviceY)/deviceStep;DeviceKey(ConsoleKey.Enter,false);
+                    }else {deviceMenu=false;dirty=true;}
+                    return;
+                }
+                if(!wheel && y>=navY && y<navY+navHeight &&
+                    (x<navX || x>=navX+3*navWidth+2*navGap)){
+                    Key(ConsoleKey.D,(char)0,false,true);return;
+                }
+                if(!wheel && (settings||linkPage) && windowHint!="" && x>=settingsX && x<settingsX+settingsSide){
+                    if(y>=settingY&&y<settingY+4){
+                        bool open=y>=settingY+2;
+                        if(open!=linkPage)Key(open?ConsoleKey.F3:ConsoleKey.LeftArrow,(char)0,false,false);
+                    }
+                    return;
+                }
                 if(linkPage) {
                     if(wheel)Key(e.Wheel>0?ConsoleKey.PageUp:ConsoleKey.PageDown,(char)0,false,false);
-                    else if(y>=linkY && y<linkY+Math.Min(linkActions.Length-linkTop,Math.Max(1,height-3-linkY))){
-                        linkChoice=linkTop+y-linkY;
+                    else if(y>=linkY && y<linkY+linkCount*linkStep && x>=settingsX+settingsSide && x<settingsX+settingsWidth){
+                        linkChoice=linkTop+(y-linkY)/linkStep;
                         Key(ConsoleKey.Enter,(char)0,false,false);
                     } else if(y<navY+navHeight || y==badgeY)Key(ConsoleKey.Escape,(char)0,false,false);
                     return;
                 }
-                if(!wheel && y>=navY && y<navY+navHeight &&
-                    (x<navX || (inner>=96 && x>=navX+3*navWidth+2*navGap))) {
-                    Key(ConsoleKey.F3,(char)0,false,false);return;
-                }
+
                 if (!wheel && y >= navY && y < navY + navHeight) {
                     int pos = x - navX, stride = navWidth + navGap;
                     if (pos >= 0 && pos / stride < PageKeys.Length && pos % stride < navWidth)
@@ -1398,13 +1552,14 @@ namespace ComsolCli
                 if (stop.WaitOne(0)) break;
                 UiJob[] visible;
                 Dictionary<int,WorkerCpu> prior;
-                lock (sync) { visible = monitor ? jobs : null; prior = workerCpu; }
+                lock (sync) { visible = monitor&&!remote ? jobs : null; prior = workerCpu; }
                 Dictionary<int,WorkerCpu> next = null;
                 if (visible != null) {
                     try { next = WorkerCpu.Read(visible,prior); }
                     catch (Exception) { } // Restricted desktops can deny process queries.
                 }
                 lock (sync) {
+                    if(remote){parked.SetSample(groups);continue;}
                     workerCpu = next ?? new Dictionary<int,WorkerCpu>();
                     SetSample(groups);
                 }
@@ -1430,6 +1585,7 @@ namespace ComsolCli
         }
         partial void CloseWindow();
         public void Dispose() {
+            if(parked!=null){parked.Dispose();parked=null;}
             stop.Set();
             CloseWindow();
             if (sampler != null) sampler.Join();
