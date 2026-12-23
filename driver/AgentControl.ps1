@@ -100,7 +100,18 @@ function Invoke-AgentCommand($call,$agent,$link,$state,$session,$ui,$controllers
     if ($tool -in 'get_jobs','download_results') {
         $rows=@(if ($remote){$frame.Jobs | Where-Object {!$_.MonitorOnly}}else{Get-WorkspaceRows $local})
         if ($tool -eq 'get_jobs') {
-            return @{jobs=@(foreach($j in $rows){@{id=$j.Dir;name=$j.Name;status=$j.Status;stage=$j.Stage;percent=$j.Pct}})}
+            if (!$remote) { $agent.WatchLocal=$true }
+            return @{jobs=@(foreach($j in $rows){
+                $item=@{id=$j.Dir;name=$j.Name;status=$j.Status;stage=$j.Stage;percent=$j.Pct
+                        elapsed_seconds=$null;stage_remaining_seconds=$null;eta_rough=$false;cpu_group=$null}
+                if ($null -ne $j.Elapsed -and $j.Elapsed -ge 0) {$item.elapsed_seconds=[math]::Floor($j.Elapsed)}
+                if ($null -ne $j.Group -and $j.Group -ge 0) {$item.cpu_group=$j.Group}
+                if ($j.Status -eq 'running' -and $null -ne $j.Eta -and $j.Eta -ge 0) {
+                    $item.stage_remaining_seconds=[math]::Ceiling($j.Eta)
+                    $item.eta_rough=[bool]$j.RoughEta
+                }
+                $item
+            })}
         }
         if (!$p.job -or !@($rows|Where-Object {$_.Dir -eq $p.job -and $_.Status -eq 'done'}).Count) {throw 'job'}
         if (!$remote) {
@@ -140,6 +151,26 @@ function Invoke-AgentCommand($call,$agent,$link,$state,$session,$ui,$controllers
     $agent.Waiting=$q
 }
 
+function Send-LocalJobSignal($agent,$link) {
+    if (!$agent.WatchLocal -or !$QueueFile -or !($link.AgentMask -band 1) -or
+        [datetime]::UtcNow -lt $agent.NextQueueCheck) {return}
+    $agent.NextQueueCheck=[datetime]::UtcNow.AddSeconds(2)
+    $stamp=[IO.File]::GetLastWriteTimeUtc($QueueFile)
+    if ($stamp -eq $agent.QueueStamp) {return}
+    $ended=@{}
+    $prefix=$JobsDir.TrimEnd('\')+'\'
+    foreach ($job in Get-Queue) {
+        if (!$job.jobDir -or $job.status -notin 'done','failed','killed' -or
+            ![IO.Path]::GetFullPath($job.jobDir).StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)){continue}
+        $ended[$job.jobDir]=$true
+        if (!$agent.LocalEnded -or !$agent.LocalEnded.ContainsKey($job.jobDir)){
+            [ComsolCli.AgentPipe]::Notify($PSScriptRoot,(Get-WorkspaceJobId $job.jobDir))
+        }
+    }
+    $agent.LocalEnded=$ended
+    $agent.QueueStamp=$stamp
+}
+
 function Send-AgentJobSignal($agent,$link,$frame) {
     if (!$link.Online -or !$link.Personal -or !$link.HasAgent -or $frame.Protocol -ne 28 -or
         $frame.Restricted -or !(1 -band $link.AgentMask -band $frame.AgentMask -band $frame.RemoteMask) -or
@@ -162,6 +193,7 @@ function Step-Agent($agent,$link,$state,$session,$ui,$controllers) {
         if ($agent.Pipe) {$agent.Pipe.Dispose();$agent.Pipe=$null}
         $agent.Files=@{};$agent.Waiting=$null;$agent.Identity=$link.Workspace
         $agent.Ended=@{};$agent.LastTick=$null
+        $agent.WatchLocal=$false;$agent.LocalEnded=@{};$agent.QueueStamp=$null
         if (!$link.HasAgent) {return}
     }
     if (!$agent.Pipe) {
@@ -170,6 +202,7 @@ function Step-Agent($agent,$link,$state,$session,$ui,$controllers) {
         $agent.Link=$link
     }
     Send-AgentJobSignal $agent $link $state.Frame
+    Send-LocalJobSignal $agent $link
     if ($agent.Waiting) {
         $q=$state.AgentDone
         if (![object]::ReferenceEquals($agent.Waiting,$q)) {return}

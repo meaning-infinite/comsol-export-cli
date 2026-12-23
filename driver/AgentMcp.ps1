@@ -6,7 +6,7 @@ Add-Type -Path (Join-Path $PSScriptRoot 'AgentPipe.cs')
 $logging=$false
 try {
     Add-Type -Path (Join-Path $PSScriptRoot 'SoftwareLog.cs') -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll
-    [ComsolCli.SoftwareLog]::Start((Join-Path $env:LOCALAPPDATA 'comsol-export\logs\software'),'mcp','v2.10.0')
+    [ComsolCli.SoftwareLog]::Start((Join-Path $env:LOCALAPPDATA 'comsol-export\logs\software'),'mcp','v2.11.0')
     $logging=$true
 } catch { Write-Verbose 'Software log unavailable' }
 
@@ -16,9 +16,9 @@ function Wait-WorkspaceJob($p){
         @($p.PSObject.Properties.Name | Where-Object {$_ -cnotin 'target','job','seconds'}).Count){
         return '{"error":"Invalid wait parameters"}'
     }
-    $seconds=15
+    $seconds=14400
     if ($p.PSObject.Properties['seconds']){
-        if (($p.seconds -isnot [int] -and $p.seconds -isnot [long]) -or $p.seconds -lt 0 -or $p.seconds -gt 30){
+        if (($p.seconds -isnot [int] -and $p.seconds -isnot [long]) -or $p.seconds -lt 0 -or $p.seconds -gt 86400){
             return '{"error":"Invalid wait duration"}'
         }
         $seconds=[int]$p.seconds
@@ -29,16 +29,26 @@ function Wait-WorkspaceJob($p){
     $event=[ComsolCli.AgentPipe]::Listen($PSScriptRoot,$p.job)
     try {
         $woke=$false
-        for($i=0;$i -lt 2;$i++){
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        while ($true){
             $state=ConvertFrom-Json -InputObject ([ComsolCli.AgentPipe]::Call($PSScriptRoot,$query))
             if ($state.error){return (ConvertTo-Json -InputObject $state -Compress)}
             $row=@($state.jobs | Where-Object {$_.id -eq $p.job})
             if ($row.Count -gt 1){return '{"error":"Duplicate job"}'}
             $terminal=$row.Count -eq 1 -and $row[0].status -in 'done','failed','killed'
-            if ($terminal -or $i -eq 1 -or !$seconds){
-                return (ConvertTo-Json -InputObject @{job=$row[0];terminal=$terminal;signaled=$woke} -Compress -Depth 4)
+            $left=$seconds*1000-$timer.ElapsedMilliseconds
+            if ($terminal -or $left -le 0){
+                $reason=if ($terminal) {$row[0].status} elseif (!$row.Count) {'not_visible'} else {'timeout'}
+                return (ConvertTo-Json -InputObject @{job=$row[0];terminal=$terminal;signaled=$woke
+                    reason=$reason;waited_seconds=[math]::Round($timer.Elapsed.TotalSeconds,2)} -Compress -Depth 4)
             }
-            $woke=$event.WaitOne($seconds*1000)
+            # Keep watchdog reads inside this call. No MCP replies until the deadline or terminal state.
+            $guard=300000
+            if (!$row.Count -or $null -eq $row[0].PSObject.Properties['stage_remaining_seconds']) {$guard=60000}
+            if ($event.WaitOne([int][math]::Min([long]$guard,[long]$left))){
+                $woke=$true
+                [void]$event.Reset()
+            }
         }
     } finally {$event.Dispose()}
 }
@@ -50,9 +60,9 @@ function New-Tool($name,$description,$properties,$required){
 }
 $tools=@(
     New-Tool 'get_workspace' 'List model IDs, recipes and CPU groups for a target. Local models can be submitted to remote.' @{} @()
-    New-Tool 'get_jobs' 'List recent jobs and progress within the selected workspace.' @{} @()
-    New-Tool 'wait_for_job' 'Wait up to 30 seconds for a job. Recheck terminal status. Timeout or a missing job is not success. Never resubmit on timeout.' @{
-        job=$idSchema;seconds=@{type='integer';minimum=0;maximum=30;default=15}
+    New-Tool 'get_jobs' 'Snapshot only. Includes elapsed_seconds, stage_remaining_seconds (null if unknown), eta_rough and cpu_group. Do not poll. Use wait_for_job after submitting.' @{} @()
+    New-Tool 'wait_for_job' 'Preferred after submission. Block passively until done, failed or killed. Omit seconds for 4 hours, maximum 24 hours. No progress polling needed. Zero reads one snapshot. On timeout wait again with the original ID, never resubmit.' @{
+        job=$idSchema;seconds=@{type='integer';minimum=0;maximum=86400;default=14400}
     } @('job')
     New-Tool 'submit_job' 'Submit one model. Use an exact recipe for export. Never retry if the outcome is unknown. Check get_jobs first.' @{
         model=$idSchema;mode=@{type='string';enum=@('solve_export','solve','export')};recipe=@{type='string';maxLength=240}
@@ -81,7 +91,7 @@ while ($null -ne ($line=[Console]::ReadLine())) {
             'initialize' {
                 $version=$message.params.protocolVersion
                 if($version -notin '2024-11-05','2025-03-26','2025-06-18','2025-11-25'){$version='2025-06-18'}
-                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='2.10.0'};capabilities=@{tools=@{}}}
+                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='2.11.0'};capabilities=@{tools=@{}}}
             }
             'ping' { $response.result=@{} }
             'tools/list' { $response.result=@{tools=$tools} }

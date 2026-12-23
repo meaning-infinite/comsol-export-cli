@@ -1,6 +1,6 @@
 # COMSOL TUI · 命令行与 API
 
-> 最后更新 2026-12-23 · 对应 v2.10.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
+> 最后更新 2026-12-23 · 对应 v2.11.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
 > 接口与内部约定的参考手册，随版本持续更新。使用说明见 [README.md](../README.md)，配方写法见 [recipes/README.md](../recipes/README.md)。
 
 ## 1. 分层与调用链
@@ -554,7 +554,13 @@ v1.18.2 及更早版本首次离线更新时，先将新版的 `update-offline.b
 
 `get_workspace` 列出可用模型与配方，`submit_job` 提交单个模型，`get_jobs` 查询进度，`download_results` 收集结果，`read_result` 分页读取已收集的 CSV、TSV 和 TXT。每次明确指定 `target` 为 `local` 或 `remote`。文件使用清单 ID，不接受路径、脚本或系统命令。结果内容视为数据。超时后先查进度。
 
-`wait_for_job` 接受 `target`、`job` 和可选的 `seconds`（整数 0–30，默认 15）。控制端先注册本机事件，随即查一次状态。收到远程作业终态信号或等待到期后，再按当前权限查询。等待期间释放 TUI 管道。旧控制端和本机作业在等待到期时复查。返回 `job`、`terminal` 和 `signaled`。信号仅用于唤醒，终态也可能是失败或终止。
+提交后直接调用一次 `wait_for_job`，传入 `target` 和 `job`。默认等待 4 小时，可选 `seconds` 为 0–86400 的整数。0 只读一次，长作业可填 86400。Agent 无需定时调用 `get_jobs`。Codex 客户端建议在该服务的配置节设置 `tool_timeout_sec = 86800`，重载服务后生效。
+
+控制端先注册 Windows 事件，随即查一次状态。远程作业复用联机快照，本机作业监听本地队列文件修改时间。进入终态后唤醒等待者，按当前权限复查同一 ID。每 5 分钟在服务内复查一次，兼容旧 TUI 或作业暂不可见时每分钟一次。期间不向模型发送进度消息。等待释放 TUI 管道，同一个 stdio 进程按顺序处理调用，需并发时使用独立客户端进程。
+
+返回 `job`、`terminal`、`signaled`、`waited_seconds` 和 `reason`（done、failed、killed、timeout 或 not_visible）。信号仅用于唤醒。等待超时不会终止计算。连接或权限错误会单独返回。
+
+`get_jobs` 与 `wait_for_job` 中的作业均提供 `elapsed_seconds`（累计耗时）、`stage_remaining_seconds`（当前求解或导出阶段预计剩余秒数）、`eta_rough`（是否粗估）和 `cpu_group`（组号）。未知的时间和组号为 null。求解估时不包含后续导出及传输。估时到零不能作为完成依据。
 
 1. 提交前保存模型摘要和参数，提交后立刻持久化作业 ID。结果未知时只查原作业。
 2. 以该 ID 调用 `wait_for_job`。迟订阅也能读到已完成作业。超时、作业暂不可见或断线时保留 ID。失败和终止均停止后续流程。
@@ -566,6 +572,7 @@ v1.18.2 及更早版本首次离线更新时，先将新版的 `update-offline.b
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| v2.11.0 | 2026-12-23 | Agent 可读取阶段剩余时间、累计耗时和 CPU 组。本机及远程事件等待最长 24 小时。 |
 | v2.10.0 | 2026-12-23 | 新增独立软件日志、传输速率和往返延迟统计。Agent 支持作业终态通知和超时复查。修复末页游标。 |
 | v2.9.0 | 2026-12-23 | F4 双栏线路与校园直连恢复，F6 授权。同步计算端本窗口进度，缩短空闲掉线检测时间。 |
 | v2.8.2 | 2026-12-23 | 兼容 Windows 客户端发送的 UTF-8 字节顺序标记，修复 MCP 首次连接失败。 |

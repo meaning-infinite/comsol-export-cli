@@ -5,7 +5,7 @@ $repo=Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'driver/CpuPlacement.ps1')
 . (Join-Path $repo 'driver/ConsoleUi.ps1')
 Import-CliRuntime
-$script:CliVersion='v2.10.0'
+$script:CliVersion='v2.11.0'
 $base=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_devices_'+[guid]::NewGuid().ToString('N'))
 $modelsHome=Join-Path $base 'models'
 $JobsDir=Join-Path $base 'output'
@@ -23,7 +23,7 @@ function Get-ModelFiles($folder) {
     }
 }
 function ConvertTo-TerminalRow($job) {
-    [ComsolCli.UiJob]@{Dir=$job.jobDir;Status=$job.status;Name=$job.name;Pct=100;When='01-01 12:30';Stage='完成'}
+    [ComsolCli.UiJob]@{Dir=$job.jobDir;Status=$job.status;Name=$job.name;Pct=100;When='01-01 12:30';Stage='完成';Elapsed=31.7;Eta=420.2;RoughEta=$true;Group=0}
 }
 function Open-QueueGuard { [IO.MemoryStream]::new() }
 function Submit-Terminal($request,$catalog,$terminalSession,$view) {
@@ -172,6 +172,20 @@ try {
     }
     . (Join-Path $agentDir 'AgentControl.ps1')
     Step-Agent $agent $pair $state $session $ui $controllers
+    $QueueFile=Join-Path $base 'fixture.queue'
+    [IO.File]::WriteAllText($QueueFile,'mock')
+    $agent.WatchLocal=$true
+    $items[0].status='running'
+    $localWake=[ComsolCli.AgentPipe]::Listen($agentDir,$jobId)
+    try {
+        Send-LocalJobSignal $agent $pair
+        Verify-Device (!$localWake.WaitOne(0)) 'no early local signal'
+        $items[0].status='done'
+        $agent.NextQueueCheck=[datetime]::MinValue
+        [IO.File]::SetLastWriteTimeUtc($QueueFile,[datetime]::UtcNow.AddSeconds(1))
+        Send-LocalJobSignal $agent $pair
+        Verify-Device ($localWake.WaitOne(100)) 'local queue terminal signal'
+    } finally {$localWake.Dispose()}
     $psi=[Diagnostics.ProcessStartInfo]::new()
     $psi.FileName=Join-Path $PSHOME 'powershell.exe'
     $psi.Arguments='-NoProfile -NonInteractive -File "'+(Join-Path $agentDir 'AgentMcp.ps1')+'"'
@@ -318,20 +332,35 @@ try {
     Verify-Device ($remoteJob -eq $submitted.job) 'remote progress'
     $pending=Invoke-FixtureRemote wait_for_job @{job=$remoteJob;seconds=0}
     Verify-Device (!$pending.terminal -and $pending.job.status -eq 'running') 'wait never infers completion'
-    Invoke-FixtureRemote wait_for_job @{job=$remoteJob;seconds=31} -ExpectDenied
+    Verify-Device ($pending.job.elapsed_seconds -eq 31 -and $pending.job.stage_remaining_seconds -eq 421 -and $pending.job.eta_rough -and $pending.job.cpu_group -eq 0) 'stage ETA and G0'
+    Invoke-FixtureRemote wait_for_job @{job=$remoteJob;seconds=86401} -ExpectDenied
+    $expired=Invoke-FixtureRemote wait_for_job @{job=$remoteJob;seconds=1}
+    Verify-Device (!$expired.terminal -and $expired.reason -eq 'timeout' -and $expired.waited_seconds -ge 1) 'bounded timeout'
     $oldTicket=$agent.Ticket
     $rpc.Id++
-    $msg=@{jsonrpc='2.0';id=$rpc.Id;method='tools/call';params=@{name='wait_for_job';arguments=@{target='remote';job=$remoteJob;seconds=10}}}
+    $msg=@{jsonrpc='2.0';id=$rpc.Id;method='tools/call';params=@{name='wait_for_job';arguments=@{target='remote';job=$remoteJob;seconds=86400}}}
     $writer.WriteLine((ConvertTo-Json -InputObject $msg -Compress -Depth 7))
     $wake=$remoteProc.StandardOutput.ReadLineAsync()
     Pump-Remote {$agent.Ticket -ne $oldTicket}
+    if ($env:COMSOL_TEST_LONG_WAIT -eq '1') {
+        $startTicket=$agent.Ticket
+        $hold=[Diagnostics.Stopwatch]::StartNew()
+        while($hold.Elapsed.TotalSeconds -lt 36){
+            Step-WorkspaceServer $worker $serverState $workerSession $ui $controllers
+            Step-WorkspaceClient $client $peerState $ui $null
+            Step-Agent $agent $client $peerState $session $ui $controllers
+            Start-Sleep -Milliseconds 100
+        }
+        Verify-Device (!$wake.IsCompleted -and $startTicket -eq $agent.Ticket) '36 seconds with no intermediate query or response'
+    }
     $items[0].status='done'
     $serverState.Next=[datetime]::MinValue
     Pump-Remote {$wake.IsCompleted}
     $response=ConvertFrom-Json -InputObject $wake.Result
     $notice=ConvertFrom-Json -InputObject $response.result.content[0].text
     Verify-Device ($notice.signaled -and $notice.terminal -and $notice.job.id -eq $remoteJob) 'native job event and authorized reread'
-    $late=Invoke-FixtureRemote wait_for_job @{job=$remoteJob;seconds=10}
+    $late=Invoke-FixtureRemote wait_for_job @{job=$remoteJob}
+    Verify-Device ($null -eq $late.job.stage_remaining_seconds) 'completed stage has no estimated time'
     Verify-Device ($late.terminal -and !$late.signaled -and $late.job.status -eq 'done') 'late subscription'
     $receipt=Invoke-FixtureRemote download_results @{job=$remoteJob}
     Verify-Device ($receipt.collected -and $receipt.job -eq $remoteJob) 'remote collection receipt'
