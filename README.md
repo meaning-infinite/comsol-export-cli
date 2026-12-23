@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.12.0" src="https://img.shields.io/badge/version-v2.12.0-70DCC5?style=flat-square"></a>
+  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.13.0" src="https://img.shields.io/badge/version-v2.13.0-70DCC5?style=flat-square"></a>
   <img alt="Windows PowerShell 5.1" src="https://img.shields.io/badge/Windows-PowerShell%205.1-87B7FA?style=flat-square">
   <img alt="COMSOL 6.1–6.4" src="https://img.shields.io/badge/COMSOL-6.1%E2%80%936.4-F2BE70?style=flat-square">
 </p>
@@ -40,7 +40,7 @@
 - **控制端**按 `Ctrl+D` 选择「远程计算」，按 `Enter` 提交。导出后自动取回，进度页按 `D` 可单独下载。
 - 两端按 `F4` 选线路。**校园直连**先在控制端恢复，再在计算端恢复。**飞连 / VPN** 先在计算端选接收网卡、复制线路，再由控制端粘贴。两端需有可互访的网络。
 - `F6` 管理权限。计算端可关闭本窗口进度共享，其他窗口的作业保持隔离。
-- 联机后按 `F2` 可手动发送或接收单个文件。仅人工可用，Agent 不可操作；单文件上限 64 MiB，重名自动加序号，不覆盖已有文件。
+- 联机后按 `F2` 可手动发送或接收单个文件。仅人工可用，Agent 不可操作；流式传输，不设单文件大小上限，两端显示进度条；重名自动加序号，不覆盖已有文件。
 - [Agent 接入与权限](docs/API.md#agent)默认关闭。
 
 ## 常用操作

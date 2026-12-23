@@ -84,7 +84,7 @@ function Publish-Workspace($link,$state,$ui) {
     $models=@(Get-WorkspaceFolders (Join-Path $state.Root 'models') | Where-Object { $link.ModelAllowed($_.Id) } | Sort-Object Id -Descending | Select-Object -First 512 -Property Id,Name)
     $recipes=@(Get-Recipes -NamesOnly | ForEach-Object { [string]$_.Name })
     $rows=@(Get-WorkspaceRows $state $link $ui)
-    $view=@{Protocol=29; AllowUpload=$link.Allows(2,$false); AgentMask=$link.AgentMask; RemoteMask=$link.RemoteMask; Groups=$groups; Models=$models; Recipes=$recipes; Jobs=$rows; Tick=[datetime]::UtcNow.Ticks}
+    $view=@{Protocol=28; FileTransfer=2; AllowUpload=$link.Allows(2,$false); AgentMask=$link.AgentMask; RemoteMask=$link.RemoteMask; Groups=$groups; Models=$models; Recipes=$recipes; Jobs=$rows; Tick=[datetime]::UtcNow.Ticks}
     $link.Publish((ConvertTo-Json -InputObject $view -Compress -Depth 5))
 }
 
@@ -123,8 +123,9 @@ function Invoke-WorkspaceRequest($q,$state,$ui,$controllers,$localModel=$null) {
         $inbox=Join-Path $state.Root 'inbox'
         [void][IO.Directory]::CreateDirectory($inbox)
         if (![ComsolCli.TerminalLink]::Inside($state.Root,$inbox)) { throw 'directory' }
-        $saved=[ComsolCli.TerminalLink]::SaveIncomingFile($inbox,$q.FileName,$q.FileData)
-        $q.FileData=$null
+        if ([string]::IsNullOrEmpty($q.SavedFile)) { throw 'missing saved file' }
+        $saved=[IO.Path]::GetFullPath($q.SavedFile)
+        if (![IO.File]::Exists($saved) -or ![ComsolCli.TerminalLink]::Inside($inbox,$saved)) { throw 'file outside workspace inbox' }
         $q.Result='已保存到计算端：'+$saved
         return
     }
@@ -132,9 +133,9 @@ function Invoke-WorkspaceRequest($q,$state,$ui,$controllers,$localModel=$null) {
         $path=Show-WorkspaceOpenFile '选择要发送给控制端的文件'
         if (!$path) { $q.Result='计算端已取消选择文件'; throw 'cancelled' }
         $item=Get-Item -LiteralPath $path
-        if ($item.Length -gt [ComsolCli.TerminalLink]::MaxFileBytes) { $q.Result='文件超过 64 MiB 上限'; throw 'too large' }
+        if ($item.PSIsContainer) { $q.Result='请选择文件，而不是目录'; throw 'not a file' }
         $q.FileName=$item.Name
-        $q.FileData=[IO.File]::ReadAllBytes($item.FullName)
+        $q.LocalFile=$item.FullName
         return
     }
     if ($q.Action -eq 3) {
@@ -308,7 +309,6 @@ function Invoke-WorkspaceClient($link,$state,$cmd,$ui,$catalog) {
             $file=Show-WorkspaceOpenFile '选择要发送到计算端的文件'
             if (!$file) { $ui.Notify('已取消发送文件');return }
             $item=Get-Item -LiteralPath $file
-            if ($item.Length -gt [ComsolCli.TerminalLink]::MaxFileBytes) { $ui.Notify('单次只能发送不超过 64 MiB 的文件');return }
             $q=[ComsolCli.WorkspaceRequest]::new()
             $q.Action=4;$q.LocalFile=$item.FullName
         }

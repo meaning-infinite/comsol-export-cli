@@ -235,8 +235,7 @@ namespace ComsolCli {
     // No commands, scripts, credentials or local paths are interpreted from a peer.
     public sealed class WorkspaceRequest {
         public int Action,Mode,Group;
-        public string Model,Job,LocalFile,LocalFolder,FileName;
-        public byte[] FileData;
+        public string Model,Job,LocalFile,LocalFolder,FileName,SavedFile;
         public string[] Recipes;
         public volatile bool Completed;
         public bool Accepted,Agent;
@@ -279,37 +278,91 @@ namespace ComsolCli {
             if(name[name.Length-1]==' '||name[name.Length-1]=='.')return false;
             return String.Equals(Path.GetFileName(name),name,StringComparison.Ordinal);
         }
-        static void PutFile(BinaryWriter w,string name,byte[] data){
-            if(!ValidFileName(name)||data==null||data.Length>MaxBytes)throw new InvalidDataException();
-            PutText(w,name);w.Write(data.Length);w.Write(data);
-        }
-        static byte[] GetFile(BinaryReader r,out string name){
-            name=GetText(r,960);
-            if(!ValidFileName(name))throw new InvalidDataException();
-            int size=r.ReadInt32();
-            if(size<0||size>MaxBytes)throw new InvalidDataException();
-            return ReadBytes(r,size);
-        }
-        // Temporary manual transfers are single files. Never overwrite an existing file.
-        public static string SaveIncomingFile(string folder,string name,byte[] data){
+        // Temporary manual transfers stream single files. Never overwrite an existing file.
+        static FileStream CreateIncomingFile(string folder,string name,out string path){
+            path=null;
             if(!ValidFileName(name))throw new InvalidDataException("Invalid incoming filename");
-            if(data==null||data.Length>MaxBytes)throw new InvalidDataException("Invalid incoming file size");
             string root=Path.GetFullPath(folder);
             Directory.CreateDirectory(root);
             Batch.Local(root);
             string stem=Path.GetFileNameWithoutExtension(name),extension=Path.GetExtension(name);
             for(int i=1;i<10000;i++){
                 string candidate=i==1?name:stem+" ("+i+")"+extension;
-                string path=Path.Combine(root,candidate);
+                string full=Path.Combine(root,candidate);
                 try{
-                    using(var stream=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))
-                        stream.Write(data,0,data.Length);
-                    return path;
+                    var stream=new FileStream(full,FileMode.CreateNew,FileAccess.Write,FileShare.None,262144,FileOptions.SequentialScan);
+                    path=full;
+                    return stream;
                 }catch(IOException){
-                    if(!File.Exists(path))throw;
+                    if(!File.Exists(full))throw;
                 }
             }
             throw new IOException("too many files with the same name");
+        }
+        static string SizeLabel(long bytes){
+            if(bytes>=1073741824L)return (bytes/1073741824.0).ToString("F2")+" GB";
+            if(bytes>=1048576L)return (bytes/1048576.0).ToString("F2")+" MB";
+            if(bytes>=1024L)return (bytes/1024.0).ToString("F1")+" KB";
+            return bytes+" B";
+        }
+        void BeginFileProgress(bool tx,string name,long total){
+            Display("busy",Role+(tx?"  /  正在发送文件":"  /  正在接收文件"),name+"  ·  "+SizeLabel(total),"断开连接");
+            lock(gate){
+                if(stopped)return;
+                percent=total==0?100:0;
+                note=(tx?"发送  ":"接收  ")+name+"  ·  0 B / "+SizeLabel(total);
+                revision++;
+            }
+        }
+        void UpdateFileProgress(bool tx,string name,long pos,long total,System.Diagnostics.Stopwatch watch,int pct){
+            double seconds=Math.Max(.001,watch.Elapsed.TotalSeconds);
+            double speed=pos/seconds;
+            long remain=total>pos&&speed>0?(long)Math.Ceiling((total-pos)/speed):0;
+            lock(gate){
+                if(stopped)return;
+                percent=pct;revision++;
+                note=String.Format("{0}  {1}  ·  {2} / {3}  ·  {4}/s  ·  剩余 {5} s",
+                    tx?"发送":"接收",name,SizeLabel(pos),SizeLabel(total),SizeLabel((long)speed),remain);
+            }
+        }
+        bool Pump(Stream input,Stream output,long length,bool tx,string name,bool report,out Exception failure){
+            if(length<0)throw new InvalidDataException();
+            failure=null;
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            byte[] buffer=new byte[262144];
+            long pos=0;int lastPercent=report?(length==0?100:0):-1;long lastTick=0;
+            bool writable=output!=null;
+            while(pos<length){
+                int want=(int)Math.Min((long)buffer.Length,length-pos);
+                int n=input.Read(buffer,0,want);
+                if(n<=0)throw new EndOfStreamException();
+                if(writable){
+                    try{output.Write(buffer,0,n);}
+                    catch(Exception ex){
+                        if(tx||!(ex is IOException||ex is UnauthorizedAccessException))throw;
+                        failure=ex;writable=false;
+                        try{output.Dispose();}catch{}
+                    }
+                }
+                pos+=n;
+                if(report){
+                    int pct=(int)Math.Min(99.0,pos*100.0/length);
+                    long now=watch.ElapsedMilliseconds;
+                    if(pct!=lastPercent||now-lastTick>=200){
+                        UpdateFileProgress(tx,name,pos,length,watch,pct);
+                        lastPercent=pct;lastTick=now;
+                    }
+                }
+            }
+            if(!tx&&writable){
+                try{output.Flush();}
+                catch(Exception ex){
+                    if(!(ex is IOException||ex is UnauthorizedAccessException))throw;
+                    if(failure==null)failure=ex;
+                }
+            }
+            if(report)UpdateFileProgress(tx,name,length,length,watch,100);
+            return failure==null;
         }
         void SendFiles(BinaryWriter w,Batch b){
             w.Write(b.Names.Count);
@@ -334,8 +387,8 @@ namespace ComsolCli {
         void ClientExchange(BinaryReader r,BinaryWriter w){
             WorkspaceRequest q;lock(gate)q=request;
             Batch data=null;
-            byte[] file=null;
-            string fileName=null;
+            FileStream outgoingFile=null;
+            string fileName=null;long fileLength=0;
             if(q!=null&&q.Action==2){
                 try{data=Batch.Load(q.LocalFile,true);}
                 catch(Exception ex){LogLink("transfer.prepare","failed",ex);q.Result="无法读取本机模型，单次上限 64 MiB";Complete(q);q=null;}
@@ -343,47 +396,90 @@ namespace ComsolCli {
             if(q!=null&&q.Action==4){
                 try{
                     var info=new FileInfo(q.LocalFile);
-                    if(!info.Exists||info.Length>MaxBytes)throw new InvalidDataException();
+                    if(!info.Exists)throw new FileNotFoundException();
                     fileName=info.Name;
                     if(!ValidFileName(fileName))throw new InvalidDataException();
-                    file=File.ReadAllBytes(q.LocalFile);
-                    if(file.Length>MaxBytes)throw new InvalidDataException();
-                }catch(Exception ex){LogLink("transfer.prepare","failed",ex);q.Result="无法读取本机文件，单次上限 64 MiB";Complete(q);q=null;}
+                    outgoingFile=new FileStream(q.LocalFile,FileMode.Open,FileAccess.Read,FileShare.Read,262144,FileOptions.SequentialScan);
+                    fileLength=outgoingFile.Length;
+                }catch(Exception ex){
+                    if(outgoingFile!=null){outgoingFile.Dispose();outgoingFile=null;}
+                    LogLink("transfer.prepare","failed",ex);
+                    q.Result="无法读取本机文件，请检查文件是否存在及访问权限。";
+                    Complete(q);q=null;
+                }
             }
             var clock=System.Diagnostics.Stopwatch.StartNew();
-            w.Write((byte)(q==null?0:q.Action+(q.Agent?8:0)));
-            if(q!=null){
-                if(q.Action==3)PutText(w,q.Job);
-                else if(q.Action==4)PutFile(w,fileName,file);
-                else if(q.Action!=5) {
-                    w.Write(q.Mode);w.Write(q.Group);w.Write(q.Recipes.Length);
-                    foreach(string name in q.Recipes)PutText(w,name);
-                    if(q.Action==2)SendFiles(w,data);else PutText(w,q.Model);
+            try{
+                int wire=q==null?0:q.Action==4?6:q.Action==5?7:q.Action;
+                w.Write((byte)(wire+(q!=null&&q.Agent?8:0)));
+                if(q!=null){
+                    if(q.Action==3)PutText(w,q.Job);
+                    else if(q.Action==4){PutText(w,fileName);w.Write(fileLength);}
+                    else if(q.Action!=5) {
+                        w.Write(q.Mode);w.Write(q.Group);w.Write(q.Recipes.Length);
+                        foreach(string name in q.Recipes)PutText(w,name);
+                        if(q.Action==2)SendFiles(w,data);else PutText(w,q.Model);
+                    }
+                    if(q.Action==4){
+                        BeginFileProgress(true,fileName,fileLength);
+                        Exception sendFailure;
+                        Pump(outgoingFile,w.BaseStream,fileLength,true,fileName,true,out sendFailure);
+                        outgoingFile.Dispose();outgoingFile=null;
+                    }
+                    q.Accepted=r.ReadBoolean();
+                    if(q.Accepted&&q.Action==3){
+                        Batch b=ReadFiles(r,false);
+                        try{
+                            Directory.CreateDirectory(q.LocalFolder);
+                            string dir=SaveBatch(b,q.LocalFolder,false);
+                            q.LocalFolder=Path.Combine(q.LocalFolder,dir);
+                            q.Result="已保存  "+dir+(b.Skipped==0?"":"  ·  跳过 "+b.Skipped+" 项");
+                        }catch(Exception){q.Accepted=false;q.Result="无法保存结果，检查接收目录";}
+                    }else if(q.Accepted&&q.Action==5){
+                        string receivedName=GetText(r,960);
+                        if(!ValidFileName(receivedName))throw new InvalidDataException();
+                        long receivedLength=r.ReadInt64();
+                        if(receivedLength<0)throw new InvalidDataException();
+                        FileStream target=null;string receivedPath=null;Exception setupError=null;
+                        try{
+                            Directory.CreateDirectory(q.LocalFolder);
+                            target=CreateIncomingFile(q.LocalFolder,receivedName,out receivedPath);
+                        }catch(Exception ex){setupError=ex;}
+                        bool saved=false;Exception receiveFailure=null;
+                        try{
+                            if(target==null){
+                                Exception ignored;
+                                Pump(r.BaseStream,null,receivedLength,false,receivedName,true,out ignored);
+                            }else{
+                                BeginFileProgress(false,receivedName,receivedLength);
+                                Pump(r.BaseStream,target,receivedLength,false,receivedName,true,out receiveFailure);
+                                try{target.Dispose();}catch(Exception ex){if(receiveFailure==null)receiveFailure=ex;}
+                                target=null;
+                                saved=receiveFailure==null;
+                            }
+                        }catch(Exception){
+                            if(target!=null){try{target.Dispose();}catch{}}
+                            if(receivedPath!=null){try{File.Delete(receivedPath);}catch{}}
+                            throw;
+                        }
+                        if(setupError==null&&saved&&receivedPath!=null){
+                            q.LocalFolder=receivedPath;q.Result="已保存到本机："+receivedPath;
+                        }else{
+                            if(receivedPath!=null){try{File.Delete(receivedPath);}catch{}}
+                            Exception saveFailure=setupError!=null?setupError:receiveFailure;
+                            LogLink("transfer.save","failed",saveFailure);
+                            q.Accepted=false;q.Result="无法保存文件，请检查接收目录及可用空间";
+                        }
+                    }else if(q.Action==4||q.Action==5){
+                        q.Result=GetText(r,4096);
+                        if(q.Result.Length==0)q.Result=q.Accepted?(q.Action==4?"已发送到计算端":"未收到文件"):"文件未传输";
+                    }else if(q.Accepted){q.Job=GetText(r,128);q.Result="已提交至远程计算端";}
+                    else q.Result=q.Action==3?"结果未就绪或超出单次传输范围":"未提交，请检查模型、配方与 CPU 组";
+                    LogRequest(q,clock.Elapsed.TotalMilliseconds);
+                    Complete(q);
                 }
-                q.Accepted=r.ReadBoolean();
-                if(q.Accepted&&q.Action==3){
-                    Batch b=ReadFiles(r,false);
-                    try{
-                        Directory.CreateDirectory(q.LocalFolder);
-                        string dir=SaveBatch(b,q.LocalFolder,false);
-                        q.LocalFolder=Path.Combine(q.LocalFolder,dir);
-                        q.Result="已保存  "+dir+(b.Skipped==0?"":"  ·  跳过 "+b.Skipped+" 项");
-                    }catch(Exception){q.Accepted=false;q.Result="无法保存结果，检查接收目录";}
-                }else if(q.Accepted&&q.Action==5){
-                    string receivedName;
-                    byte[] received=GetFile(r,out receivedName);
-                    try{
-                        Directory.CreateDirectory(q.LocalFolder);
-                        string path=SaveIncomingFile(q.LocalFolder,receivedName,received);
-                        q.LocalFolder=path;q.Result="已保存到本机："+path;
-                    }catch(Exception ex){LogLink("transfer.save","failed",ex);q.Accepted=false;q.Result="无法保存文件，检查接收目录";}
-                }else if(q.Action==4||q.Action==5){
-                    q.Result=GetText(r,4096);
-                    if(q.Result.Length==0)q.Result=q.Accepted?(q.Action==4?"已发送到计算端":"未收到文件"):"文件未传输";
-                }else if(q.Accepted){q.Job=GetText(r,128);q.Result="已提交至远程计算端";}
-                else q.Result=q.Action==3?"结果未就绪或超出单次传输范围":"未提交，请检查模型、配方与 CPU 组";
-                LogRequest(q,clock.Elapsed.TotalMilliseconds);
-                Complete(q);
+            }finally{
+                if(outgoingFile!=null){try{outgoingFile.Dispose();}catch{}}
             }
             // Only the normal idle poll is short. An accepted submission can take longer.
             if(q==null)r.BaseStream.ReadTimeout=IdleTimeout;
@@ -399,16 +495,57 @@ namespace ComsolCli {
         }
         void ServerExchange(BinaryReader r,BinaryWriter w){
             r.BaseStream.ReadTimeout=IdleTimeout;
-            int op=r.ReadByte();
+            int wire=r.ReadByte();
             r.BaseStream.ReadTimeout=TransferTimeout;
-            bool agent=(op&8)!=0;if(agent)op-=8;
-            if(op>5)throw new InvalidDataException();
-            if(op!=0){
+            bool agent=(wire&8)!=0;if(agent)wire-=8;
+            if(wire<0||wire>7||wire==4||wire==5)throw new InvalidDataException();
+            int op=wire==6?4:wire==7?5:wire;
+            if(wire!=0){
                 var clock=System.Diagnostics.Stopwatch.StartNew();
                 var q=new WorkspaceRequest{Action=op,Agent=agent};
+                FileStream target=null;string incomingPath=null;Exception receiveFailure=null;
                 if(op==3)q.Job=GetText(r,128);
-                else if(op==4)q.FileData=GetFile(r,out q.FileName);
-                else if(op!=5){
+                else if(wire==6){
+                    q.FileName=GetText(r,960);
+                    if(!ValidFileName(q.FileName))throw new InvalidDataException();
+                    long size=r.ReadInt64();
+                    if(size<0)throw new InvalidDataException();
+                    bool allowed=Allows(4,agent);
+                    Exception setupError=null;
+                    if(allowed){
+                        try{target=CreateIncomingFile(Path.Combine(PairRoot,"inbox"),q.FileName,out incomingPath);}
+                        catch(Exception ex){setupError=ex;}
+                    }
+                    bool saved=false;
+                    try{
+                        if(!allowed){
+                            Exception ignored;
+                            Pump(r.BaseStream,null,size,false,q.FileName,false,out ignored);
+                        }else if(target==null){
+                            Exception ignored;
+                            Pump(r.BaseStream,null,size,false,q.FileName,true,out ignored);
+                        }else{
+                            BeginFileProgress(false,q.FileName,size);
+                            Pump(r.BaseStream,target,size,false,q.FileName,true,out receiveFailure);
+                            try{target.Dispose();}catch(Exception ex){if(receiveFailure==null)receiveFailure=ex;}
+                            target=null;
+                            saved=receiveFailure==null&&setupError==null;
+                        }
+                    }catch(Exception){
+                        if(target!=null){try{target.Dispose();}catch{}}
+                        if(incomingPath!=null){try{File.Delete(incomingPath);}catch{}}
+                        throw;
+                    }
+                    if(!allowed){
+                        q.Accepted=false;q.Completed=true;
+                        q.Result=agent?"Agent 不可使用文件传输":"计算端当前未授权此文件操作";
+                    }else if(!saved){
+                        if(incomingPath!=null){try{File.Delete(incomingPath);}catch{}}
+                        LogLink("transfer.save","failed",setupError!=null?setupError:receiveFailure);
+                        q.Accepted=false;q.Completed=true;
+                        q.Result="计算端保存文件失败，请检查目录及可用空间";
+                    }else{q.Accepted=true;q.SavedFile=incomingPath;}
+                }else if(wire!=7){
                     q.Mode=r.ReadInt32();q.Group=r.ReadInt32();
                     int count=r.ReadInt32();
                     if(q.Mode<0||q.Mode>2||q.Group< -1||q.Group>65535||count<0||count>32||
@@ -428,7 +565,11 @@ namespace ComsolCli {
                 if(op>=4){
                     if(!Allows(op,agent)){
                         q.Accepted=false;q.Completed=true;
-                        q.Result=agent?"Agent 不可使用文件传输":"计算端当前未授权此文件操作";
+                        if(String.IsNullOrEmpty(q.Result))
+                            q.Result=agent?"Agent 不可使用文件传输":"计算端当前未授权此文件操作";
+                    }else if(wire==6){
+                        if(q.Accepted)lock(gate)incoming=q;
+                        else q.Completed=true;
                     }else lock(gate)incoming=q;
                 }else if(!Allows(op,agent)||op==1&&!ModelAllowed(q.Model))q.Completed=true;
                 else lock(gate)incoming=q;
@@ -441,27 +582,62 @@ namespace ComsolCli {
                 LogLink("workspace.dispatch",q.Accepted?"ok":"rejected",null,
                     "job_id",q.Job,"duration_ms",dispatch.ElapsedMilliseconds);
                 Batch result=null;
-                if(!Allows(op,agent))q.Accepted=false;
+                if(!Allows(op,agent)){
+                    q.Accepted=false;
+                    if(wire==6&&!String.IsNullOrEmpty(q.SavedFile)){
+                        try{File.Delete(q.SavedFile);}catch{}
+                        q.SavedFile=null;
+                    }
+                }
                 if(op==3&&q.Accepted){
                     try{result=Batch.Load(PermittedResult(q.LocalFolder),false);}catch(Exception ex){LogLink("transfer.prepare","failed",ex);q.Accepted=false;}
                 }
-                if(op==4&&q.Accepted&&String.IsNullOrEmpty(q.Result))q.Result="已保存到计算端。";
-                if(op==4&&!q.Accepted&&String.IsNullOrEmpty(q.Result))q.Result="计算端未接收文件";
-                if(op==5&&q.Accepted&&(q.FileData==null||!ValidFileName(q.FileName))){q.Accepted=false;q.Result="计算端未返回有效文件";}
-                if(op==5&&!q.Accepted&&String.IsNullOrEmpty(q.Result))q.Result="计算端未发送文件";
-                w.Write(q.Accepted);
-                if(op==3){
-                    if(result!=null)SendFiles(w,result);
-                    else if(q.Accepted)PutText(w,q.Job);
-                }else if(op==4)PutText(w,q.Result);
-                else if(op==5){
-                    if(q.Accepted)PutFile(w,q.FileName,q.FileData);
-                    else PutText(w,q.Result);
-                }else if(q.Accepted)PutText(w,q.Job);
-                LogRequest(q,clock.Elapsed.TotalMilliseconds);
-                lock(gate){
-                    if(stage=="busy"||stage=="ready")
-                        Ready(q.Accepted?(op==3?"已回传结果":op==4?"已接收文件":op==5?"已发送文件":"已接收作业"):"请求未完成");
+                if(wire==6){
+                    if(q.Accepted&&String.IsNullOrEmpty(q.Result))q.Result="已保存到计算端。";
+                    if(!q.Accepted&&String.IsNullOrEmpty(q.Result))q.Result="计算端未接收文件";
+                }
+                FileStream outgoing=null;
+                if(wire==7){
+                    if(q.Accepted){
+                        if(String.IsNullOrEmpty(q.LocalFile)||!ValidFileName(q.FileName)){
+                            q.Accepted=false;q.Result="计算端未返回有效文件";
+                        }else{
+                            try{
+                                var info=new FileInfo(q.LocalFile);
+                                if(!info.Exists)throw new FileNotFoundException();
+                                outgoing=new FileStream(q.LocalFile,FileMode.Open,FileAccess.Read,FileShare.Read,262144,FileOptions.SequentialScan);
+                            }catch(Exception ex){
+                                if(outgoing!=null){outgoing.Dispose();outgoing=null;}
+                                LogLink("transfer.prepare","failed",ex);
+                                q.Accepted=false;
+                                q.Result="计算端无法读取所选文件，请检查文件是否存在及访问权限。";
+                            }
+                        }
+                    }else if(String.IsNullOrEmpty(q.Result))q.Result="计算端未发送文件";
+                }
+                try{
+                    w.Write(q.Accepted);
+                    if(op==3){
+                        if(result!=null)SendFiles(w,result);
+                        else if(q.Accepted)PutText(w,q.Job);
+                    }else if(wire==6)PutText(w,q.Result);
+                    else if(wire==7){
+                        if(q.Accepted){
+                            PutText(w,q.FileName);w.Write(outgoing.Length);
+                            BeginFileProgress(true,q.FileName,outgoing.Length);
+                            Exception sendFailure;
+                            Pump(outgoing,w.BaseStream,outgoing.Length,true,q.FileName,true,out sendFailure);
+                            outgoing.Dispose();outgoing=null;
+                            q.Result="已发送到控制端。";
+                        }else PutText(w,q.Result);
+                    }else if(q.Accepted)PutText(w,q.Job);
+                    LogRequest(q,clock.Elapsed.TotalMilliseconds);
+                    lock(gate){
+                        if(stage=="busy"||stage=="ready")
+                            Ready(q.Accepted?(op==3?"已回传结果":wire==6?"已接收文件":wire==7?"已发送文件":"已接收作业"):"请求未完成");
+                    }
+                }finally{
+                    if(outgoing!=null){try{outgoing.Dispose();}catch{}}
                 }
             }
             string frame;

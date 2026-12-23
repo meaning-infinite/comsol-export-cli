@@ -405,7 +405,7 @@ function Start-Terminal {
             }
             $showTransfer=$false
             if ($link -and $link.Personal -and $ui.Remote -and $link.Online -and $workspace.Frame -and
-                $workspace.Frame.Protocol -ge 29 -and !$workspace.Frame.Restricted) { $showTransfer=$true }
+                $workspace.Frame.FileTransfer -ge 2 -and !$workspace.Frame.Restricted) { $showTransfer=$true }
             $ui.SetFileTransfer($showTransfer)
             try { Step-TerminalUpdate $updates $ui }
             catch { $ui.Notify($_.Exception.Message) }
