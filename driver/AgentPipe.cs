@@ -23,6 +23,26 @@ namespace ComsolCli {
                 return "comsol-tui-"+BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(key)),0,16).Replace("-","");
             }
         }
+        // A wake-up carries no job data or authority. The caller rechecks the live
+        // workspace through the normal permission-checked pipe after waking.
+        static string SignalName(string path,string job){
+            return @"Local\"+Name(path)+"-"+job.ToUpperInvariant();
+        }
+        public static EventWaitHandle Listen(string path,string job){
+            var acl=new EventWaitHandleSecurity();
+            acl.SetAccessRuleProtection(true,false);
+            acl.AddAccessRule(new EventWaitHandleAccessRule(WindowsIdentity.GetCurrent().User,
+                EventWaitHandleRights.FullControl,AccessControlType.Allow));
+            bool created;
+            return new EventWaitHandle(false,EventResetMode.ManualReset,SignalName(path,job),out created,acl);
+        }
+        public static void Notify(string path,string job){
+            try{
+                EventWaitHandle signal;
+                if(EventWaitHandle.TryOpenExisting(SignalName(path,job),out signal))
+                    using(signal)signal.Set();
+            }catch(Exception){}
+        }
         public AgentPipe(string path){
             var acl=new PipeSecurity();
             acl.SetAccessRuleProtection(true,false);

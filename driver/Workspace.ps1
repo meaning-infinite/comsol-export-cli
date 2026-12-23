@@ -1,13 +1,17 @@
 ﻿#requires -Version 5.1
 # Only the TUI controller touches the local queue. Network requests contain IDs, never command lines.
-function New-WorkspaceLink([string]$folder,[string]$file,[bool]$resume) {
+function Initialize-WorkspaceTypes {
     if (!('ComsolCli.TerminalLink' -as [type])) {
         $src = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'TerminalLink.cs')) + [Environment]::NewLine +
                [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'PairedWorkspace.cs')) + [Environment]::NewLine +
                [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'LinkAccess.cs')) + [Environment]::NewLine +
-               [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'LinkRoutes.cs'))
-        Add-Type -TypeDefinition $src -ReferencedAssemblies System.dll,System.Core.dll,System.Security.dll,System.Windows.Forms.dll -ErrorAction Stop
+               [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'LinkRoutes.cs')) + [Environment]::NewLine +
+               [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'SoftwareLog.cs'))
+        Add-Type -TypeDefinition $src -ReferencedAssemblies System.dll,System.Core.dll,System.Security.dll,System.Windows.Forms.dll,System.Web.Extensions.dll -ErrorAction Stop
     }
+}
+function New-WorkspaceLink([string]$folder,[string]$file,[bool]$resume) {
+    Initialize-WorkspaceTypes
     $connection=[ComsolCli.TerminalLink]::new($folder,$file,$resume)
     $connection.McpEntry=Join-Path $PSScriptRoot 'AgentMcp.ps1'
     if ($JobsDir) { $connection.ConfigurePaths($JobsDir) }

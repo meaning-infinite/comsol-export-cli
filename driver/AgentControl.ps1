@@ -50,7 +50,8 @@ function Read-AgentTable($folder,$p) {
             $offset-=$n
         }
         $n=$reader.ReadBlock($buf,0,$buf.Length)
-        $next=if (!$reader.EndOfStream) {[int]$p.offset+$n}
+        $next=$null
+        if (!$reader.EndOfStream) {$next=[int]$p.offset+$n}
         @{text=[string]::new($buf,0,$n);next=$next}
     } finally { $reader.Dispose() }
 }
@@ -139,11 +140,28 @@ function Invoke-AgentCommand($call,$agent,$link,$state,$session,$ui,$controllers
     $agent.Waiting=$q
 }
 
+function Send-AgentJobSignal($agent,$link,$frame) {
+    if (!$link.Online -or !$link.Personal -or !$link.HasAgent -or $frame.Protocol -ne 28 -or
+        $frame.Restricted -or !(1 -band $link.AgentMask -band $frame.AgentMask -band $frame.RemoteMask) -or
+        $agent.LastTick -eq $frame.Tick) {return}
+    $agent.LastTick=$frame.Tick
+    $ended=@{}
+    foreach($job in $frame.Jobs){
+        if ($job.MonitorOnly -or $job.Dir -notmatch '^[a-f0-9]{64}$' -or $job.Status -notin 'done','failed','killed'){continue}
+        $ended[$job.Dir]=$true
+        if (!$agent.Ended -or !$agent.Ended.ContainsKey($job.Dir)){
+            [ComsolCli.AgentPipe]::Notify($PSScriptRoot,$job.Dir)
+        }
+    }
+    $agent.Ended=$ended
+}
+
 function Step-Agent($agent,$link,$state,$session,$ui,$controllers) {
     if (!$link.HasAgent -and !$agent.Pipe) {return}
     if (!$link.HasAgent -or $agent.Identity -ne $link.Workspace -or ($agent.Pipe -and $agent.Link -ne $link)) {
         if ($agent.Pipe) {$agent.Pipe.Dispose();$agent.Pipe=$null}
         $agent.Files=@{};$agent.Waiting=$null;$agent.Identity=$link.Workspace
+        $agent.Ended=@{};$agent.LastTick=$null
         if (!$link.HasAgent) {return}
     }
     if (!$agent.Pipe) {
@@ -151,6 +169,7 @@ function Step-Agent($agent,$link,$state,$session,$ui,$controllers) {
         $agent.Pipe=[ComsolCli.AgentPipe]::new($PSScriptRoot)
         $agent.Link=$link
     }
+    Send-AgentJobSignal $agent $link $state.Frame
     if ($agent.Waiting) {
         $q=$state.AgentDone
         if (![object]::ReferenceEquals($agent.Waiting,$q)) {return}

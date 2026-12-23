@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'
 $repo=Split-Path -Parent $PSScriptRoot
 $source=[IO.File]::ReadAllText((Join-Path $repo 'driver/TerminalLink.cs'))
 $source += [Environment]::NewLine+[IO.File]::ReadAllText((Join-Path $repo 'driver/PairedWorkspace.cs'))
-foreach ($name in 'LinkAccess.cs','LinkRoutes.cs') {
+foreach ($name in 'LinkAccess.cs','LinkRoutes.cs','SoftwareLog.cs') {
     $source += [Environment]::NewLine+[IO.File]::ReadAllText((Join-Path $repo "driver/$name"))
 }
 $fixture=@'
@@ -209,13 +209,28 @@ $source=$source.Replace('if(personal)ClientExchange(r,w);else ServerExchange(r,w
 $source=$source.Replace('return a.Length==4&&','return IPAddress.IsLoopback(ip)||a.Length==4&&')
 $source=$source.Replace('if(!ValidAddress(ip)||port<1024)','if(!IPAddress.IsLoopback(ip)||port<1024)')
 $source=$source.Replace('if(!ValidAddress(next))','if(!IPAddress.IsLoopback(next))')
-Add-Type -TypeDefinition ($source+[Environment]::NewLine+$fixture) -ReferencedAssemblies System.dll,System.Core.dll,System.Security.dll,System.Windows.Forms.dll
+Add-Type -TypeDefinition ($source+[Environment]::NewLine+$fixture) -ReferencedAssemblies System.dll,System.Core.dll,System.Security.dll,System.Windows.Forms.dll,System.Web.Extensions.dll
 $root=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_link_'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($root)
 try {
     $env:HTTP_PROXY='http://127.0.0.1:1'
     $env:HTTPS_PROXY=$env:ALL_PROXY=$env:HTTP_PROXY
-    [ComsolCli.TerminalLink]::Test($root)
+    $log=Join-Path $root 'software'
+    [ComsolCli.SoftwareLog]::Start($log,'tui','test')
+    try { [ComsolCli.TerminalLink]::Test($root) } finally { [ComsolCli.SoftwareLog]::Stop() }
+    $lines=Get-Content "$log\*.jsonl" -Encoding UTF8
+    if ($lines -match 'CTUI27|CTUI-NET|127\.0\.0\.1|\.mph|\.csv|TEMP_link_') {throw 'log disclosure'}
+    $events=@($lines | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+    foreach ($kind in 'link.connected','link.rtt','link.interrupted','transfer.payload','workspace.request','process.stop'){
+        if ($kind -notin $events.event) {throw "missing event $kind"}
+    }
+    $samples=@($events | Where-Object event -eq 'link.rtt')
+    if (@($samples|Where-Object {$_.samples -lt 1 -or $_.p95_ms -lt $_.p50_ms -or $_.max_ms -lt $_.p95_ms}).Count){throw 'invalid RTT'}
+    $payload=@($events|Where-Object {$_.event -eq 'transfer.payload' -and $_.outcome -eq 'ok'})
+    foreach($direction in 'send','receive'){
+        if(!@($payload|Where-Object {$_.direction -eq $direction -and $_.bytes -gt 0 -and $_.bytes_per_second -gt 0 -and $_.expected_bytes -eq $_.bytes}).Count){throw "bad transfer $direction"}
+    }
+    "PASS $($events.Count) structured events, RTT and $($payload.Count) payload metrics, no private fields"
     'PASS route reuse, manual reconnect, proxy environment, browser focus, Agent permissions, restart without invitation, scoped upload, download, forget, TLS loopback, model, authenticated reconnect, results, decline, path restrictions, disconnect'
 } finally {
     if([IO.Path]::GetFileName($root) -match '^TEMP_link_[0-9a-f]{32}$' -and (Split-Path -Parent $root) -eq [IO.Path]::GetTempPath().TrimEnd('\')){

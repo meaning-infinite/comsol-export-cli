@@ -256,13 +256,20 @@ function Start-Terminal {
     $pairFile = Join-Path $session.Folder 'device.pair'
     $workspace = New-WorkspaceState
     $agent = @{Files=@{};Pipe=$null;Ticket=0}
+    $logging=$false
     try {
+        try {
+            Initialize-WorkspaceTypes
+            [ComsolCli.SoftwareLog]::Start((Join-Path $StoreDir 'logs\software'),'tui',$script:CliVersion)
+            $logging=$true
+        } catch { Write-Verbose $_.Exception.Message }
         $opened = $false
         if ($window -and $ui.PSObject.Methods['StartWindow']) {
             try { $ui.LoadIcon((Join-Path $ScriptDir 'assets/comsol-tui.ico')) } catch { Write-Verbose $_.Exception.Message }
             try { $opened = $ui.StartWindow($legacyRestart) } catch { Write-Verbose $_.Exception.Message }
         }
         if (-not $opened -and -not $ui.Start()) { $script:UseTerminal = $false; return }
+        if ($logging) { [ComsolCli.SoftwareLog]::Info('tui.ready') }
         $catalog = Get-TerminalCatalog $Models
         Set-TerminalCatalog $ui $catalog
         $updates = New-TerminalUpdater
@@ -363,6 +370,7 @@ function Start-Terminal {
                         }
                     }
                 } catch {
+                    if ($logging) { [ComsolCli.SoftwareLog]::Failure('tui.command_failed',$_.Exception) }
                     if ($request.Kind -eq 'Link') {
                         $ui.SetLink(-1,'联机不可用','请检查 Windows PowerShell 和 .NET Framework 4.8。',@(),@(),-1)
                         $ui.Notify('')
@@ -380,9 +388,15 @@ function Start-Terminal {
                         Step-WorkspaceServer $link $workspace $session $ui $controllers
                         if ($workspace.Map.Count -ne $oldCount) { $last=$null; $snapshot=$null }
                     }
-                } catch { $ui.Notify('远程工作区刷新失败，请检查连接和目录') }
+                } catch {
+                    if ($logging) { [ComsolCli.SoftwareLog]::Failure('workspace.refresh_failed',$_.Exception) }
+                    $ui.Notify('远程工作区刷新失败，请检查连接和目录')
+                }
                 try { Step-Agent $agent $link $workspace $session $ui $controllers }
-                catch { $ui.Notify('Agent 通道不可用，请检查是否已有本目录的 TUI 在运行') }
+                catch {
+                    if ($logging) { [ComsolCli.SoftwareLog]::Failure('agent.channel_failed',$_.Exception) }
+                    $ui.Notify('Agent 通道不可用，请检查是否已有本目录的 TUI 在运行')
+                }
                 $screen = $link.Read($linkRev)
                 if ($screen) {
                     $linkRev = $screen.Revision
@@ -430,9 +444,13 @@ function Start-Terminal {
                     else { [guid]::NewGuid().ToString('N') }
         if ($ui.Remote) { $ui.SwitchDevice($false) }
         Save-TerminalSession $session $ui $saveName
+    } catch {
+        if ($logging) { [ComsolCli.SoftwareLog]::Failure('tui.failed',$_.Exception) }
+        throw
     } finally {
         if ($agent.Pipe) { $agent.Pipe.Dispose() }
-        if ($link) { $link.Dispose() }
+        if ($link) { $link.Dispose();$link.WaitForClose() }
+        if ($logging) { [ComsolCli.SoftwareLog]::Stop() }
         Close-WorkspaceState $workspace
         $ui.Dispose()
         foreach ($lease in $session.Leases.Values) { $lease.Dispose() }

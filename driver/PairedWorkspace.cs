@@ -296,7 +296,7 @@ namespace ComsolCli {
             Batch data=null;
             if(q!=null&&q.Action==2){
                 try{data=Batch.Load(q.LocalFile,true);}
-                catch(Exception){q.Result="无法读取本机模型，单次上限 64 MiB";Complete(q);q=null;}
+                catch(Exception ex){LogLink("transfer.prepare","failed",ex);q.Result="无法读取本机模型，单次上限 64 MiB";Complete(q);q=null;}
             }
             var clock=System.Diagnostics.Stopwatch.StartNew();
             w.Write((byte)(q==null?0:q.Action+(q.Agent?8:0)));
@@ -312,12 +312,13 @@ namespace ComsolCli {
                     Batch b=ReadFiles(r,false);
                     try{
                         Directory.CreateDirectory(q.LocalFolder);
-                        string dir=b.Save(q.LocalFolder,false);
+                        string dir=SaveBatch(b,q.LocalFolder,false);
                         q.LocalFolder=Path.Combine(q.LocalFolder,dir);
                         q.Result="已保存  "+dir+(b.Skipped==0?"":"  ·  跳过 "+b.Skipped+" 项");
                     }catch(Exception){q.Accepted=false;q.Result="无法保存结果，检查接收目录";}
                 }else if(q.Accepted){q.Job=GetText(r,128);q.Result="已提交至远程计算端";}
                 else q.Result=q.Action==3?"结果未就绪或超出单次传输范围":"未提交，请检查模型、配方与 CPU 组";
+                LogRequest(q,clock.Elapsed.TotalMilliseconds);
                 Complete(q);
             }
             // Only the normal idle poll is short. An accepted submission can take longer.
@@ -325,7 +326,11 @@ namespace ComsolCli {
             string frame;
             try{frame=GetText(r,1048576);}
             finally{if(q==null)r.BaseStream.ReadTimeout=TransferTimeout;}
-            if(q==null)Latency=Math.Max(1,clock.ElapsedMilliseconds)+" ms";
+            if(q==null){
+                Latency=Math.Max(1,clock.ElapsedMilliseconds)+" ms";
+                latencySamples.Add(Math.Round(clock.Elapsed.TotalMilliseconds,3));
+                if(latencyWindow.ElapsedMilliseconds>=30000)LogLatency();
+            }
             if(frame.Length!=0)lock(gate)received=frame;
         }
         void ServerExchange(BinaryReader r,BinaryWriter w){
@@ -335,6 +340,7 @@ namespace ComsolCli {
             bool agent=(op&8)!=0;if(agent)op-=8;
             if(op>3)throw new InvalidDataException();
             if(op!=0){
+                var clock=System.Diagnostics.Stopwatch.StartNew();
                 var q=new WorkspaceRequest{Action=op,Agent=agent};
                 if(op==3)q.Job=GetText(r,128);
                 else{
@@ -349,10 +355,11 @@ namespace ComsolCli {
                         if(Allows(op,agent)){
                             string dir=Path.Combine(PairRoot,"models");
                             Directory.CreateDirectory(dir);Batch.Local(dir);
-                            q.Model=b.Save(dir,true);
+                            q.Model=SaveBatch(b,dir,true);
                         }
                     }else q.Model=GetText(r,128);
                 }
+                var dispatch=System.Diagnostics.Stopwatch.StartNew();
                 if(!Allows(op,agent)||op==1&&!ModelAllowed(q.Model))q.Completed=true;
                 else lock(gate)incoming=q;
                 DateTime limit=DateTime.UtcNow.AddMinutes(2);
@@ -361,14 +368,17 @@ namespace ComsolCli {
                     Thread.Sleep(30);
                 }
                 if(stopped)throw new IOException();
+                LogLink("workspace.dispatch",q.Accepted?"ok":"rejected",null,
+                    "job_id",q.Job,"duration_ms",dispatch.ElapsedMilliseconds);
                 Batch result=null;
                 if(!Allows(op,agent))q.Accepted=false;
                 if(op==3&&q.Accepted){
-                    try{result=Batch.Load(PermittedResult(q.LocalFolder),false);}catch(Exception){q.Accepted=false;}
+                    try{result=Batch.Load(PermittedResult(q.LocalFolder),false);}catch(Exception ex){LogLink("transfer.prepare","failed",ex);q.Accepted=false;}
                 }
                 w.Write(q.Accepted);
                 if(result!=null)SendFiles(w,result);
                 else if(q.Accepted)PutText(w,q.Job);
+                LogRequest(q,clock.Elapsed.TotalMilliseconds);
                 lock(gate){
                     if(stage=="busy"||stage=="ready")
                         Ready(q.Accepted?(op==3?"已回传结果":"已接收作业"):"请求未完成");

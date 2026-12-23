@@ -5,7 +5,7 @@ $repo=Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'driver/CpuPlacement.ps1')
 . (Join-Path $repo 'driver/ConsoleUi.ps1')
 Import-CliRuntime
-$script:CliVersion='v2.9.0'
+$script:CliVersion='v2.10.0'
 $base=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_devices_'+[guid]::NewGuid().ToString('N'))
 $modelsHome=Join-Path $base 'models'
 $JobsDir=Join-Path $base 'output'
@@ -23,7 +23,7 @@ function Get-ModelFiles($folder) {
     }
 }
 function ConvertTo-TerminalRow($job) {
-    [ComsolCli.UiJob]@{Dir=$job.jobDir;Status='done';Name=$job.name;Pct=100;When='01-01 12:30';Stage='完成'}
+    [ComsolCli.UiJob]@{Dir=$job.jobDir;Status=$job.status;Name=$job.name;Pct=100;When='01-01 12:30';Stage='完成'}
 }
 function Open-QueueGuard { [IO.MemoryStream]::new() }
 function Submit-Terminal($request,$catalog,$terminalSession,$view) {
@@ -32,12 +32,12 @@ function Submit-Terminal($request,$catalog,$terminalSession,$view) {
     if($expectedRoot){
         $testJob=[IO.Directory]::CreateDirectory((Join-Path $JobsDir 'mock')).FullName
         [IO.File]::WriteAllText((Join-Path $testJob 'remote.csv'),'OK,28')
-        $script:items=@([pscustomobject]@{jobDir=$testJob;name='remote';status='done'})
+        $script:items=@([pscustomobject]@{jobDir=$testJob;name='remote';status='running'})
         $view.Submitted($testJob,$false,1)
     }
 }
 # Same transport in both directions, with the fixture restricted to loopback.
-$source=(@('TerminalLink.cs','PairedWorkspace.cs','LinkAccess.cs','LinkRoutes.cs')|ForEach-Object {
+$source=(@('TerminalLink.cs','PairedWorkspace.cs','LinkAccess.cs','LinkRoutes.cs','SoftwareLog.cs')|ForEach-Object {
     [IO.File]::ReadAllText((Join-Path $repo "driver/$_"))
 }) -join [Environment]::NewLine
 $source=$source.Replace('if(!ValidAddress(ip)||port<1024)','if(!IPAddress.IsLoopback(ip)||port<1024)')
@@ -69,7 +69,7 @@ namespace ComsolCli {
     }
 }
 '@
-Add-Type -TypeDefinition $source -ReferencedAssemblies System.dll,System.Core.dll,System.Security.dll,System.Windows.Forms.dll
+Add-Type -TypeDefinition $source -ReferencedAssemblies System.dll,System.Core.dll,System.Security.dll,System.Windows.Forms.dll,System.Web.Extensions.dll
 $dispatches=0
 try {
     $pair=New-WorkspaceLink $modelsHome (Join-Path $base 'device.pair') $false
@@ -167,7 +167,7 @@ try {
     Verify-Denied read_result @{target='local';job=$jobId;file='..\secret.key'}
     # Isolate the test pipe from any running TUI in the source installation.
     $agentDir=[IO.Directory]::CreateDirectory((Join-Path $base 'mcp')).FullName
-    foreach ($file in 'AgentMcp.ps1','AgentPipe.cs','AgentControl.ps1'){
+    foreach ($file in 'AgentMcp.ps1','AgentPipe.cs','AgentControl.ps1','SoftwareLog.cs'){
         [IO.File]::Copy((Join-Path $repo "driver\$file"),(Join-Path $agentDir $file))
     }
     . (Join-Path $agentDir 'AgentControl.ps1')
@@ -176,6 +176,7 @@ try {
     $psi.FileName=Join-Path $PSHOME 'powershell.exe'
     $psi.Arguments='-NoProfile -NonInteractive -File "'+(Join-Path $agentDir 'AgentMcp.ps1')+'"'
     $psi.UseShellExecute=$false
+    $psi.EnvironmentVariables['LOCALAPPDATA']=$base
     $psi.CreateNoWindow=$true
     $psi.RedirectStandardInput=$psi.RedirectStandardOutput=$psi.RedirectStandardError=$true
     $psi.StandardOutputEncoding=[Text.Encoding]::UTF8
@@ -198,7 +199,7 @@ try {
         if (!$proc.HasExited) {throw 'MCP timeout'}
         if ($proc.ExitCode) {throw $proc.StandardError.ReadToEnd()}
         $parts=@($proc.StandardOutput.ReadToEnd().Trim() -split '\r?\n' | ForEach-Object {ConvertFrom-Json -InputObject $_})
-        Verify-Device ($parts.Count -eq 4 -and $parts[0].result.serverInfo.name -eq 'comsol-tui' -and $parts[1].result.tools.Count -eq 5 -and $parts[3].error.code -eq -32602) 'MCP handshake'
+        Verify-Device ($parts.Count -eq 4 -and $parts[0].result.serverInfo.name -eq 'comsol-tui' -and $parts[1].result.tools.Count -eq 6 -and $parts[3].error.code -eq -32602) 'MCP handshake'
         Verify-Device ($parts[2].result.content[0].text.Contains('样本.mph')) 'MCP stdio to controller'
     } finally {
         if (!$proc.HasExited) {$proc.Kill()}
@@ -315,11 +316,28 @@ try {
     Pump-Remote {$peerState.Frame.Jobs.Count -eq 1 -and !$peerState.Frame.Jobs[0].MonitorOnly}
     $remoteJob=(Invoke-FixtureRemote get_jobs @{}).jobs[0].id
     Verify-Device ($remoteJob -eq $submitted.job) 'remote progress'
+    $pending=Invoke-FixtureRemote wait_for_job @{job=$remoteJob;seconds=0}
+    Verify-Device (!$pending.terminal -and $pending.job.status -eq 'running') 'wait never infers completion'
+    Invoke-FixtureRemote wait_for_job @{job=$remoteJob;seconds=31} -ExpectDenied
+    $oldTicket=$agent.Ticket
+    $rpc.Id++
+    $msg=@{jsonrpc='2.0';id=$rpc.Id;method='tools/call';params=@{name='wait_for_job';arguments=@{target='remote';job=$remoteJob;seconds=10}}}
+    $writer.WriteLine((ConvertTo-Json -InputObject $msg -Compress -Depth 7))
+    $wake=$remoteProc.StandardOutput.ReadLineAsync()
+    Pump-Remote {$agent.Ticket -ne $oldTicket}
+    $items[0].status='done'
+    $serverState.Next=[datetime]::MinValue
+    Pump-Remote {$wake.IsCompleted}
+    $response=ConvertFrom-Json -InputObject $wake.Result
+    $notice=ConvertFrom-Json -InputObject $response.result.content[0].text
+    Verify-Device ($notice.signaled -and $notice.terminal -and $notice.job.id -eq $remoteJob) 'native job event and authorized reread'
+    $late=Invoke-FixtureRemote wait_for_job @{job=$remoteJob;seconds=10}
+    Verify-Device ($late.terminal -and !$late.signaled -and $late.job.status -eq 'done') 'late subscription'
     $receipt=Invoke-FixtureRemote download_results @{job=$remoteJob}
     Verify-Device ($receipt.collected -and $receipt.job -eq $remoteJob) 'remote collection receipt'
     $resultList=Invoke-FixtureRemote read_result @{job=$remoteJob}
     $page=Invoke-FixtureRemote read_result @{job=$remoteJob;file=$resultList.files[0].id}
-    Verify-Device ($page.text -eq 'OK,28') 'remote agent readback'
+    Verify-Device ($page.text -eq 'OK,28' -and $null -eq $page.next) 'remote agent readback and null end cursor'
 
     # Change permissions in the same running session. The old job must disappear at both ends.
     $null=[IO.Directory]::CreateDirectory((Join-Path $serverState.Root 'output\restricted'))
@@ -345,6 +363,10 @@ try {
     $writer.Dispose()
     $remoteProc.StandardInput.BaseStream.Close()
     if (!$remoteProc.WaitForExit(5000) -or $remoteProc.ExitCode -ne 0) {throw 'MCP shutdown'}
+    $audit=Get-Content "$base\comsol-export\logs\software\*.jsonl" -Encoding UTF8
+    if ($audit -match '样本|remote.csv|OK,28|TEMP_devices_|\.mph') {throw 'MCP log disclosure'}
+    $calls=@($audit|ForEach-Object {ConvertFrom-Json -InputObject $_}|Where-Object event -eq 'mcp.call')
+    Verify-Device ('wait_for_job' -in $calls.operation -and $remoteJob -in $calls.job_id -and 'failed' -in $calls.outcome) 'MCP log correlation and rejection'
 } finally {
     if ($remoteProc) {
         if (!$remoteProc.HasExited) {$remoteProc.Kill()}

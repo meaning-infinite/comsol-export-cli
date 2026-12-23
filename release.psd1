@@ -9,7 +9,7 @@
         '示例-模块.psd1' = '401771f546640ba5823c66074eb191b203d549c429bca7a23eb39c355d2448b9'
     }
     Required = @('driver/Launch.bat','driver/Start-Cli.ps1','driver/ConsoleUi.cs','driver/TerminalWindow.cs','driver/TerminalTheme.cs','driver/ConsoleUi.ps1','driver/TerminalState.ps1','driver/TerminalUpdates.ps1','driver/Submission.ps1','driver/CpuGroups.cs','driver/CpuPlacement.ps1','driver/SweepProgress.cs','driver/terminal-profile.json','driver/Invoke-BatchSolve.ps1','driver/ExportDriver.java','driver/ExportDriver.class','driver/ExportDriver$Handler.class',
-        'driver/TerminalLink.cs','driver/PairedWorkspace.cs','driver/Workspace.ps1',
+        'driver/TerminalLink.cs','driver/PairedWorkspace.cs','driver/Workspace.ps1','driver/SoftwareLog.cs',
         'driver/LinkAccess.cs','driver/LinkRoutes.cs','driver/AgentControl.ps1','driver/AgentMcp.ps1','driver/AgentPipe.cs',
         'driver/PerformanceLog.cs','driver/ExportDriver$Job.class','driver/ExportDriver$SolUse.class','driver/ExportDriver$CsvStream.class',
         'driver/ExportDriver$SliceSink.class','driver/ExportDriver$JobFailure.class','driver/ModelArchive.ps1',

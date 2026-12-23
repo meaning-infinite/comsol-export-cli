@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.9.0" src="https://img.shields.io/badge/version-v2.9.0-70DCC5?style=flat-square"></a>
+  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.10.0" src="https://img.shields.io/badge/version-v2.10.0-70DCC5?style=flat-square"></a>
   <img alt="Windows PowerShell 5.1" src="https://img.shields.io/badge/Windows-PowerShell%205.1-87B7FA?style=flat-square">
   <img alt="COMSOL 6.1–6.4" src="https://img.shields.io/badge/COMSOL-6.1%E2%80%936.4-F2BE70?style=flat-square">
 </p>
@@ -49,6 +49,7 @@
 | 切换页面 | `N` 工作区，`P` 作业进度，`G` 模型归档。进度页按 `H` 查看历史 |
 | 刷新工作区 | 点击「工作区」或按 `N`，自动重新读取模型、已求解模型和配方，保留未变动项的选择 |
 | 排查核数波动和等待 | 在结果目录的 `log/` 查看 [作业日志](docs/API.md#610-作业日志)。`performance.csv` 记录逐秒采样，`events.jsonl` 记录排队、启动和结束等事件 |
+| 排查掉线、延迟和传输慢 | 在两端各自的 `%LOCALAPPDATA%\comsol-export\logs\software\` 查看[软件日志](docs/API.md#软件日志) |
 | 查看作业数量 | 进度页按提交时间从新到旧排列。右侧显示累计提交数，底栏「历史」显示已结束作业数 |
 | 移除已完成、已终止的作业 | 进度页按 `Del` 移除，`U` 撤销。保留历史、模型和结果 |
 | 归档源模型 | 在工作区选择模型（可多选），或在进度页选择已结束的作业。按 `R` 再按 `Y`，移至 `models/archive/` |

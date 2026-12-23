@@ -31,6 +31,26 @@ namespace ComsolCli {
         readonly string folder;
         volatile bool stopped, leaving;
         int reconnects;
+        string connectionId;
+        readonly System.Diagnostics.Stopwatch latencyWindow=new System.Diagnostics.Stopwatch();
+        readonly List<double> latencySamples=new List<double>();
+        void LogLink(string name,string outcome,Exception error,params object[] fields){
+            SoftwareLog.Network(name,connectionId,personal,reverse!=null,outcome,error,fields);
+        }
+        void LogLatency(){
+            if(latencySamples.Count==0)return;
+            latencySamples.Sort();
+            int n=latencySamples.Count;
+            LogLink("link.rtt","ok",null,"samples",n,"window_ms",latencyWindow.ElapsedMilliseconds,
+                "p50_ms",latencySamples[(n-1)/2],"p95_ms",latencySamples[(int)Math.Ceiling(n*.95)-1],
+                "max_ms",latencySamples[n-1]);
+            latencySamples.Clear();latencyWindow.Restart();
+        }
+        void LogRequest(WorkspaceRequest q,double ms){
+            LogLink("workspace.request",q.Accepted?"ok":"rejected",null,
+                "operation",q.Action==3?"download":q.Action==2?"upload_submit":"submit",
+                "agent",q.Agent,"job_id",q.Job,"duration_ms",Math.Round(ms,3));
+        }
         bool personal;
         TcpClient peer;
         TcpListener listener;
@@ -92,8 +112,11 @@ namespace ComsolCli {
         }
         void Start(ThreadStart work) {
             thread=new Thread(delegate(){
+                connectionId=Guid.NewGuid().ToString("N");
+                LogLink("link.start","ok",null);
                 try{work();}
                 catch(Exception ex){
+                    if(!stopped)LogLink("link.error","failed",ex);
                     string why=ex is TimeoutException?"等待超时，请重新配对。":
                       ex is InvalidDataException?"邀请或传输数据无效。":
                       ex is AuthenticationException||ex is CryptographicException?"系统未能完成加密验证。":
@@ -212,6 +235,10 @@ namespace ComsolCli {
         public void Dispose(){
             lock(gate){stopped=true;Monitor.PulseAll(gate);}
             online=false;CloseNetwork();ClearCopy();
+        }
+        public void WaitForClose(){
+            var active=thread;
+            if(active!=null&&active!=Thread.CurrentThread&&active.IsAlive)active.Join(500);
         }
         static byte[] RandomBytes(int count){
             byte[] a=new byte[count];using(var r=RandomNumberGenerator.Create())r.GetBytes(a);return a;
@@ -334,6 +361,15 @@ namespace ComsolCli {
             else Display("ready","计算端    "+RouteName,msg,"发送结果文件夹","访问范围与 Agent 权限","网络线路","断开连接");
         }
         bool Confirm(Batch b,bool incoming){
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            bool accepted=false;
+            try{accepted=ConfirmFiles(b,incoming);return accepted;}
+            finally{
+                LogLink("transfer.confirm",accepted?"ok":"declined",null,
+                    "direction",incoming?"receive":"send","duration_ms",watch.ElapsedMilliseconds);
+            }
+        }
+        bool ConfirmFiles(Batch b,bool incoming){
             lock(gate){
                 answer=destination="";items=b.Names.ToArray();
                 Display(incoming?"receive":"review",Role+(incoming?"  /  收到文件":"  /  确认发送"),
@@ -348,24 +384,44 @@ namespace ComsolCli {
                 return answer=="yes";
             }
         }
+        string SaveBatch(Batch b,string parent,bool model){
+            var clock=System.Diagnostics.Stopwatch.StartNew();
+            Exception failure=null;
+            try{return b.Save(parent,model);}
+            catch(Exception ex){failure=ex;throw;}
+            finally{
+                LogLink("transfer.save",failure==null?"ok":"failed",failure,"kind",model?"model":"results",
+                    "bytes",b.Size,"duration_ms",Math.Round(clock.Elapsed.TotalMilliseconds,3));
+            }
+        }
         void Payload(Stream s,Batch b,bool tx){
             Display("busy",Role+(tx?"  /  正在发送":"  /  正在接收"),b.Names.Count+" 个文件","断开连接");
             int pos=0;
             var watch=System.Diagnostics.Stopwatch.StartNew();
-            if(!tx)b.Data=new byte[b.Size];
-            while(pos<b.Size){
-                int n=Math.Min(65536,b.Size-pos);
-                if(tx)s.Write(b.Data,pos,n);
-                else {n=s.Read(b.Data,pos,n);if(n<=0)throw new EndOfStreamException();}
-                pos+=n;
-                lock(gate){
-                    int p=(int)(99L*pos/b.Size);
-                    if(p==percent)continue;
-                    percent=p;revision++;
-                    double speed=pos/Math.Max(.001,watch.Elapsed.TotalSeconds);
-                    note=String.Format("{0}  ·  {1:F2} / {2:F2} MB  ·  {3:F2} MB/s  ·  剩余 {4:0} s",
-                        tx?"发送":"接收",pos/1e6,b.Size/1e6,speed/1e6,Math.Ceiling((b.Size-pos)/speed));
+            Exception failure=null;
+            try{
+                if(!tx)b.Data=new byte[b.Size];
+                while(pos<b.Size){
+                    int n=Math.Min(65536,b.Size-pos);
+                    if(tx)s.Write(b.Data,pos,n);
+                    else {n=s.Read(b.Data,pos,n);if(n<=0)throw new EndOfStreamException();}
+                    pos+=n;
+                    lock(gate){
+                        int p=(int)(99L*pos/b.Size);
+                        if(p==percent)continue;
+                        percent=p;revision++;
+                        double speed=pos/Math.Max(.001,watch.Elapsed.TotalSeconds);
+                        note=String.Format("{0}  ·  {1:F2} / {2:F2} MB  ·  {3:F2} MB/s  ·  剩余 {4:0} s",
+                            tx?"发送":"接收",pos/1e6,b.Size/1e6,speed/1e6,Math.Ceiling((b.Size-pos)/speed));
+                    }
                 }
+            }catch(Exception ex){failure=ex;throw;}
+            finally{
+                double ms=Math.Max(.001,watch.Elapsed.TotalMilliseconds);
+                LogLink("transfer.payload",failure==null?"ok":"failed",failure,
+                    "direction",tx?"send":"receive","kind",tx==personal?"model":"results",
+                    "files",b.Names.Count,"expected_bytes",b.Size,"bytes",pos,
+                    "duration_ms",Math.Round(ms,3),"bytes_per_second",Math.Round(pos*1000.0/ms,2));
             }
         }
         void SendBatch(BinaryReader r,BinaryWriter w){
@@ -383,9 +439,11 @@ namespace ComsolCli {
                 byte[] name=Utf8.GetBytes(b.Names[i]);w.Write(name.Length);w.Write(name);w.Write(b.Sizes[i]);
             }
             w.Write(b.Digest);
-            if(r.ReadByte()!=1){Ready("对方已拒绝接收");return;}
+            if(r.ReadByte()!=1){LogLink("transfer.receipt","declined",null);Ready("对方已拒绝接收");return;}
             Payload(w.BaseStream,b,true);
-            Ready(r.ReadByte()==1?"对方已校验并保存  ·  "+b.Names.Count+" 个文件":"对方未能保存文件");
+            bool saved=r.ReadByte()==1;
+            LogLink("transfer.receipt",saved?"ok":"failed",null);
+            Ready(saved?"对方已校验并保存  ·  "+b.Names.Count+" 个文件":"对方未能保存文件");
         }
         void ReceiveBatch(BinaryReader r,BinaryWriter w){
             int n=r.ReadInt32();
@@ -401,17 +459,21 @@ namespace ComsolCli {
             if((!personal&&!Allows(2,false))||!Confirm(b,true)){w.Write((byte)0);Ready("已拒绝接收");return;}
             w.Write((byte)1);Payload(r.BaseStream,b,false);
             string saved;
-            try{saved=b.Save(destination,!personal);}
+            try{saved=SaveBatch(b,destination,!personal);}
             catch(Exception){w.Write((byte)0);Ready("校验或保存失败，请核对接收目录。");return;}
             w.Write((byte)1);Ready("校验通过  ·  "+saved);
         }
         sealed class SessionEnded : Exception {}
         bool RunSession(SslStream stream){
+            var uptime=System.Diagnostics.Stopwatch.StartNew();
+            latencyWindow.Restart();
+            LogLink("link.connected","ok",null,"reconnects",reconnects);
             try{online=true;Loop(stream);}
             catch(SessionEnded){if(paired)Saved("连接已断开");else Display("closed","已断开","本次会话已结束。","返回");}
-            catch(IOException){
+            catch(IOException ex){
                 if(stopped)return false;
                 online=false;Latency="";
+                LogLink("link.interrupted","failed",ex,"reconnects",reconnects);
                 if(leaving||++reconnects>12)throw;
                 lock(gate){
                     answer=source=destination="";
@@ -419,7 +481,10 @@ namespace ComsolCli {
                 }
                 return true;
             }
-            finally{online=false;ResetExchange();}
+            finally{
+                online=false;ResetExchange();LogLatency();
+                LogLink("link.closed","ok",null,"duration_ms",uptime.ElapsedMilliseconds);
+            }
             return false;
         }
         void Loop(SslStream stream){

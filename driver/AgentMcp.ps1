@@ -3,6 +3,45 @@
 $ErrorActionPreference='Stop'
 [Console]::InputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -Path (Join-Path $PSScriptRoot 'AgentPipe.cs')
+$logging=$false
+try {
+    Add-Type -Path (Join-Path $PSScriptRoot 'SoftwareLog.cs') -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll
+    [ComsolCli.SoftwareLog]::Start((Join-Path $env:LOCALAPPDATA 'comsol-export\logs\software'),'mcp','v2.10.0')
+    $logging=$true
+} catch { Write-Verbose 'Software log unavailable' }
+
+function Wait-WorkspaceJob($p){
+    if ($p.target -isnot [string] -or $p.target -cnotin 'local','remote' -or
+        $p.job -isnot [string] -or $p.job -notmatch '\A[a-f0-9]{64}\z' -or
+        @($p.PSObject.Properties.Name | Where-Object {$_ -cnotin 'target','job','seconds'}).Count){
+        return '{"error":"Invalid wait parameters"}'
+    }
+    $seconds=15
+    if ($p.PSObject.Properties['seconds']){
+        if (($p.seconds -isnot [int] -and $p.seconds -isnot [long]) -or $p.seconds -lt 0 -or $p.seconds -gt 30){
+            return '{"error":"Invalid wait duration"}'
+        }
+        $seconds=[int]$p.seconds
+    }
+    $query=ConvertTo-Json -Compress -InputObject @{tool='get_jobs';params=@{target=$p.target}}
+    # Register first, then read. A fast completion before registration is visible
+    # on the first read. A lost signal is recovered on the second read.
+    $event=[ComsolCli.AgentPipe]::Listen($PSScriptRoot,$p.job)
+    try {
+        $woke=$false
+        for($i=0;$i -lt 2;$i++){
+            $state=ConvertFrom-Json -InputObject ([ComsolCli.AgentPipe]::Call($PSScriptRoot,$query))
+            if ($state.error){return (ConvertTo-Json -InputObject $state -Compress)}
+            $row=@($state.jobs | Where-Object {$_.id -eq $p.job})
+            if ($row.Count -gt 1){return '{"error":"Duplicate job"}'}
+            $terminal=$row.Count -eq 1 -and $row[0].status -in 'done','failed','killed'
+            if ($terminal -or $i -eq 1 -or !$seconds){
+                return (ConvertTo-Json -InputObject @{job=$row[0];terminal=$terminal;signaled=$woke} -Compress -Depth 4)
+            }
+            $woke=$event.WaitOne($seconds*1000)
+        }
+    } finally {$event.Dispose()}
+}
 $target=@{type='string';enum=@('local','remote')}
 $idSchema=@{type='string';pattern='^[a-fA-F0-9]{64}$'}
 function New-Tool($name,$description,$properties,$required){
@@ -12,6 +51,9 @@ function New-Tool($name,$description,$properties,$required){
 $tools=@(
     New-Tool 'get_workspace' 'List model IDs, recipes and CPU groups for a target. Local models can be submitted to remote.' @{} @()
     New-Tool 'get_jobs' 'List recent jobs and progress within the selected workspace.' @{} @()
+    New-Tool 'wait_for_job' 'Wait up to 30 seconds for a job. Recheck terminal status. Timeout or a missing job is not success. Never resubmit on timeout.' @{
+        job=$idSchema;seconds=@{type='integer';minimum=0;maximum=30;default=15}
+    } @('job')
     New-Tool 'submit_job' 'Submit one model. Use an exact recipe for export. Never retry if the outcome is unknown. Check get_jobs first.' @{
         model=$idSchema;mode=@{type='string';enum=@('solve_export','solve','export')};recipe=@{type='string';maxLength=240}
         group=@{type='integer';minimum=0;maximum=65535}
@@ -22,6 +64,7 @@ $tools=@(
     } @('job')
 )
 $firstLine=$true
+try {
 while ($null -ne ($line=[Console]::ReadLine())) {
     # Windows clients may prepend the UTF-8 signature to the first JSON-RPC message.
     if ($firstLine -and $line.Length -gt 0 -and $line[0] -eq [char]0xFEFF) { $line=$line.Substring(1) }
@@ -38,7 +81,7 @@ while ($null -ne ($line=[Console]::ReadLine())) {
             'initialize' {
                 $version=$message.params.protocolVersion
                 if($version -notin '2024-11-05','2025-03-26','2025-06-18','2025-11-25'){$version='2025-06-18'}
-                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='2.9.0'};capabilities=@{tools=@{}}}
+                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='2.10.0'};capabilities=@{tools=@{}}}
             }
             'ping' { $response.result=@{} }
             'tools/list' { $response.result=@{tools=$tools} }
@@ -47,13 +90,24 @@ while ($null -ne ($line=[Console]::ReadLine())) {
                 if($call.name -isnot [string] -or $call.name -cnotin $tools.name -or $call.arguments -isnot [pscustomobject]){
                     $response.error=@{code=-32602;message='Invalid tool or arguments'};break
                 }
+                $clock=[Diagnostics.Stopwatch]::StartNew()
+                $reply=$null
                 try{
-                    $payload=ConvertTo-Json -InputObject @{tool=$call.name;params=$call.arguments} -Depth 5 -Compress
-                    $json=[ComsolCli.AgentPipe]::Call($PSScriptRoot,$payload)
-                    $failed=[bool](ConvertFrom-Json -InputObject $json).error
+                    if($call.name -ceq 'wait_for_job'){
+                        $json=Wait-WorkspaceJob $call.arguments
+                    }else{
+                        $payload=ConvertTo-Json -InputObject @{tool=$call.name;params=$call.arguments} -Depth 5 -Compress
+                        $json=[ComsolCli.AgentPipe]::Call($PSScriptRoot,$payload)
+                    }
+                    $reply=ConvertFrom-Json -InputObject $json
+                    $failed=[bool]$reply.error
                 }catch{
                     $json='TUI 未响应。请检查 F3 中的 Agent 权限。提交状态不明时，请先查进度，勿重复提交。'
                     $failed=$true
+                }
+                if ($logging) {
+                    $job=if ($call.name -eq 'submit_job') {$reply.job} else {$call.arguments.job}
+                    [ComsolCli.SoftwareLog]::Tool($call.name,[string]$call.arguments.target,[string]$job,$failed,$clock.Elapsed.TotalMilliseconds)
                 }
                 $response.result=@{isError=$failed;content=@(@{type='text';text=$json})}
             }
@@ -63,4 +117,7 @@ while ($null -ne ($line=[Console]::ReadLine())) {
         $response.error=if($message){@{code=-32600;message='Invalid request'}}else{@{code=-32700;message='Parse error'}}
     }
     [Console]::WriteLine((ConvertTo-Json -InputObject $response -Depth 12 -Compress))
+}
+} finally {
+    if ($logging) { [ComsolCli.SoftwareLog]::Stop() }
 }

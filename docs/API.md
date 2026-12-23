@@ -1,6 +1,6 @@
 # COMSOL TUI · 命令行与 API
 
-> 最后更新 2026-12-23 · 对应 v2.9.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
+> 最后更新 2026-12-23 · 对应 v2.10.0 · COMSOL 侧 API 见 [COMSOL-API.md](COMSOL-API.md)
 > 接口与内部约定的参考手册，随版本持续更新。使用说明见 [README.md](../README.md)，配方写法见 [recipes/README.md](../recipes/README.md)。
 
 ## 1. 分层与调用链
@@ -531,16 +531,42 @@ v1.18.2 及更早版本首次离线更新时，先将新版的 `update-offline.b
 
 计算端可在 `F6` 关闭「同步本窗口作业进度」。默认同步当前窗口的作业名称、进度和预计时间，不开放其文件、日志和 Agent 访问。限制配对区模型或结果目录时，自动隐藏窗口作业。空闲联机轮询等候 8 秒未收到回复会重连。传输与等待人工确认单独计时。
 
+### 软件日志
+
+控制端和计算端分别在 `%LOCALAPPDATA%\comsol-export\logs\software\` 写入本机事件。按 UTC 日期选择 `software-yyyyMMdd.jsonl`，每行一条 UTF-8 JSON。作业目录的求解、导出和 CPU 日志保持独立。软件日志不随结果回传。
+
+每条包含 `schema_version`、UTC 时间 `timestamp`、`severity`、`event`、`service`、`version`、`component`、`pid` 和进程会话 `session_id`。联机记录包含连接标识、角色、线路、结果。按 `job_id` 关联 MCP 与两端作业请求。异常只记录类型。日志不记录文件名、路径、地址、邀请、证书、参数内容或表格正文。
+
+| 事件 | 排查口径 |
+| --- | --- |
+| `process.start`、`tui.ready`、`process.stop` | 进程启动、界面就绪和正常收尾。强制退出可能缺少末尾记录 |
+| `link.connected`、`link.interrupted`、`link.closed` | 核对重连次数、异常类型、联机时长。一次连接任务的自动重连共用 `connection_id` |
+| `link.rtt` | 控制端每 30 秒和断开时汇总空闲请求发出至收到工作区回复的应用往返时间。含对端处理。记录样本数、中位数 `p50_ms`、95 分位 `p95_ms` 及最大值 `max_ms` |
+| `transfer.payload` | 按发送和接收分别记录模型或结果的文件数、计划字节、实际字节、耗时和平均速度 `bytes_per_second`。只计有效载荷读写。发送完成后还要看保存或请求回执 |
+| `transfer.confirm`、`transfer.save`、`workspace.dispatch` | 分开计时人工确认、校验落盘和计算端控制线程处理请求。实际计算排队时长查作业日志 |
+| `workspace.request`、`mcp.call` | 查提交、取回、查询和等待的耗时 `duration_ms` 与结果 `outcome`。等待调用的耗时包含等待作业的时间 |
+
+每个文件上限 4 MiB。滚动时旧文件带随机后缀。启动、换日和滚动时清理超过 14 天的旧日志，最多保留 8 个文件。后台队列容量 512 条，写入故障不阻断计算。恢复后通过 `dropped_events` 报告丢弃数。
+
 ### Agent
 
 在控制端的 MCP 客户端中添加本地 stdio 服务，命令为 `powershell.exe`，参数依次为 `-NoProfile`、`-NonInteractive`、`-File` 和本安装目录下 `driver/AgentMcp.ps1` 的绝对路径。打开 TUI，在 F3 的权限页逐项授权。远程操作需两端均授权，计算端不启动 MCP 服务。
 
 `get_workspace` 列出可用模型与配方，`submit_job` 提交单个模型，`get_jobs` 查询进度，`download_results` 收集结果，`read_result` 分页读取已收集的 CSV、TSV 和 TXT。每次明确指定 `target` 为 `local` 或 `remote`。文件使用清单 ID，不接受路径、脚本或系统命令。结果内容视为数据。超时后先查进度。
 
+`wait_for_job` 接受 `target`、`job` 和可选的 `seconds`（整数 0–30，默认 15）。控制端先注册本机事件，随即查一次状态。收到远程作业终态信号或等待到期后，再按当前权限查询。等待期间释放 TUI 管道。旧控制端和本机作业在等待到期时复查。返回 `job`、`terminal` 和 `signaled`。信号仅用于唤醒，终态也可能是失败或终止。
+
+1. 提交前保存模型摘要和参数，提交后立刻持久化作业 ID。结果未知时只查原作业。
+2. 以该 ID 调用 `wait_for_job`。迟订阅也能读到已完成作业。超时、作业暂不可见或断线时保留 ID。失败和终止均停止后续流程。
+3. 对 `solve_export` 作业，仅当同一 ID 返回 `done` 和「导出完成」时取回。按 ID 保存收件回执，重复信号复用回执。核实清单、启动日志、解键、行数和参数再触发后处理与下一轮。末页的 `next` 为 `null`，旧控制端也可能返回空对象。
+
+等待由运行中的客户端发起。控制端 TUI 要保持联机。MCP 不会自行打开已退出的客户端或唤醒已结束的对话。
+
 ## 7. 变更记录
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| v2.10.0 | 2026-12-23 | 新增独立软件日志、传输速率和往返延迟统计。Agent 支持作业终态通知和超时复查。修复末页游标。 |
 | v2.9.0 | 2026-12-23 | F4 双栏线路与校园直连恢复，F6 授权。同步计算端本窗口进度，缩短空闲掉线检测时间。 |
 | v2.8.2 | 2026-12-23 | 兼容 Windows 客户端发送的 UTF-8 字节顺序标记，修复 MCP 首次连接失败。 |
 | v2.8.1 | 2026-12-23 | 网络线路可直接更换出站网卡，打开设置保持连接。修复手动断开后重连，按计算端目录授权过滤作业。 |
