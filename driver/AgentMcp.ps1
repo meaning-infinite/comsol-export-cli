@@ -6,7 +6,7 @@ Add-Type -Path (Join-Path $PSScriptRoot 'AgentPipe.cs')
 $logging=$false
 try {
     Add-Type -Path (Join-Path $PSScriptRoot 'SoftwareLog.cs') -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll
-    [ComsolCli.SoftwareLog]::Start((Join-Path $env:LOCALAPPDATA 'comsol-export\logs\software'),'mcp','v2.11.0')
+    [ComsolCli.SoftwareLog]::Start((Join-Path $env:LOCALAPPDATA 'comsol-export\logs\software'),'mcp','v2.12.0')
     $logging=$true
 } catch { Write-Verbose 'Software log unavailable' }
 
@@ -91,7 +91,7 @@ while ($null -ne ($line=[Console]::ReadLine())) {
             'initialize' {
                 $version=$message.params.protocolVersion
                 if($version -notin '2024-11-05','2025-03-26','2025-06-18','2025-11-25'){$version='2025-06-18'}
-                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='2.11.0'};capabilities=@{tools=@{}}}
+                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='2.12.0'};capabilities=@{tools=@{}}}
             }
             'ping' { $response.result=@{} }
             'tools/list' { $response.result=@{tools=$tools} }

@@ -46,8 +46,9 @@ namespace ComsolCli {
         public int AccessRevision {get;private set;}
         public int RemoteMask {get{return peerMask;}}
         public bool Allows(int operation,bool agent) {
-            if(operation<0||operation>3||operation==2&&modelScope!="")return false;
-            int access=operation==0?Inspect:operation==3?Download:Submit;
+            if(operation<0||operation>5||operation==2&&modelScope!="")return false;
+            if(operation>=4&&agent)return false;
+            int access=operation==0?Inspect:operation==3||operation==5?Download:Submit;
             return (peerMask&access)!=0 && (!agent||(agentMask&access)!=0);
         }
         public void ConfigurePaths(string root){

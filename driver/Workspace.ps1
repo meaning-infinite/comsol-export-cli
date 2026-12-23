@@ -84,8 +84,32 @@ function Publish-Workspace($link,$state,$ui) {
     $models=@(Get-WorkspaceFolders (Join-Path $state.Root 'models') | Where-Object { $link.ModelAllowed($_.Id) } | Sort-Object Id -Descending | Select-Object -First 512 -Property Id,Name)
     $recipes=@(Get-Recipes -NamesOnly | ForEach-Object { [string]$_.Name })
     $rows=@(Get-WorkspaceRows $state $link $ui)
-    $view=@{Protocol=28; AllowUpload=$link.Allows(2,$false); AgentMask=$link.AgentMask; RemoteMask=$link.RemoteMask; Groups=$groups; Models=$models; Recipes=$recipes; Jobs=$rows; Tick=[datetime]::UtcNow.Ticks}
+    $view=@{Protocol=29; AllowUpload=$link.Allows(2,$false); AgentMask=$link.AgentMask; RemoteMask=$link.RemoteMask; Groups=$groups; Models=$models; Recipes=$recipes; Jobs=$rows; Tick=[datetime]::UtcNow.Ticks}
     $link.Publish((ConvertTo-Json -InputObject $view -Compress -Depth 5))
+}
+
+function Show-WorkspaceOpenFile([string]$Title) {
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+    $dialog=[System.Windows.Forms.OpenFileDialog]::new()
+    try {
+        $dialog.Title=$Title
+        $dialog.Filter='所有文件|*.*'
+        $dialog.CheckFileExists=$true
+        $dialog.Multiselect=$false
+        $dialog.RestoreDirectory=$true
+        if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $dialog.FileName }
+        return $null
+    } finally { $dialog.Dispose() }
+}
+function Show-WorkspaceFolder([string]$Title) {
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+    $dialog=[System.Windows.Forms.FolderBrowserDialog]::new()
+    try {
+        $dialog.Description=$Title
+        $dialog.ShowNewFolderButton=$true
+        if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $dialog.SelectedPath }
+        return $null
+    } finally { $dialog.Dispose() }
 }
 
 function Invoke-WorkspaceRequest($q,$state,$ui,$controllers,$localModel=$null) {
@@ -94,6 +118,24 @@ function Invoke-WorkspaceRequest($q,$state,$ui,$controllers,$localModel=$null) {
         $Root=$state.Root
         $Models=Join-Path $Root 'models'
         $JobsDir=Join-Path $Root 'output'
+    }
+    if ($q.Action -eq 4) {
+        $inbox=Join-Path $state.Root 'inbox'
+        [void][IO.Directory]::CreateDirectory($inbox)
+        if (![ComsolCli.TerminalLink]::Inside($state.Root,$inbox)) { throw 'directory' }
+        $saved=[ComsolCli.TerminalLink]::SaveIncomingFile($inbox,$q.FileName,$q.FileData)
+        $q.FileData=$null
+        $q.Result='已保存到计算端：'+$saved
+        return
+    }
+    if ($q.Action -eq 5) {
+        $path=Show-WorkspaceOpenFile '选择要发送给控制端的文件'
+        if (!$path) { $q.Result='计算端已取消选择文件'; throw 'cancelled' }
+        $item=Get-Item -LiteralPath $path
+        if ($item.Length -gt [ComsolCli.TerminalLink]::MaxFileBytes) { $q.Result='文件超过 64 MiB 上限'; throw 'too large' }
+        $q.FileName=$item.Name
+        $q.FileData=[IO.File]::ReadAllBytes($item.FullName)
+        return
     }
     if ($q.Action -eq 3) {
         if (!$state.Map.ContainsKey($q.Job)) { throw 'unknown job' }
@@ -162,7 +204,7 @@ function Step-WorkspaceServer($link,$state,$session,$ui,$controllers) {
     if ($q) {
         try {
             if (!$link.Allows($q.Action,$q.Agent)) {throw 'denied'}
-            if ($q.Action -ne 3 -and !$link.ModelAllowed($q.Model)) {throw 'scope'}
+            if ($q.Action -in 1,2 -and !$link.ModelAllowed($q.Model)) {throw 'scope'}
             if ($q.Action -eq 3) {
                 $job=$state.Map[$q.Job]
                 $path=if ($job.resultDir) {$job.resultDir}else{$job.jobDir}
@@ -170,7 +212,12 @@ function Step-WorkspaceServer($link,$state,$session,$ui,$controllers) {
             }
             Invoke-WorkspaceRequest $q $state $ui $controllers
             $q.Accepted=$true
-        } catch { $q.Accepted=$false }
+        } catch {
+            $q.Accepted=$false
+            if ($q.Action -in 4,5 -and [string]::IsNullOrEmpty($q.Result)) {
+                $q.Result=if ($q.Action -eq 4) {'计算端保存文件失败：'+$_.Exception.Message} else {'计算端未发送文件：'+$_.Exception.Message}
+            }
+        }
         finally { $q.Completed=$true }
         $state.Next=[datetime]::MinValue
     }
@@ -205,7 +252,7 @@ function Show-Workspace($state,$catalog,$ui) {
     $choices=[string[]]@(foreach($name in $view.Recipes) {ConvertTo-WorkspaceText $name})
     $items=@(
         foreach($m in $catalog.Source){
-            if (!$m.Missing -and ($view.Protocol -ne 28 -or $view.AllowUpload)) { [pscustomobject]@{Label=('本机  '+$m.Name);Key=$m.FullName;Local=$true;Entry=$m.Entry} }
+            if (!$m.Missing -and ($view.Protocol -lt 28 -or $view.AllowUpload)) { [pscustomobject]@{Label=('本机  '+$m.Name);Key=$m.FullName;Local=$true;Entry=$m.Entry} }
         }
         foreach($m in $view.Models){
             if($m.Id -notmatch '^模型_\d{8}_\d{6}_[0-9a-f]{8}$'){throw 'model id'}
@@ -257,6 +304,20 @@ function Invoke-WorkspaceClient($link,$state,$cmd,$ui,$catalog) {
             $q.Action=3;$q.Job=$cmd.JobDir
             $q.LocalFolder=Join-Path $JobsDir '远程计算'
         }
+        'SendFile' {
+            $file=Show-WorkspaceOpenFile '选择要发送到计算端的文件'
+            if (!$file) { $ui.Notify('已取消发送文件');return }
+            $item=Get-Item -LiteralPath $file
+            if ($item.Length -gt [ComsolCli.TerminalLink]::MaxFileBytes) { $ui.Notify('单次只能发送不超过 64 MiB 的文件');return }
+            $q=[ComsolCli.WorkspaceRequest]::new()
+            $q.Action=4;$q.LocalFile=$item.FullName
+        }
+        'ReceiveFile' {
+            $folder=Show-WorkspaceFolder '选择接收文件的保存目录'
+            if (!$folder) { $ui.Notify('已取消接收文件');return }
+            $q=[ComsolCli.WorkspaceRequest]::new()
+            $q.Action=5;$q.LocalFolder=$folder
+        }
         'Submit' {
             if($cmd.Models.Length -ne 1){throw '远程每次请选择一个模型'}
             $m=$state.Models[$cmd.Models[0]]
@@ -282,7 +343,7 @@ function Step-WorkspaceClient($link,$state,$ui,$catalog) {
     if($done){
         if ($done.Agent) {
             $state.AgentDone=$done
-        } elseif($done.Accepted -and $done.Action -ne 3){
+        } elseif($done.Accepted -and $done.Action -in 1,2){
             if ($done.Mode -ne 1 -and $done.Job -match '^[a-f0-9]{64}$') { $state.Awaiting[$done.Job]=$true }
             $ui.Submitted($done.Job,$state.Stay,1)
             $ui.SetJobs([ComsolCli.UiJob[]]$state.Rows)

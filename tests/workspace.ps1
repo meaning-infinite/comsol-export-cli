@@ -5,7 +5,7 @@ $repo=Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'driver/CpuPlacement.ps1')
 . (Join-Path $repo 'driver/ConsoleUi.ps1')
 Import-CliRuntime
-$script:CliVersion='v2.11.0'
+$script:CliVersion='v2.12.0'
 $base=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_devices_'+[guid]::NewGuid().ToString('N'))
 $modelsHome=Join-Path $base 'models'
 $JobsDir=Join-Path $base 'output'
@@ -97,6 +97,14 @@ try {
     Show-Workspace $state ([pscustomobject]@{Source=@()}) $ui
     $frame=$ui.Frame(115,30)-join ''
     Verify-Device ($frame.Contains('样本.mph') -and $frame.Contains('远程计算') -and !$frame.Contains('本机一')) 'remote catalog'
+    $localCatalog=[pscustomobject]@{Source=@([pscustomobject]@{Name='本机测试模型.mph';FullName='opaque本地路径.mph';Entry=@{};Missing=$false})}
+    $state.Frame.AllowUpload=$false
+    Show-Workspace $state $localCatalog $ui
+    Verify-Device (!(($ui.Frame(115,30)-join '').Contains('本机测试模型'))) 'protocol 29 upload denial hides local model'
+    $state.Frame.AllowUpload=$true
+    Show-Workspace $state $localCatalog $ui
+    Verify-Device (($ui.Frame(115,30)-join '').Contains('本机测试模型')) 'protocol 29 upload grant shows local model'
+    Show-Workspace $state ([pscustomobject]@{Source=@()}) $ui
     Send-Key Enter
     $cmd=$ui.Next(0)
     Verify-Device ($cmd.Kind -eq 'Submit' -and $cmd.Remote) 'submit stays on selected device'

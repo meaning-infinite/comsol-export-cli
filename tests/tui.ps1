@@ -153,6 +153,33 @@ try {
     Assert ($null -eq $ui.Next(0)) 'installation excludes duplicate requests and premature quit'
     $ui.SetUpdates($false,$true,$true,'未检测','','',$false,$false)
     Press Escape
+    Assert ((Frame 90 40) -notmatch '发送文件到计算端') 'temporary file transfer entries stay hidden until enabled'
+    Press F2
+    $ui.SetFileTransfer($true)
+    Assert ((Frame 90 40) -match '发送文件到计算端' -and (Frame 90 40) -match '接收计算端文件') 'two manual file transfer entries appear in settings'
+    Press Down
+    Press Enter
+    $send=$ui.Next(0)
+    Assert ($send -and $send.Kind -eq 'SendFile') 'send-file settings row emits a manual command'
+    $ui.Notify('')
+    Press Down
+    Press Enter
+    $receive=$ui.Next(0)
+    Assert ($receive -and $receive.Kind -eq 'ReceiveFile') 'receive-file settings row emits a manual command'
+    $ui.Notify('')
+    Press Down
+    Press Enter
+    $wrapToggle=$ui.Next(0)
+    Assert ($wrapToggle -and $wrapToggle.Kind -eq 'Toggle' -and $wrapToggle.Mode -eq 0) 'settings navigation skips hidden install and wraps through transfer rows'
+    $ui.Notify('')
+    Press Up
+    $ui.SetFileTransfer($false)
+    Assert ((Frame 90 40) -notmatch '发送文件到计算端' -and (Frame 90 40) -match '› .*立即检查') 'hiding transfer rows moves focus to the last visible entry'
+    Press Enter
+    $check=$ui.Next(0)
+    Assert ($check -and $check.Kind -eq 'Check') 'hidden transfer focus cannot leave a stale command'
+    $ui.Notify('')
+    Press Escape
     Press S
     Press K
     Press Y

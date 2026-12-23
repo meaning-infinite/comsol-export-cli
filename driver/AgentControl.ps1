@@ -82,7 +82,7 @@ function Invoke-AgentCommand($call,$agent,$link,$state,$session,$ui,$controllers
     $frame=$null
     if ($remote) {
         $frame=$state.Frame
-        if (!$link.Online -or !$link.Personal -or $frame.Protocol -ne 28 -or $frame.Restricted -or
+        if (!$link.Online -or !$link.Personal -or $frame.Protocol -lt 28 -or $frame.Restricted -or
             !($frame.AgentMask -band $perm) -or !($frame.RemoteMask -band $perm)) {throw 'remote disabled'}
     }
     if ($tool -in 'get_workspace','submit_job') {
@@ -172,7 +172,7 @@ function Send-LocalJobSignal($agent,$link) {
 }
 
 function Send-AgentJobSignal($agent,$link,$frame) {
-    if (!$link.Online -or !$link.Personal -or !$link.HasAgent -or $frame.Protocol -ne 28 -or
+    if (!$link.Online -or !$link.Personal -or !$link.HasAgent -or $frame.Protocol -lt 28 -or
         $frame.Restricted -or !(1 -band $link.AgentMask -band $frame.AgentMask -band $frame.RemoteMask) -or
         $agent.LastTick -eq $frame.Tick) {return}
     $agent.LastTick=$frame.Tick

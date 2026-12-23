@@ -403,6 +403,10 @@ function Start-Terminal {
                     $ui.SetLink($linkRev,$screen.Status,$screen.Note,$screen.Choices,$screen.Items,$screen.Percent,$screen.Active,$screen.Stage,$screen.Focus)
                 }
             }
+            $showTransfer=$false
+            if ($link -and $link.Personal -and $ui.Remote -and $link.Online -and $workspace.Frame -and
+                $workspace.Frame.Protocol -ge 29 -and !$workspace.Frame.Restricted) { $showTransfer=$true }
+            $ui.SetFileTransfer($showTransfer)
             try { Step-TerminalUpdate $updates $ui }
             catch { $ui.Notify($_.Exception.Message) }
             if ($updates.Restart) { break }

@@ -24,7 +24,8 @@ namespace ComsolCli {
 
     public sealed partial class TerminalLink : IDisposable {
         const string Signature="CTUI27.";
-        const int MaxBytes=64*1024*1024, MaxCount=1024;
+        public const int MaxFileBytes=64*1024*1024;
+        const int MaxBytes=MaxFileBytes, MaxCount=1024;
         static readonly UTF8Encoding Utf8=new UTF8Encoding(false,true);
         readonly object gate=new object();
         readonly List<IPAddress> addresses=new List<IPAddress>();
@@ -48,7 +49,7 @@ namespace ComsolCli {
         }
         void LogRequest(WorkspaceRequest q,double ms){
             LogLink("workspace.request",q.Accepted?"ok":"rejected",null,
-                "operation",q.Action==3?"download":q.Action==2?"upload_submit":"submit",
+                "operation",q.Action==3?"download":q.Action==2?"upload_submit":q.Action==1?"submit":q.Action==4?"send_file":"receive_file",
                 "agent",q.Agent,"job_id",q.Job,"duration_ms",Math.Round(ms,3));
         }
         bool personal;

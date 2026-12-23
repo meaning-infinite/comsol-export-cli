@@ -295,11 +295,11 @@ namespace ComsolCli
         string notice = "", confirmation = "", prompt = "";
         UiCommand pendingConfirmation;
         string tick = "✓", pointer = "›", rule = "━", ellipsis = "…";
-        const int Route = 3, AutoArchive = 4, Check = 5, Install = 6;
+        const int Route = 3, AutoArchive = 4, Check = 5, Install = 6, SendFileSetting = 7, ReceiveFileSetting = 8;
         readonly bool[] switches = new bool[Check];
         static readonly string[] options = { "自动更新", "自动检测在线更新", "自动检测离线更新", "下载线路",
             "自动归档已求解完成的模型", "立即检查", "安装并重启" };
-        bool settings, checking, installing, history;
+        bool settings, checking, installing, history, fileTransfer;
         bool linkPage, linkActive;
         int linkChoice, linkRevision, linkOffset, linkY, linkTop, linkVisible, linkPct=-1;
         string linkTitle="联机", linkNote="正在准备…";
@@ -517,7 +517,7 @@ namespace ComsolCli
                 repository = repo ?? "";
                 updateVersion = available ?? "";
                 updateMessage = message ?? "";
-                setting = Math.Min(setting, SettingCount - 1);
+                setting = ClampSetting(setting);
                 checking = working;
                 installing = updating;
                 dirty = true;
@@ -531,8 +531,33 @@ namespace ComsolCli
             }
         }
         int SettingCount { get { return updateVersion.Length != 0 ? options.Length : options.Length - 1; } }
+        int[] SettingIds() {
+            var ids = new List<int>();
+            for (int i = 0; i < SettingCount; i++) ids.Add(i);
+            if (fileTransfer) { ids.Add(SendFileSetting); ids.Add(ReceiveFileSetting); }
+            return ids.ToArray();
+        }
+        int ClampSetting(int value) {
+            int[] ids = SettingIds();
+            if (Array.IndexOf(ids, value) >= 0) return value;
+            return ids.Length == 0 ? 0 : ids[ids.Length - 1];
+        }
+        public void SetFileTransfer(bool enabled) {
+            lock (sync) {
+                if (fileTransfer == enabled) return;
+                fileTransfer = enabled;
+                setting = ClampSetting(setting);
+                dirty = true;
+            }
+        }
         static bool IsSwitch(int i) { return i < Check && i != Route; }
+        static string SettingLabel(int i) {
+            if (i == SendFileSetting) return "发送文件到计算端";
+            if (i == ReceiveFileSetting) return "接收计算端文件";
+            return options[i];
+        }
         string SettingValue(int i) {
+            if (i >= options.Length) return "选择文件…";
             if (i == Route) return switches[i] ? "镜像优先" : "GitHub 直连";
             if (i == Check) return checking && !installing ? "检查中…" : "Enter";
             if (i == Install) return installing ? "更新中…" : "v" + updateVersion;
@@ -558,6 +583,11 @@ namespace ComsolCli
         }
         void SettingAction() {
             if (busy || installing) return;
+            if (setting >= options.Length) {
+                if (!fileTransfer) return;
+                Send(new UiCommand { Kind = setting == SendFileSetting ? "SendFile" : "ReceiveFile" });
+                return;
+            }
             if (setting==Install && linkActive) {notice="请先断开联机再安装更新";dirty=true;return;}
             if (setting < switches.Length) Send(new UiCommand { Kind = "Toggle", Mode = setting });
             else if (!checking && setting == Install && updateVersion.Length != 0) Send(new UiCommand { Kind = "Install" });
@@ -806,7 +836,11 @@ namespace ComsolCli
                 if (settings) {
                     if (key == ConsoleKey.Tab) step = shift ? -1 : 1;
                     if(key==ConsoleKey.RightArrow||key==ConsoleKey.LeftArrow){Key(ConsoleKey.F3,(char)0,false,false);return;}
-                    if (step != 0) setting = Wrap(setting + step, SettingCount);
+                    if (step != 0) {
+                        int[] ids = SettingIds();
+                        int at = Array.IndexOf(ids, setting);
+                        if (at >= 0 && ids.Length != 0) setting = ids[Wrap(at + step, ids.Length)];
+                    }
                     if (key == ConsoleKey.Enter || key == ConsoleKey.Spacebar) SettingAction();
                     return;
                 }
@@ -1305,13 +1339,15 @@ namespace ComsolCli
             lines.Add(Section(true, "设置", status, inner));
             if (h >= 15) lines.Add("");
             settingY = lines.Count;
-            settingStep = settingY + 2 * SettingCount <= h - 2 ? 2 : 1;
-            for (int i = 0; i < SettingCount; i++) {
+            int[] ids = SettingIds();
+            settingStep = settingY + 2 * ids.Length <= h - 2 ? 2 : 1;
+            for (int n = 0; n < ids.Length; n++) {
+                int i = ids[n];
                 string value = SettingValue(i);
                 string bg = i == setting ? CursorBg : Surface;
                 string color = IsSwitch(i) ? (switches[i] ? Teal : Quiet) : i == Install ? Amber : Blue;
                 lines.Add(Paint(Teal, bg, true) + (i == setting ? " " + pointer + " " : "   ") +
-                    Paint(Ink, bg, i == setting) + Fit(options[i], inner - Width(value) - 5) +
+                    Paint(Ink, bg, i == setting) + Fit(SettingLabel(i), inner - Width(value) - 5) +
                     Paint(color, bg, true) + value + "  ");
                 if (settingStep == 2) lines.Add("");
             }
@@ -1554,9 +1590,13 @@ namespace ComsolCli
                 if (settings || history) {
                     if (wheel) Key(e.Wheel > 0 ? ConsoleKey.UpArrow : ConsoleKey.DownArrow, (char)0, false, false);
                     else if (settings && settingStep > 0 && x >= settingsX && x < settingsX+settingsWidth && y >= settingY &&
-                        (windowHint.Length != 0 || (y - settingY) % settingStep == 0) && (y - settingY) / settingStep < SettingCount) {
-                        setting = (y - settingY) / settingStep;
-                        SettingAction();
+                        (windowHint.Length != 0 || (y - settingY) % settingStep == 0)) {
+                        int n = (y - settingY) / settingStep;
+                        int[] ids = SettingIds();
+                        if (n >= 0 && n < ids.Length) {
+                            setting = ids[n];
+                            SettingAction();
+                        }
                     } else if (history && !settings && y >= recordY && y < recordY + recordCount) {
                         int idx = record / recordCount * recordCount + y - recordY;
                         if (idx < records.Length) { record = idx; dirty = true; }

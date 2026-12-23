@@ -1,0 +1,50 @@
+name: Windows PowerShell tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check PowerShell syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = Get-ChildItem -Path . -Recurse -File -Include *.ps1,*.psd1 |
+            Where-Object { $_.FullName -notmatch '\\dist\\' }
+          foreach ($f in $files) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) {
+              $errors | ForEach-Object { Write-Host "$($f.FullName): $_" }
+              throw "PowerShell syntax check failed: $($f.Name)"
+            }
+          }
+          Write-Host "Checked $($files.Count) PowerShell files"
+
+      - name: Run self-contained tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tests = @('tui', 'link', 'workspace', 'transfer', 'queue', 'package', 'software-log', 'mirror')
+          foreach ($name in $tests) {
+            $passed = $false
+            for ($attempt = 1; $attempt -le 2; $attempt++) {
+              Write-Host "=== $name attempt $attempt ==="
+              & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests\$name.ps1"
+              if ($LASTEXITCODE -eq 0) { $passed = $true; break }
+              Write-Warning "Test failed: $name (exit $LASTEXITCODE)"
+            }
+            if (-not $passed) { throw "Test failed after retry: $name" }
+            Write-Host "PASS suite: $name"
+          }
