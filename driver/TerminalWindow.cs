@@ -23,8 +23,6 @@ namespace ComsolCli
         static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
         [DllImport("user32")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
         [DllImport("user32")] static extern uint GetDpiForWindow(IntPtr hwnd);
-        [DllImport("user32")] static extern bool ShowWindow(IntPtr window, int command);
-        [DllImport("kernel32")] static extern uint GetConsoleProcessList([Out] uint[] ids, uint count);
         [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out Rect value, int size);
 
         public static Size WindowedSize(Size area) {
@@ -37,7 +35,6 @@ namespace ComsolCli
         {
             readonly Terminal ui;
             readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-            readonly IntPtr console;
             readonly Icon appIcon;
             Grid grid;
             Bitmap image;
@@ -104,8 +101,8 @@ namespace ComsolCli
                     }
                 }
             }
-            public Window(Terminal owner, Screen screen, IntPtr hide) {
-                ui = owner; console = hide;
+            public Window(Terminal owner, Screen screen) {
+                ui = owner;
                 Text = Product;
                 appIcon = ui.GetIcon(SystemInformation.IconSize.Width);
                 if (appIcon != null) Icon = appIcon;
@@ -167,7 +164,6 @@ namespace ComsolCli
                 // A successful start means the form has painted, not just that a thread exists.
                 Render();
                 Refresh();
-                if (console != IntPtr.Zero) ShowWindow(console,0);
                 timer.Start();
                 Activate();
                 base.OnShown(e);
@@ -278,32 +274,17 @@ namespace ComsolCli
         }
 
         Thread windowThread;
-        public bool StartWindow(bool legacyRestart) {
-            IntPtr host = GetAncestor(GetConsoleWindow(),3);
-            var cls = new StringBuilder(128);
-            if (host != IntPtr.Zero) GetClassName(host,cls,cls.Capacity);
-            bool classic = cls.ToString() == "ConsoleWindowClass";
-            bool terminal = cls.ToString() == "CASCADIA_HOSTING_WINDOW_CLASS" ||
-                !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WT_SESSION"));
-            bool launcher = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("COMSOL_TUI_LAUNCHER"));
-            bool visible = host != IntPtr.Zero && IsWindowVisible(host);
-            // A relaunch may inherit an invisible console. The desktop form can open independently.
-            if (!launcher && !legacyRestart && !terminal && !(classic && visible)) return false;
-            // v2.0 and v2.1.0 relaunch inside the previous PowerShell. Only their
-            // dedicated console has the extra waiting process. Never hide a Terminal tab.
-            IntPtr hide = IntPtr.Zero;
-            if (visible && classic && !terminal && (legacyRestart || launcher) &&
-                GetConsoleProcessList(new uint[4],4) == (legacyRestart ? 3 : 2)) hide = host;
+        public bool StartWindow() {
             bool opened = false;
             using (var started = new ManualResetEvent(false)) {
                 windowThread = new Thread(delegate() {
                     try {
                         try { SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { }
                         // Use a stable taskbar group instead of the PowerShell host's identity.
-                        if (launcher || legacyRestart) SetCurrentProcessExplicitAppUserModelID("MeaningInfinite.ComsolTui");
+                        SetCurrentProcessExplicitAppUserModelID("MeaningInfinite.ComsolTui");
                         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException,true);
-                        var screen = visible ? Screen.FromHandle(host) : Screen.FromPoint(System.Windows.Forms.Cursor.Position);
-                        using (var view = new Window(this,screen,hide)) {
+                        var screen = Screen.FromPoint(System.Windows.Forms.Cursor.Position);
+                        using (var view = new Window(this,screen)) {
                             view.Shown += delegate { opened = true; started.Set(); };
                             Application.Run(view);
                         }
@@ -311,7 +292,6 @@ namespace ComsolCli
                         if (opened) commands.Add(new UiCommand { Kind="Error", JobDir=ex.Message });
                     } finally {
                         if (!opened) started.Set();
-                        if (hide != IntPtr.Zero) ShowWindow(hide,4);
                     }
                 }) { IsBackground = true };
                 windowThread.SetApartmentState(ApartmentState.STA);

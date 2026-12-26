@@ -658,7 +658,7 @@ namespace ComsolCli
         string ManagedTitle {
             get {
                 var d=Managed;
-                return d==null?"添加设备":d.Name+"   ·   "+(d.Local?"本机权限":d.Role+"   "+d.Status);
+                return d==null||!d.Local&&!d.Paired?"添加设备":d.Name+"   ·   "+(d.Local?"本机权限":d.Role+"   "+d.Status);
             }
         }
         bool routeGrid;

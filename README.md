@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/API.md#7-变更记录"><img alt="版本 v3.0.0" src="https://img.shields.io/badge/version-v3.0.0-70DCC5?style=flat-square"></a>
+  <a href="docs/API.md#7-变更记录"><img alt="版本 v3.0.1" src="https://img.shields.io/badge/version-v3.0.1-70DCC5?style=flat-square"></a>
   <img alt="Windows PowerShell 5.1" src="https://img.shields.io/badge/Windows-PowerShell%205.1-87B7FA?style=flat-square">
   <img alt="COMSOL 6.1–6.4" src="https://img.shields.io/badge/COMSOL-6.1%E2%80%936.4-F2BE70?style=flat-square">
 </p>
@@ -35,7 +35,7 @@
 
 ## 连接多台设备
 
-1. **添加设备**　控制端按 `F3`，选「控制端」和网卡，复制邀请。计算端按 `F3`，选「计算端」并授权。每新增一条连接，两端重复一次。旧配对会自动加载。
+1. **添加设备**　在提交作业的电脑按 `F3`，选「本机作为控制端」，选择网卡，复制邀请。在运行 COMSOL 的电脑按 `F3`，选「本机作为计算端」并授权。每新增一条连接，两端重复一次。旧配对会自动加载。
 2. **选择目标**　按 `Ctrl+D` 或点击右上角设备名。选本机或在线计算端，按 `Enter` 切换。回到工作区核对右上角名称，再按 `Enter` 提交。其他连接继续同步进度并自动取回结果。
 3. **管理设备**　在列表中用方向键选中一行。按 `R` 改名，`M` 管理，`F4` 选线路，`F6` 管权限。控制端也有自己的条目，可单独授权和断开。
 
@@ -57,6 +57,6 @@
 | 关窗口，稍后再看 | `Q` 退出，后台继续计算。重开后自动接回未完成作业 |
 | 检查更新 | `F2` → 立即检查。优先用 `dist/` 里的离线更新包，联网默认直连 GitHub，可切换为镜像优先 |
 
-Windows 窗口默认最大化，保留任务栏。按 `F11` 还原或最大化。纯终端用 `run.bat -Console`，公共电脑可双击 `CPU-Check.bat` 验证 CPU 分组。面向 COMSOL 6.1–6.4，已在 6.2 和 6.4 实测导出。
+桌面窗口就绪后，双击启动时的命令行窗口会自动退出。桌面窗口默认最大化，保留任务栏。按 `F11` 还原或最大化。纯终端用 `run.bat -Console`，公共电脑可双击 `CPU-Check.bat` 验证 CPU 分组。面向 COMSOL 6.1–6.4，已在 6.2 和 6.4 实测导出。
 
 [离线更新与安装](docs/API.md#67-结果交接与安装) · [全部快捷键](docs/API.md#23-交互键) · [更新记录](docs/API.md#7-变更记录)

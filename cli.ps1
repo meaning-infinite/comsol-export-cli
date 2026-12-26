@@ -31,7 +31,7 @@ param(
 trap {
     Write-Host ''
     Write-Host ('  错误: ' + $_.Exception.Message) -ForegroundColor Red
-    if (-not $DispatchBatch -and $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected) { Read-Host '  按回车关闭' | Out-Null }
+    if (!$script:DesktopTicket -and -not $DispatchBatch -and $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected) { Read-Host '  按回车关闭' | Out-Null }
     exit 1
 }
 
@@ -173,7 +173,7 @@ function Write-BoxRows([string]$title, $rows, [string]$border = 'Cyan') {
 # 开场字标：ANSI 阴影块字（6 行）＋对角渐变（白 → 亮青 → 青 → 深青）
 # 渐变靠 24 位 ANSI 逐字符上色，需要 VT 打开；拿不到 VT 时退化成 DarkCyan 单色，字形不变。
 # 字模里 C 自带 1 格尾空、O 自带 1 格首空，所以 C 与第一个 O 之间不再额外留空（视觉间距与其它字母一致）。
-$script:CliVersion = 'v3.0.0'
+$script:CliVersion = 'v3.0.1'
 $script:CliExit = 0
 $script:ArtRows = @(
     ' ██████╗  ██████╗   ███╗   ███╗  ███████╗   ██████╗   ██╗     ',
@@ -3604,8 +3604,16 @@ function Publish-JobBatch($TerminalSession = $null) {
     return $jobs
 }
 
+# A desktop handoff has no console handles. Consume its one-shot marker before
+# starting any job controllers so their ordinary redirected CLI stays unchanged.
+$script:DesktopTicket=$env:COMSOL_TUI_DESKTOP
+$env:COMSOL_TUI_DESKTOP=$null
+if ($script:DesktopTicket -cnotmatch '^[0-9a-f]{32}$' -or $script:DesktopTicket -cne $env:COMSOL_TUI_LAUNCHER) {
+    $script:DesktopTicket=$null
+}
 $script:UseTerminal = -not ($Classic -or $DryRun -or $Resume -or $KillJob -or $Diag -or $DispatchBatch -or
-    $Mode -or $Recipe -or $ModelIndex -or $ProgressStyle -or $script:IsRedirected -or [Console]::IsInputRedirected)
+    $Mode -or $Recipe -or $ModelIndex -or $ProgressStyle -or
+    (!$script:DesktopTicket -and ($script:IsRedirected -or [Console]::IsInputRedirected)))
 if ($script:UseTerminal) {
     . (Join-Path $ScriptDir 'driver\ConsoleUi.ps1')
     Start-Terminal

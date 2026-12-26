@@ -236,6 +236,45 @@ function Stop-TerminalJob([string]$dir, $tracked) {
     } finally { $lock.Dispose() }
 }
 
+# Give the desktop its own process without a console. The caller returns only
+# after the new window is ready, so a startup failure can use the original console.
+function Start-TerminalDesktop([string]$modelsPath,[string]$batchPath,[string]$restore) {
+    $id=[guid]::NewGuid().ToString('N')
+    $arguments=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+        (Join-Path $ScriptDir 'cli.ps1'),'-Models',$modelsPath,'-ComsolPath',$batchPath,'-Cores',[string]$Cores)
+    if ($Heap) { $arguments+=@('-Heap',$Heap) }
+    # Windows PowerShell 5.1 has no ProcessStartInfo.ArgumentList.
+    $quoted=foreach ($arg in $arguments) {
+        '"' + (($arg -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+    }
+    $si=[Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'powershell.exe'),($quoted -join ' '))
+    $si.WorkingDirectory=(Get-Location).ProviderPath
+    $si.UseShellExecute=$false
+    $si.CreateNoWindow=$true
+    $si.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden
+    $si.EnvironmentVariables['COMSOL_TUI_LAUNCHER']=$id
+    $si.EnvironmentVariables['COMSOL_TUI_DESKTOP']=$id
+    $si.EnvironmentVariables['COMSOL_EXPORT_RESTORE']=$restore
+    $ready=[Threading.EventWaitHandle]::new($false,'ManualReset',('Local\ComsolDesktop-'+$id))
+    $child=$null
+    try {
+        $child=[Diagnostics.Process]::Start($si)
+        while (!$ready.WaitOne(100)) {
+            if ($child.HasExited) { return $ready.WaitOne(0) }
+        }
+        return $true
+    } finally {
+        if ($child) { $child.Dispose() }
+        $ready.Dispose()
+    }
+}
+
+function Confirm-TerminalDesktop([string]$id) {
+    # If the launcher exited early, its event disappeared. The desktop can still run.
+    $ready=[Threading.EventWaitHandle]::new($false,'ManualReset',('Local\ComsolDesktop-'+$id))
+    try { [void]$ready.Set() } finally { $ready.Dispose() }
+}
+
 function Start-Terminal {
     $restart = $env:COMSOL_EXPORT_RESTORE
     $env:COMSOL_EXPORT_RESTORE = $null
@@ -249,10 +288,12 @@ function Start-Terminal {
     $window = [Environment]::UserInteractive -and $PSVersionTable.PSEdition -eq 'Desktop' -and
         -not ($Console -or $WinWidth -or $WinDebug -or $env:SSH_CONNECTION -or $env:SSH_TTY -or
             $env:COMSOL_EXPORT_NORESIZE -eq '1' -or $env:TERM_PROGRAM)
-    if ($window) {
-        try { Import-CliRuntime -Desktop }
-        catch { $window = $false; Write-Verbose $_.Exception.Message }
+    if ($window -and !$script:DesktopTicket) {
+        try {
+            if (Start-TerminalDesktop $Models $comsolBatch $restart) { return }
+        } catch { Write-Verbose $_.Exception.Message }
     }
+    if ($script:DesktopTicket) { Import-CliRuntime -Desktop }
     Initialize-CpuGroups
     $ui = [ComsolCli.Terminal]::new($script:CliVersion, [ComsolCli.CpuGroups]::Topology())
     $controllers = [Collections.ArrayList]::new()
@@ -268,9 +309,10 @@ function Start-Terminal {
             $logging=$true
         } catch { Write-Verbose $_.Exception.Message }
         $opened = $false
-        if ($window -and $ui.PSObject.Methods['StartWindow']) {
+        if ($script:DesktopTicket) {
             try { $ui.LoadIcon((Join-Path $ScriptDir 'assets/comsol-tui.ico')) } catch { Write-Verbose $_.Exception.Message }
-            try { $opened = $ui.StartWindow($legacyRestart) } catch { Write-Verbose $_.Exception.Message }
+            $opened=$ui.StartWindow()
+            if (!$opened) { throw '桌面窗口启动失败' }
         }
         if (-not $opened -and -not $ui.Start()) { $script:UseTerminal = $false; return }
         if ($logging) { [ComsolCli.SoftwareLog]::Info('tui.ready') }
@@ -289,6 +331,7 @@ function Start-Terminal {
             if ($logging) { [ComsolCli.SoftwareLog]::Failure('devices.load_failed',$_.Exception) }
             $ui.Notify('设备列表未加载，请检查配对目录和 Windows PowerShell 环境')
         }
+        if ($script:DesktopTicket) { Confirm-TerminalDesktop $script:DesktopTicket }
         $last = $null
         $controllerPoll = [datetime]::MinValue
         $poll = [datetime]::MinValue
@@ -430,6 +473,13 @@ function Start-Terminal {
         }
     }
     if ($updates.Restart) {
+        # The original batch has already exited for desktop windows.
+        if ($script:DesktopTicket) {
+            if (!(Start-TerminalDesktop $Models $comsolBatch $saveName)) {
+                [void][Windows.Forms.MessageBox]::Show('更新已完成，请重新打开 run.bat。','COMSOL 控制中台')
+            }
+            return
+        }
         # The batch launcher can replace this PowerShell process instead of nesting
         # another console client. Jobs run in independent controller processes.
         if ($managed) { $script:CliExit = 75; return }

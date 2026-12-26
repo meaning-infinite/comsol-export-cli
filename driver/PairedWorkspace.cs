@@ -152,7 +152,7 @@ namespace ComsolCli {
                     w.Write(ep.Address.GetAddressBytes());w.Write((ushort)ep.Port);w.Write(pin);w.Write(secret);
                     invitation=Signature+Convert.ToBase64String(stream.ToArray());
                 }
-                Display("invite","控制端 · 等待配对","复制邀请后，在运行 COMSOL 的电脑按 F3。","复制邀请","取消");
+                Display("invite","本机作为控制端 · 等待配对","复制邀请后，在另一台电脑按 F3，选「本机作为计算端」。","复制邀请","取消");
             }else Display("waiting","控制端 · 等待计算端","计算端按 F4 恢复校园直连。若本机地址已更换，请在计算端粘贴新地址。","停止连接","网络线路");
             DateTime until=DateTime.UtcNow.AddMinutes(3);
             int failures=0;

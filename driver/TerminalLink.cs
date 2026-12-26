@@ -104,7 +104,7 @@ namespace ComsolCli {
                 }
             }
             if(names.Count==0)throw new IOException();
-            Display("address","控制端 · 选择接收连接的网卡",paired?"选择新地址，保留原配对。":"只监听选中的地址，邀请有效期 3 分钟。",names.ToArray());
+            Display("address","本机作为控制端 · 选择接收连接的网卡",paired?"选择新地址，保留原配对。":"只监听选中的地址，邀请有效期 3 分钟。",names.ToArray());
         }
         static string Clean(string s) {
             var b=new StringBuilder();
@@ -171,9 +171,9 @@ namespace ComsolCli {
                     if(stage=="start"&&index==0){Interfaces();return;}
                     if(stage=="start"){
                         string code=Clipboard.GetText().Trim();
-                        if(!code.StartsWith(Signature,StringComparison.Ordinal)||code.Length>240){note="剪贴板没有邀请。先在控制端点「复制邀请」。";revision++;return;}
+                        if(!code.StartsWith(Signature,StringComparison.Ordinal)||code.Length>240){note="剪贴板没有邀请。先在另一台电脑点「复制邀请」。";revision++;return;}
                         pendingInvite=code;
-                        Display("grant","计算端 · 确认授权","对方可在专属目录提交作业和取回结果。Agent 默认关闭。","取消","授权并连接");return;
+                        Display("grant","本机作为计算端 · 确认授权","对方可在专属目录提交作业和取回结果。Agent 默认关闭。","取消","授权并连接");return;
                     }
                     if(stage=="address"){
                         IPAddress ip=addresses[index];
@@ -192,7 +192,7 @@ namespace ComsolCli {
                         data.SetText(invitation,TextDataFormat.UnicodeText);
                         data.SetData("ExcludeClipboardContentFromMonitorProcessing",false,new MemoryStream(new byte[4]));
                         Clipboard.SetDataObject(data,true,3,60);copied=invitation;
-                        note=stage=="invite"?"到计算端，按 F3 选择「计算端」。":"到计算端点「粘贴新地址」。";
+                        note=stage=="invite"?"在另一台电脑按 F3，选「本机作为计算端」。":"到计算端点「粘贴新地址」。";
                         revision++;return;
                     }
                     if(stage=="ready"&&index==0){
@@ -211,7 +211,7 @@ namespace ComsolCli {
                     }
                     Dispose();
                 } catch(Exception) {
-                    note=stage=="start"?"先从控制端复制邀请。":"操作未完成，请检查剪贴板或本机目录。";revision++;
+                    note=stage=="start"?"先从另一台电脑复制邀请。":"操作未完成，请检查剪贴板或本机目录。";revision++;
                 }
             }
         }

@@ -56,6 +56,10 @@ try {
     Invoke-HubKey Add
     $draft=Get-HubInvitation $hub
     Assert-Hub ($draft.Id -eq $ui.ManagedDeviceId -and $hub.Devices.Count -eq 2 -and $draft.Screen.Choices.Count -eq 2) 'F3 resumes the unfinished pairing'
+    $page=$ui.Frame(112,25) -join ' '
+    Assert-Hub ($draft.Screen.Status -eq '本机在这次连接中做什么？' -and
+        $draft.Screen.Choices[0].StartsWith('本机作为控制端') -and $draft.Screen.Choices[1].StartsWith('本机作为计算端') -and
+        $page.Contains('本机作为控制端') -and $page.Contains('本机作为计算端') -and !$page.Contains('新设备')) 'F3 names this computer and preserves host/join order'
     $ui.SetManagedDevice('')
     Rename-HubDevice $hub $hub.Devices.local '笔记本'
     $a=New-PeerFixture '实验室 A' $true

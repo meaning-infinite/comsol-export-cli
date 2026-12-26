@@ -185,7 +185,7 @@ try {
         Add-Type -AssemblyName System.Windows.Forms
         $screen = [Windows.Forms.Screen]::PrimaryScreen
         $type = $ui.GetType().GetNestedType('Window','NonPublic')
-        $form = [Activator]::CreateInstance($type,@($ui,$screen,[IntPtr]::Zero))
+        $form = [Activator]::CreateInstance($type,@($ui,$screen))
         try {
             $form.Render()
             $key = $type.GetMethod('OnKeyDown',[Reflection.BindingFlags]'Instance,NonPublic')
