@@ -24,6 +24,8 @@ namespace ComsolCli {
             return a.Length==4&&(a[0]==10||a[0]==172&&a[1]>=16&&a[1]<=31||
                 a[0]==192&&a[1]==168||a[0]==100&&a[1]>=64&&a[1]<128);
         }
+        // Only a compute-side selection may await a local system-assigned port.
+        bool ValidReceiverPort(int port){return port>=1024||!personal&&port==0;}
         void LoadRoute(){
             reverse=null;networkId="";sourceAddress=null;
             if(profile==null||!File.Exists(profile+".route"))return;
@@ -31,7 +33,7 @@ namespace ComsolCli {
             using(var r=new BinaryReader(new MemoryStream(plain))){
                 if(r.ReadString()!=workspace)return;
                 IPAddress ip=new IPAddress(ReadBytes(r,4));int port=r.ReadUInt16();
-                if(!Internal(ip)||port<1024)throw new InvalidDataException();
+                if(!Internal(ip)||!ValidReceiverPort(port))throw new InvalidDataException();
                 reverse=new IPEndPoint(ip,port);networkId=r.ReadString();
                 if(r.BaseStream.Position<r.BaseStream.Length){
                     sourceAddress=new IPAddress(ReadBytes(r,4));
@@ -43,7 +45,7 @@ namespace ComsolCli {
             if(!paired||String.IsNullOrEmpty(workspace))throw new InvalidOperationException();
             string file=profile+".route",tmp=file+"."+Guid.NewGuid().ToString("N");
             if(ep==null){File.Delete(file);reverse=null;networkId="";sourceAddress=null;return;}
-            if(!Internal(ep.Address)||ep.Port<1024||address!=null&&(id==""||!Internal(address)))throw new InvalidDataException();
+            if(!Internal(ep.Address)||!ValidReceiverPort(ep.Port)||address!=null&&(id==""||!Internal(address)))throw new InvalidDataException();
             try{
                 using(var mem=new MemoryStream())
                 using(var w=new BinaryWriter(mem)){
@@ -131,7 +133,7 @@ namespace ComsolCli {
                     AddRoute(options,"adapter","飞连  ·  更换出站网卡");
                     AddRoute(options,"exclude","飞连  ·  复制 TUN 排除地址");
                     AddRoute(options,"rule","飞连  ·  复制规则模式直连条目");
-                }else AddRoute(options,"copyVpn","飞连  ·  复制线路给控制端");
+                }else if(reverse.Port!=0)AddRoute(options,"copyVpn","飞连  ·  复制线路给控制端");
             }
             Display("routes",Role+"    "+(online?"已连接":"已选")+" · "+RouteName,
                 RouteHint(),options.ToArray());
@@ -210,9 +212,18 @@ namespace ComsolCli {
                 if(online&&proposed.Equals(reverse)&&networkIds[index]==networkId&&Object.Equals(addresses[index],sourceAddress)){Home();return;}
                 UseRoute(proposed,networkIds[index],addresses[index]);return;
             }
-            UseRoute(new IPEndPoint(addresses[index],CampusEndpoint().Port),"",null);
+            SelectReceiver(addresses[index]);
+        }
+        void SelectReceiver(IPAddress address){
+            if(reverse!=null&&reverse.Address.Equals(address)&&(online||backgroundWait!=null)){
+                Home();return;
+            }
+            // Independent controllers may have identical campus ports. Port zero is a
+            // local, pending selection until the worker binds an exclusive listener.
+            UseRoute(new IPEndPoint(address,0),"",null);
         }
         void CopyRoute(){
+            if(reverse==null||reverse.Port==0)return;
             CopySetting(RoutePrefix+reverse,"线路已复制。在控制端按 F4，点「粘贴计算端线路」。");
         }
         void BindAdapter(TcpClient client){
@@ -236,6 +247,7 @@ namespace ComsolCli {
                 if(fail==0)Display("waiting","控制端 · 正在连接计算端",networkId==""?"由系统选择出站网卡。":"使用指定的出站地址。","停止连接","网络线路");
                 try{
                     using(peer=new TcpClient(AddressFamily.InterNetwork)){
+                        if(stopped)return;
                         BindAdapter(peer);
                         var ar=peer.BeginConnect(reverse.Address,reverse.Port,null,null);
                         using(var done=ar.AsyncWaitHandle){
@@ -262,13 +274,16 @@ namespace ComsolCli {
                 }catch(TimeoutException){
                     Display("waiting","控制端 · 正在重试","等待 30 秒未接通，请检查 VPN 的访问范围。","停止连接","网络线路");
                 }
-                for(int i=0;i<Math.Min(150,10<<Math.Min(4,fail++))&&!stopped;i++)Thread.Sleep(100);
+                WaitBeforeRetry(fail++);
             }
         }
         void ReverseListen(byte[] pin,byte[] secret){
-            listener=new TcpListener(reverse);listener.ExclusiveAddressUse=true;
-            if(stopped)return;
-            listener.Start(2);
+            lock(gate){
+                if(stopped)return;
+                listener=new TcpListener(reverse);listener.ExclusiveAddressUse=true;
+                listener.Start(2);
+                if(reverse.Port==0)SaveRoute((IPEndPoint)listener.LocalEndpoint,"");
+            }
             int rejected=0;
             while(!stopped){
                 Display("vpnListen","计算端 · 等待控制端","首次使用此线路时，将地址复制给控制端。","复制线路","停止连接","网络线路");

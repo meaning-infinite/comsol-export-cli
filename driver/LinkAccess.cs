@@ -46,10 +46,12 @@ namespace ComsolCli {
         public int AccessRevision {get;private set;}
         public int RemoteMask {get{return peerMask;}}
         public bool Allows(int operation,bool agent) {
-            if(operation<0||operation>5||operation==2&&modelScope!="")return false;
-            if(operation>=4&&agent)return false;
-            int access=operation==0?Inspect:operation==3||operation==5?Download:Submit;
-            return (peerMask&access)!=0 && (!agent||(agentMask&access)!=0);
+            lock(gate){
+                if(operation<0||operation>5||operation==2&&modelScope!="")return false;
+                if(operation>=4&&agent)return false;
+                int access=operation==0?Inspect:operation==3||operation==5?Download:Submit;
+                return (peerMask&access)!=0 && (!agent||(agentMask&access)!=0);
+            }
         }
         public void ConfigurePaths(string root){
             lock(gate){
@@ -184,8 +186,18 @@ namespace ComsolCli {
             else if(paired)Saved("已保存配对");
             else StartPage();
         }
+        bool pairingOnly;
+        public void BeginPairing(){
+            lock(gate){
+                if(stopped||paired||stage!="start"||pairingOnly)return;
+                pairingOnly=true;
+                StartPage();
+            }
+        }
         void StartPage(){
-            Display("start","设置本机用途","只需首次配对。先在控制端生成邀请。","控制端    从这里提交作业","计算端    在这里运行 COMSOL","Agent 权限");
+            var options=new List<string>{"控制端    从这里提交作业","计算端    在这里运行 COMSOL"};
+            if(!pairingOnly)options.Add("Agent 权限");
+            Display("start","设置本机用途","只需首次配对。先在控制端生成邀请。",options.ToArray());
         }
         void Browse(string kind,string root,string current){
             if(!Directory.Exists(root))Directory.CreateDirectory(root);

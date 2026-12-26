@@ -253,6 +253,10 @@ namespace ComsolCli {
             byte[] a=r.ReadBytes(count);if(a.Length!=count)throw new EndOfStreamException();return a;
         }
         const int IdleTimeout=8000,TransferTimeout=240000;
+        void WaitBeforeRetry(int attempt){
+            int delay=Math.Min(150,10<<Math.Min(4,attempt));
+            for(int i=0;i<delay&&!stopped;i++)Thread.Sleep(100);
+        }
         static void Configure(TcpClient c){
             c.NoDelay=true;c.SendTimeout=c.ReceiveTimeout=12000;
             // Long file approval waits still need TCP to notice a vanished peer.
@@ -476,10 +480,7 @@ namespace ComsolCli {
                 online=false;Latency="";
                 LogLink("link.interrupted","failed",ex,"reconnects",reconnects);
                 if(leaving||++reconnects>12)throw;
-                lock(gate){
-                    answer=source=destination="";
-                    Display("waiting",Role+" · 已掉线","自动重连中。未确认的作业请先查进度。","停止连接","网络线路");
-                }
+                Display("waiting",Role+" · 已掉线","自动重连中。未确认的作业请先查进度。","停止连接","网络线路");
                 return true;
             }
             finally{

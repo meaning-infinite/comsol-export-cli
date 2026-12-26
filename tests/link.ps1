@@ -34,7 +34,165 @@ namespace ComsolCli {
             Wait(b,"ready");Wait(a,"ready");
             if(!a.note.Contains("校验")||!b.note.Contains("校验"))throw new Exception("no ACK");
         }
+        static TerminalLink FixtureLink(string root,string device,bool first){
+            string dir=Directory.CreateDirectory(Path.Combine(root,device)).FullName;
+            string name=first?"device.pair":"device-"+Guid.NewGuid().ToString("N")+".pair";
+            var link=new TerminalLink(dir,Path.Combine(dir,name),false);
+            link.BeginPairing();link.Home();
+            if(link.Read(-1).Choices.Length!=2)throw new Exception("pairing must only offer roles");
+            return link;
+        }
+        static TerminalLink Reopen(TerminalLink link){
+            if(!link.ReopenRoute||!link.Stopped)throw new Exception("route selection did not stop its own link");
+            link.WaitForClose();
+            var next=new TerminalLink(link.folder,link.profile,true);
+            if(next.Workspace!=link.Workspace||next.Personal!=link.Personal||next.RemoteMask!=link.RemoteMask){
+                next.Dispose();
+                throw new Exception("pair identity or permissions not available on resume");
+            }
+            return next;
+        }
+        static WorkspaceRequest Incoming(TerminalLink link){
+            for(int i=0;i<250;i++){
+                WorkspaceRequest q=link.Take();
+                if(q!=null)return q;
+                Thread.Sleep(20);
+            }
+            throw new Exception("missing request / "+link.stage);
+        }
+        static WorkspaceRequest Reply(TerminalLink link,bool accepted){
+            Wait(link,"ready");
+            WorkspaceRequest q=link.Finish();
+            if(q==null||q.Accepted!=accepted)throw new Exception("wrong reply / "+link.note);
+            return q;
+        }
+        static void CheckFrame(TerminalLink link,string expected){
+            for(int i=0;i<250;i++){
+                string value=link.Snapshot();
+                if(value==expected)return;
+                if(value!="")throw new Exception("snapshot crossed devices");
+                Thread.Sleep(20);
+            }
+            throw new Exception("snapshot timeout / "+link.stage);
+        }
+        // A controls X and Y while B also controls X. All six endpoints are live.
+        static void MultiLink(string root){
+            var c=new[]{FixtureLink(root,"A",true),FixtureLink(root,"A",false),FixtureLink(root,"B",true)};
+            var w=new[]{FixtureLink(root,"X",true),FixtureLink(root,"Y",true),FixtureLink(root,"X",false)};
+            try{
+                foreach(var control in c){
+                    control.personal=true;
+                    control.Start(delegate{control.Host(IPAddress.Loopback);});
+                }
+                for(int i=0;i<3;i++){
+                    Wait(c[i],"invite");
+                    var worker=w[i];string code=c[i].invitation;
+                    worker.Start(delegate{worker.Join(code);});
+                }
+                for(int i=0;i<3;i++){Wait(w[i],"ready");Wait(c[i],"ready");}
+                if(w[0].PairRoot==w[2].PairRoot||c[0].Workspace==c[1].Workspace)throw new Exception("shared identity");
+
+                // Revoke only B's write permission. Reopen the two X routes while
+                // their original campus ports remain bound on this same machine.
+                w[2].Choose(w[2].revision,1);w[2].Choose(w[2].revision,1);
+                w[2].Navigate(w[2].revision,0,1);
+                if(w[2].Allows(4,false)||!w[0].Allows(4,false))throw new Exception("wrong per-pair grant");
+                foreach(int i in new[]{0,2}){
+                    lock(w[i].gate)w[i].SelectReceiver(IPAddress.Loopback);
+                    w[i]=Reopen(w[i]);
+                }
+                foreach(int i in new[]{0,2}){
+                    Wait(w[i],"vpnListen");
+                    var ep=w[i].reverse;
+                    if(ep.Port<1024||!ep.Equals(w[i].listener.LocalEndpoint))throw new Exception("unbound reverse port");
+                    using(var saved=new TerminalLink(w[i].folder,w[i].profile,false)){
+                        saved.LoadRoute();
+                        if(!ep.Equals(saved.reverse))throw new Exception("reverse port not saved");
+                    }
+                    lock(c[i].gate)c[i].UseRoute(ep,"",null);
+                    c[i]=Reopen(c[i]);
+                }
+                if(w[0].reverse.Equals(w[2].reverse)||w[1].reverse!=null)throw new Exception("route collision");
+                for(int i=0;i<3;i++){
+                    Wait(c[i],"ready");Wait(w[i],"ready");
+                    w[i].Publish("worker-"+i);
+                }
+                for(int i=0;i<3;i++)CheckFrame(c[i],"worker-"+i);
+
+                // Keep requests outstanding simultaneously, reply in a different order.
+                string shared=Path.Combine(root,"downloads");
+                var requests=new WorkspaceRequest[3];
+                for(int i=0;i<3;i++){
+                    if(!c[i].Queue(new WorkspaceRequest{Action=3,Job="same",LocalFolder=shared}))throw new Exception("concurrent download");
+                }
+                for(int i=0;i<3;i++){
+                    requests[i]=Incoming(w[i]);
+                    if(requests[i].Job!="same")throw new Exception("job id");
+                    string output=Directory.CreateDirectory(Path.Combine(w[i].PairRoot,"output","same")).FullName;
+                    File.WriteAllText(Path.Combine(output,"same.csv"),"worker-"+i);
+                    requests[i].LocalFolder=output;
+                }
+                foreach(int i in new[]{2,0,1}){requests[i].Accepted=true;requests[i].Completed=true;}
+                for(int i=0;i<3;i++){
+                    string path=Path.Combine(Reply(c[i],true).LocalFolder,"same.csv");
+                    if(File.ReadAllText(path)!="worker-"+i)throw new Exception("wrong result");
+                }
+                if(!c[2].Queue(new WorkspaceRequest{Action=3,Job="same",LocalFolder=shared}))throw new Exception("cross-scope download");
+                var wrong=Incoming(w[2]);
+                wrong.LocalFolder=requests[0].LocalFolder;wrong.Accepted=true;wrong.Completed=true;
+                Reply(c[2],false);
+
+                // Drop only X/A. Both other peers must still handle file traffic.
+                c[0].peer.Client.Shutdown(System.Net.Sockets.SocketShutdown.Both);
+                string src=Path.Combine(root,"same.bin");
+                File.WriteAllText(src,"isolated");
+                foreach(int i in new[]{1,2}){
+                    if(!c[i].Queue(new WorkspaceRequest{Action=4,LocalFile=src}))throw new Exception("file queue");
+                }
+                var allowed=Incoming(w[1]);
+                if(allowed.SavedFile!=Path.Combine(w[1].PairRoot,"inbox","same.bin"))throw new Exception("wrong inbox");
+                allowed.Completed=true;
+                Reply(c[1],true);Reply(c[2],false);
+                if(w[2].Take()!=null||Directory.Exists(Path.Combine(w[2].PairRoot,"inbox")))throw new Exception("unauthorized inbox");
+                for(int i=0;i<250&&c[0].reconnects==0;i++)Thread.Sleep(20);
+                Wait(c[0],"ready");Wait(w[0],"ready");
+                for(int i=0;i<3;i++){
+                    if(c[i].reconnects!=(i==0?1:0)||w[i].reconnects!=c[i].reconnects)throw new Exception("recovery affected sibling link");
+                }
+                CheckFrame(c[0],"worker-0");
+                // Two uploads to X have the same name. Revoking B's grant while its
+                // receipt is pending must remove only the file from B's own inbox.
+                w[2].Choose(w[2].revision,1);w[2].Choose(w[2].revision,1);
+                w[2].Navigate(w[2].revision,0,1);
+                foreach(int i in new[]{0,2}){
+                    if(!c[i].Queue(new WorkspaceRequest{Action=4,LocalFile=src}))throw new Exception("parallel uploads");
+                }
+                var keep=Incoming(w[0]);var revoke=Incoming(w[2]);
+                string rejected=revoke.SavedFile;
+                if(keep.SavedFile==rejected||!File.Exists(rejected))throw new Exception("inbox collision");
+                lock(w[2].gate){w[2].peerMask&=~Submit;w[2].SavePermissions();}
+                revoke.Result="已保存到计算端："+rejected;
+                revoke.Completed=true;keep.Completed=true;
+                if(!Reply(c[2],false).Result.Contains("未授权"))throw new Exception("stale receipt");
+                Reply(c[0],true);
+                if(File.Exists(rejected)||File.ReadAllText(keep.SavedFile)!="isolated")throw new Exception("cross-device revoke");
+                c[2].Choose(c[2].revision,4);Wait(c[2],"saved");Wait(w[2],"saved");
+                w[2].Choose(w[2].revision,1);w[2].Choose(w[2].revision,1);
+                if(File.Exists(w[2].profile)||File.Exists(w[2].PolicyFile)||File.Exists(w[2].profile+".route")||
+                   !File.Exists(w[0].profile+".route")||!File.Exists(c[2].profile))throw new Exception("wrong pairing removed");
+                for(int i=0;i<2;i++){w[i].Publish("still-"+i);CheckFrame(c[i],"still-"+i);}
+                Console.WriteLine("PASS 2 controllers x 2 workers, 3 simultaneous TLS links, direct and reverse routes, same-name downloads, permission isolation, reconnect and forget");
+            }catch{
+                foreach(var links in new[]{c,w})foreach(var link in links)
+                    Console.WriteLine(link.stage+" / "+link.status+" / "+link.note);
+                throw;
+            }finally{
+                foreach(var links in new[]{c,w})foreach(var link in links)link.Dispose();
+                foreach(var links in new[]{c,w})foreach(var link in links)link.WaitForClose();
+            }
+        }
         public static void Test(string root){
+            MultiLink(Path.Combine(root,"multi"));
             foreach(string bad in new[]{"../x.csv","test.exe","C:/fake.csv","x.mph","NUL.txt","a\\b.csv","x.csv:ext"}){
                 try{new Batch().Add(bad,1,false);throw new Exception("invalid path");}
                 catch(InvalidDataException){}

@@ -23,18 +23,21 @@ namespace ComsolCli {
             profile=file;
             if(!File.Exists(file))return;
             paired=true;
-            if(resume)ConnectSaved();
-            else {
-                try {
-                    byte[] data=ProtectedData.Unprotect(File.ReadAllBytes(file),Purpose,DataProtectionScope.CurrentUser);
-                    try{
-                        using(var r=new BinaryReader(new MemoryStream(data))){
-                            workspace=new Guid(ReadBytes(r,16)).ToString("N");personal=r.ReadBoolean();
-                        }
-                    }finally{Array.Clear(data,0,data.Length);}
-                    Saved("配对已保留");
-                }catch(Exception){Saved("配对信息无法读取，请取消配对并重新连接。");}
-            }
+            // The device list must know the role and permissions before any worker runs.
+            try {
+                byte[] data=ReadProfile();
+                try{
+                    using(var r=new BinaryReader(new MemoryStream(data))){
+                        workspace=new Guid(ReadBytes(r,16)).ToString("N");personal=r.ReadBoolean();
+                    }
+                }finally{Array.Clear(data,0,data.Length);}
+                LoadPermissions();
+                if(resume)ConnectSaved();else Saved("配对已保留");
+            }catch(Exception){Saved("配对信息无法读取，请取消配对并重新连接。");}
+        }
+        byte[] ReadProfile(){
+            if(new FileInfo(profile).Length>65536)throw new InvalidDataException();
+            return ProtectedData.Unprotect(File.ReadAllBytes(profile),Purpose,DataProtectionScope.CurrentUser);
         }
         void Saved(string message){
             Display("saved",Role+" · 已配对",message,"重新连接","取消配对",personal?"更换直连网卡":"粘贴新地址",personal?"Agent 权限":"访问范围与 Agent 权限","网络线路");
@@ -93,12 +96,12 @@ namespace ComsolCli {
             leaving=false;reconnects=0;Latency="";
             Display("waiting","连接中","正在恢复已配对的设备","停止连接");
             Start(delegate{
-                if(new FileInfo(profile).Length>65536)throw new InvalidDataException();
-                byte[] plain=ProtectedData.Unprotect(File.ReadAllBytes(profile),Purpose,DataProtectionScope.CurrentUser);
+                byte[] plain=ReadProfile();
                 byte[] pin,secret,pfx;IPEndPoint ep;
                 try{
                     using(var r=new BinaryReader(new MemoryStream(plain))){
-                        workspace=new Guid(ReadBytes(r,16)).ToString("N");personal=r.ReadBoolean();
+                        if(new Guid(ReadBytes(r,16)).ToString("N")!=workspace||r.ReadBoolean()!=personal)
+                            throw new InvalidDataException();
                         var ip=new IPAddress(ReadBytes(r,4));int port=r.ReadUInt16();
                         if(!ValidAddress(ip)||port<1024)throw new InvalidDataException();
                         ep=new IPEndPoint(ip,port);pin=ReadBytes(r,32);secret=ReadBytes(r,32);
@@ -108,7 +111,10 @@ namespace ComsolCli {
                     }
                 }finally{Array.Clear(plain,0,plain.Length);}
                 try {
-                    LoadPermissions();LoadRoute();
+                    lock(gate){
+                        if(stopped)return;
+                        LoadPermissions();LoadRoute();
+                    }
                     if(personal){
                         using(var cert=new X509Certificate2(pfx,(string)null,X509KeyStorageFlags.UserKeySet)){
                             if(!Same(pin,Hash(cert.RawData)))throw new AuthenticationException();
@@ -132,10 +138,12 @@ namespace ComsolCli {
             }
         }
         void Listen(IPEndPoint bind,X509Certificate2 cert,byte[] pfx,byte[] secret,bool known){
-            listener=new TcpListener(bind);
-            listener.ExclusiveAddressUse=true;
-            if(stopped)return;
-            listener.Start(2);
+            lock(gate){
+                if(stopped)return;
+                listener=new TcpListener(bind);
+                listener.ExclusiveAddressUse=true;
+                listener.Start(2);
+            }
             var ep=(IPEndPoint)listener.LocalEndpoint;
             byte[] pin=Hash(cert.RawData);
             if(!known){
@@ -221,8 +229,7 @@ namespace ComsolCli {
                 }catch(SocketException){if(!known)throw;}
                 catch(TimeoutException){if(!known)throw;}
                 Display("waiting","计算端 · 等待控制端","正在重试。控制端按 F4 恢复校园直连，地址变更后须重新粘贴。","停止连接","网络线路");
-                int delay=Math.Min(150,10<<Math.Min(4,retry++));
-                for(int i=0;i<delay&&!stopped;i++)Thread.Sleep(100);
+                WaitBeforeRetry(retry++);
             }
         }
     }
@@ -259,8 +266,8 @@ namespace ComsolCli {
         }
         void ResetExchange(){
             lock(gate){
-                incoming=null;lastSent=received="";
-                if(request!=null){request.Result="连接中断，请核对远程进度。";finished=request;request=null;}
+                incoming=null;lastSent=received=answer=source=destination="";
+                if(request!=null){request.Accepted=false;request.Result="连接中断，请核对远程进度。";finished=request;request=null;}
             }
         }
         static void PutText(BinaryWriter w,string value){
@@ -493,6 +500,9 @@ namespace ComsolCli {
             }
             if(frame.Length!=0)lock(gate)received=frame;
         }
+        static string FileDenied(bool agent){
+            return agent?"Agent 不可使用文件传输":"计算端当前未授权此文件操作";
+        }
         void ServerExchange(BinaryReader r,BinaryWriter w){
             r.BaseStream.ReadTimeout=IdleTimeout;
             int wire=r.ReadByte();
@@ -538,7 +548,7 @@ namespace ComsolCli {
                     }
                     if(!allowed){
                         q.Accepted=false;q.Completed=true;
-                        q.Result=agent?"Agent 不可使用文件传输":"计算端当前未授权此文件操作";
+                        q.Result=FileDenied(agent);
                     }else if(!saved){
                         if(incomingPath!=null){try{File.Delete(incomingPath);}catch{}}
                         LogLink("transfer.save","failed",setupError!=null?setupError:receiveFailure);
@@ -565,8 +575,7 @@ namespace ComsolCli {
                 if(op>=4){
                     if(!Allows(op,agent)){
                         q.Accepted=false;q.Completed=true;
-                        if(String.IsNullOrEmpty(q.Result))
-                            q.Result=agent?"Agent 不可使用文件传输":"计算端当前未授权此文件操作";
+                        q.Result=FileDenied(agent);
                     }else if(wire==6){
                         if(q.Accepted)lock(gate)incoming=q;
                         else q.Completed=true;
@@ -579,15 +588,16 @@ namespace ComsolCli {
                     Thread.Sleep(30);
                 }
                 if(stopped)throw new IOException();
+                if(!Allows(op,agent)){
+                    q.Accepted=false;
+                    if(op>=4)q.Result=FileDenied(agent);
+                }
                 LogLink("workspace.dispatch",q.Accepted?"ok":"rejected",null,
                     "job_id",q.Job,"duration_ms",dispatch.ElapsedMilliseconds);
                 Batch result=null;
-                if(!Allows(op,agent)){
-                    q.Accepted=false;
-                    if(wire==6&&!String.IsNullOrEmpty(q.SavedFile)){
-                        try{File.Delete(q.SavedFile);}catch{}
-                        q.SavedFile=null;
-                    }
+                if(wire==6&&!q.Accepted&&incomingPath!=null&&q.SavedFile!=null){
+                    try{File.Delete(incomingPath);}catch{}
+                    q.SavedFile=null;
                 }
                 if(op==3&&q.Accepted){
                     try{result=Batch.Load(PermittedResult(q.LocalFolder),false);}catch(Exception ex){LogLink("transfer.prepare","failed",ex);q.Accepted=false;}
@@ -641,8 +651,11 @@ namespace ComsolCli {
                 }
             }
             string frame;
-            lock(gate)frame=Allows(0,false)?published:"{\"Restricted\":true}";
-            PutText(w,frame==lastSent?"":frame);lastSent=frame;
+            lock(gate){
+                frame=Allows(0,false)?published:"{\"Restricted\":true}";
+                if(frame==lastSent)frame="";else lastSent=frame;
+            }
+            PutText(w,frame);
         }
     }
 }
