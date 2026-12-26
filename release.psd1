@@ -9,7 +9,7 @@
         '示例-模块.psd1' = '401771f546640ba5823c66074eb191b203d549c429bca7a23eb39c355d2448b9'
     }
     Required = @('driver/Launch.bat','driver/Start-Cli.ps1','driver/ConsoleUi.cs','driver/TerminalWindow.cs','driver/TerminalTheme.cs','driver/ConsoleUi.ps1','driver/TerminalState.ps1','driver/TerminalUpdates.ps1','driver/Submission.ps1','driver/CpuGroups.cs','driver/CpuPlacement.ps1','driver/SweepProgress.cs','driver/terminal-profile.json','driver/Invoke-BatchSolve.ps1','driver/ExportDriver.java','driver/ExportDriver.class','driver/ExportDriver$Handler.class',
-        'driver/TerminalLink.cs','driver/PairedWorkspace.cs','driver/Workspace.ps1','driver/SoftwareLog.cs',
+        'driver/TerminalLink.cs','driver/PairedWorkspace.cs','driver/Workspace.ps1','driver/DeviceHub.ps1','driver/SoftwareLog.cs',
         'driver/LinkAccess.cs','driver/LinkRoutes.cs','driver/AgentControl.ps1','driver/AgentMcp.ps1','driver/AgentPipe.cs',
         'driver/PerformanceLog.cs','driver/ExportDriver$Job.class','driver/ExportDriver$SolUse.class','driver/ExportDriver$CsvStream.class',
         'driver/ExportDriver$SliceSink.class','driver/ExportDriver$JobFailure.class','driver/ModelArchive.ps1',
@@ -18,5 +18,5 @@
         'docs/COMSOL-API.md','recipes/README.md','recipes/99_求解器历史记录导出.psd1','recipes/01_波长域通用大表.psd1',
         'recipes/02_特征频率通用大表.psd1','recipes/80_20261119_候选共振细扫_共振场图导出.psd1',
         'recipes/example_模块.psd1','recipes/example_多模块全导出.psd1','assets/banner.png','assets/screenshot.jpg','assets/progress-compact.png',
-        'assets/comsol-tui.ico','assets/terminal-create.png','assets/terminal-progress.png','assets/terminal-archive.png','assets/terminal-settings.png')
+        'assets/comsol-tui.ico','assets/terminal-devices.png','assets/terminal-create.png','assets/terminal-progress.png','assets/terminal-archive.png','assets/terminal-settings.png')
 }

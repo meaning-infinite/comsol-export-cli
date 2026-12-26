@@ -1,15 +1,15 @@
 ﻿#requires -Version 5.1
 # Runs on the TUI controller thread. No agent-provided paths or command lines.
-function Get-AgentModels($remoteFrame) {
+function Get-AgentModels($remoteFrame,$scope) {
     foreach ($m in @(Get-ModelFiles $Models)) {
         if ((!$remoteFrame -or $remoteFrame.AllowUpload) -and !$m.Missing -and $m.Name -match '\.mph$' -and [ComsolCli.TerminalLink]::AllowedFile($Models,$m.FullName)) {
             $stamp=[IO.File]::GetLastWriteTimeUtc($m.FullName).Ticks
-            @{id=(Get-WorkspaceJobId ("local|"+$m.FullName+"|"+$stamp));name=$m.Name;source='local';item=$m}
+            @{id=(Get-WorkspaceJobId ($scope+"|local|"+$m.FullName+"|"+$stamp));name=$m.Name;source='local';item=$m}
         }
     }
     foreach ($m in $remoteFrame.Models) {
         if ($m.Id -cmatch '^模型_\d{8}_\d{6}_[0-9a-f]{8}$') {
-            @{id=(Get-WorkspaceJobId ('remote|'+$m.Id));name=(ConvertTo-WorkspaceText $m.Name);source='remote';item=$m}
+            @{id=(Get-WorkspaceJobId ($scope+'|remote|'+$m.Id));name=(ConvertTo-WorkspaceText $m.Name);source='remote';item=$m}
         }
     }
 }
@@ -56,15 +56,42 @@ function Read-AgentTable($folder,$p) {
     } finally { $reader.Dispose() }
 }
 
-function Invoke-AgentCommand($call,$agent,$link,$state,$session,$ui,$controllers) {
+function Invoke-AgentCommand($call,$agent,$devices,$session,$ui,$controllers) {
     $tool=$call.tool
     $p=$call.params
     $rules=@{get_workspace=1;get_jobs=1;submit_job=2;download_results=4;read_result=8}
-    if (!$link.HasAgent -or $tool -isnot [string] -or $tool -cnotin $rules.Keys -or
-        $p -isnot [pscustomobject] -or $p.target -isnot [string] -or $p.target -cnotin 'local','remote') {throw 'request'}
-    $perm=$rules[$tool]
-    if (!($link.AgentMask -band $perm)) {throw 'access'}
+    if ($tool -isnot [string] -or $p -isnot [pscustomobject]) {throw 'request'}
+    # Never resolve a target from the foreground panel, position, name or online status.
+    $peers=@(foreach ($d in $devices.Values) {
+        if ($d.Link.Paired -and $d.Link.Personal -and $d.Link.Workspace -cmatch '\A[a-f0-9]{32}\z') { $d }
+    })
+    if ($tool -ceq 'list_devices') {
+        foreach ($field in $p.PSObject.Properties) {throw 'field'}
+        return @{devices=@(foreach ($d in $peers) {
+            if ($d.Link.HasAgent) { @{device=$d.Link.Workspace;name=$d.Name;online=$d.Link.Online} }
+        })}
+    }
+    if ($tool -cnotin $rules.Keys -or $p.target -isnot [string] -or $p.target -cnotin 'local','remote') {throw 'request'}
+    $remote=$p.target -eq 'remote'
     $fields=@('target')
+    $scope='local'
+    if ($remote) {
+        $fields+='device'
+        if ($p.PSObject.Properties['device']) {
+            if ($p.device -isnot [string] -or $p.device -cnotmatch '\A[a-f0-9]{32}\z') {throw 'device'}
+            $peers=@($peers | Where-Object { $_.Link.Workspace -ceq $p.device })
+        }
+        if ($peers.Count -ne 1) {throw 'device'}
+        $device=$peers[0]
+        $scope=$device.Link.Workspace
+    } else {
+        $device=$devices['local']
+        if ($device.Link.Paired) {throw 'local'}
+    }
+    $link=$device.Link
+    $state=$device.State
+    $perm=$rules[$tool]
+    if (!$link.HasAgent -or !($link.AgentMask -band $perm)) {throw 'access'}
     if ($tool -eq 'submit_job') {$fields+='model','mode','recipe','group'}
     if ($tool -in 'download_results','read_result') {$fields+='job'}
     if ($tool -eq 'read_result') {$fields+='file','offset'}
@@ -76,9 +103,7 @@ function Invoke-AgentCommand($call,$agent,$link,$state,$session,$ui,$controllers
         } elseif ($v -isnot [string] -or $v.Length -gt 240 -or $v -match '\p{Cc}') {throw 'value'}
         if ($field.Name -in 'model','job','file' -and $v -notmatch '^[0-9a-f]{64}$') {throw 'id'}
     }
-    $remote=$p.target -eq 'remote'
-    $key=$p.target+'|'+$p.job
-    if ($tool -eq 'read_result') {return Read-AgentTable $agent.Files[$key] $p}
+    if ($tool -eq 'read_result') {return Read-AgentTable $state.AgentFiles[$p.job] $p}
     $frame=$null
     if ($remote) {
         $frame=$state.Frame
@@ -86,12 +111,12 @@ function Invoke-AgentCommand($call,$agent,$link,$state,$session,$ui,$controllers
             !($frame.AgentMask -band $perm) -or !($frame.RemoteMask -band $perm)) {throw 'remote disabled'}
     }
     if ($tool -in 'get_workspace','submit_job') {
-        $modelsList=@(Get-AgentModels $frame)
+        $modelsList=@(Get-AgentModels $frame $scope)
         $recipes=@(if($remote){$frame.Recipes}else{Get-Recipes -NamesOnly | ForEach-Object {$_.Name}})
         $groups=if($remote){$frame.Groups}else{[ComsolCli.CpuGroups]::Topology()}
         if ($tool -eq 'get_workspace') {
             $list=@(foreach ($m in $modelsList){@{id=$m.id;name=$m.name;source=$m.source}})
-            return @{models=$list;recipes=$recipes;groups=@($groups|ForEach-Object {$_.Id})}
+            return @{device=$scope;models=$list;recipes=$recipes;groups=@($groups|ForEach-Object {$_.Id})}
         }
     }
     $local=New-WorkspaceState
@@ -101,7 +126,7 @@ function Invoke-AgentCommand($call,$agent,$link,$state,$session,$ui,$controllers
         $rows=@(if ($remote){$frame.Jobs | Where-Object {!$_.MonitorOnly}}else{Get-WorkspaceRows $local})
         if ($tool -eq 'get_jobs') {
             if (!$remote) { $agent.WatchLocal=$true }
-            return @{jobs=@(foreach($j in $rows){
+            return @{device=$scope;jobs=@(foreach($j in $rows){
                 $item=@{id=$j.Dir;name=$j.Name;status=$j.Status;stage=$j.Stage;percent=$j.Pct
                         elapsed_seconds=$null;stage_remaining_seconds=$null;eta_rough=$false;cpu_group=$null}
                 if ($null -ne $j.Elapsed -and $j.Elapsed -ge 0) {$item.elapsed_seconds=[math]::Floor($j.Elapsed)}
@@ -118,14 +143,14 @@ function Invoke-AgentCommand($call,$agent,$link,$state,$session,$ui,$controllers
             $job=$local.Map[$p.job]
             $path=if ($job.resultDir) {$job.resultDir}else{$job.jobDir}
             if (![ComsolCli.TerminalLink]::Inside($JobsDir,$path)) {throw 'outside'}
-            $agent.Files[$key]=$path
+            $state.AgentFiles[$p.job]=$path
             return @{job=$p.job;collected=$true}
         }
     }
     $q=[ComsolCli.WorkspaceRequest]::new()
     $q.Agent=$true
     if ($tool -eq 'download_results') {
-        $q.Action=3;$q.Job=$p.job;$q.LocalFolder=Join-Path $JobsDir 'Agent'
+        $q.Action=3;$q.Job=$p.job;$q.LocalFolder=Get-WorkspaceDownloadRoot $link $true
     } elseif ($tool -eq 'submit_job') {
         $matchesById=@($modelsList|Where-Object {$_.id -eq $p.model})
         if ($matchesById.Count -ne 1 -or $p.mode -cnotin 'solve_export','solve','export') {throw 'model'}
@@ -148,7 +173,7 @@ function Invoke-AgentCommand($call,$agent,$link,$state,$session,$ui,$controllers
         else {$q.Model=$model.item.Id}
     } else {throw 'tool'}
     if (!$link.Queue($q)) {throw 'busy'}
-    $agent.Waiting=$q
+    $agent.Waiting=@{Request=$q;Link=$link;State=$state;Id=$device.Id;Workspace=$scope;Permission=$perm}
 }
 
 function Send-LocalJobSignal($agent,$link) {
@@ -187,40 +212,71 @@ function Send-AgentJobSignal($agent,$link,$frame) {
     $agent.Ended=$ended
 }
 
-function Step-Agent($agent,$link,$state,$session,$ui,$controllers) {
-    if (!$link.HasAgent -and !$agent.Pipe) {return}
-    if (!$link.HasAgent -or $agent.Identity -ne $link.Workspace -or ($agent.Pipe -and $agent.Link -ne $link)) {
+function Step-Agent($agent,$devices,$session,$ui,$controllers) {
+    $enabled=$false
+    foreach ($d in $devices.Values) {
+        $link=$d.Link
+        $state=$d.State
+        $local=$d.Id -eq 'local'
+        $allowed=$link.HasAgent -and (($local -and !$link.Paired) -or
+            (!$local -and $link.Paired -and $link.Personal -and $link.Workspace -cmatch '\A[a-f0-9]{32}\z'))
+        if (!$allowed -or $state.AgentLink -ne $link) {
+            if ($state.AgentLink) {
+                $state.AgentFiles=@{}; $state.AgentDone=$null; $state.AgentLink=$null
+                $state.Ended=@{}; $state.LastTick=$null
+                if ($local) { $agent.WatchLocal=$false; $agent.LocalEnded=@{}; $agent.QueueStamp=$null }
+            }
+            if (!$allowed) {continue}
+            $state.AgentLink=$link
+        }
+        $enabled=$true
+        if (!$agent.Pipe) {
+            if (!('ComsolCli.AgentPipe' -as [type])) {Add-Type -Path (Join-Path $PSScriptRoot 'AgentPipe.cs')}
+            $agent.Pipe=[ComsolCli.AgentPipe]::new($PSScriptRoot)
+        }
+        if ($local) { Send-LocalJobSignal $agent $link }
+        else { Send-AgentJobSignal $state $link $state.Frame }
+    }
+    if (!$enabled) {
         if ($agent.Pipe) {$agent.Pipe.Dispose();$agent.Pipe=$null}
-        $agent.Files=@{};$agent.Waiting=$null;$agent.Identity=$link.Workspace
-        $agent.Ended=@{};$agent.LastTick=$null
-        $agent.WatchLocal=$false;$agent.LocalEnded=@{};$agent.QueueStamp=$null
-        if (!$link.HasAgent) {return}
+        $agent.Waiting=$null
+        return
     }
-    if (!$agent.Pipe) {
-        if (!('ComsolCli.AgentPipe' -as [type])) {Add-Type -Path (Join-Path $PSScriptRoot 'AgentPipe.cs')}
-        $agent.Pipe=[ComsolCli.AgentPipe]::new($PSScriptRoot)
-        $agent.Link=$link
+    $pending=$agent.Waiting
+    if ($pending -and $agent.Ticket -ne $agent.Pipe.Ticket) {
+        # A timed-out caller cannot consume the next ticket or its receipt.
+        $pending=$agent.Waiting=$null
     }
-    Send-AgentJobSignal $agent $link $state.Frame
-    Send-LocalJobSignal $agent $link
-    if ($agent.Waiting) {
-        $q=$state.AgentDone
-        if (![object]::ReferenceEquals($agent.Waiting,$q)) {return}
-        $state.AgentDone=$null;$agent.Waiting=$null
-        if (!$q.Accepted) {$result=@{error=$q.Result}}
-        elseif ($q.Action -eq 3) {
-            $agent.Files['remote|'+$q.Job]=$q.LocalFolder
-            $result=@{job=$q.Job;collected=$true}
-        } else {$result=@{job=$q.Job;submitted=$true}}
+    if ($pending) {
+        $owner=$devices[$pending.Id]
+        $q=$pending.Request
+        if ($owner.Link -ne $pending.Link -or $owner.State -ne $pending.State -or
+            $owner.Link.Workspace -cne $pending.Workspace -or !$owner.Link.HasAgent -or
+            !($owner.Link.AgentMask -band $pending.Permission)) {
+            $result=@{error='连接或权限已变更。请在原设备核对进度，勿重复提交。'}
+        } elseif (![object]::ReferenceEquals($owner.State.AgentDone,$q)) { return }
+        else {
+            $owner.State.AgentDone=$null
+            if (!$q.Accepted) {$result=@{error=$q.Result}}
+            elseif ($q.Action -eq 3) {
+                $owner.State.AgentFiles[$q.Job]=$q.LocalFolder
+                $result=@{job=$q.Job;collected=$true}
+            } else {$result=@{job=$q.Job;submitted=$true}}
+        }
+        $agent.Waiting=$null
     } else {
         $inputJson=$agent.Pipe.Take()
         if (!$inputJson) {return}
         $agent.Ticket=$agent.Pipe.Ticket
         try {
             $requestJson=ConvertFrom-Json -InputObject $inputJson
-            $result=Invoke-AgentCommand $requestJson $agent $link $state $session $ui $controllers
+            $result=Invoke-AgentCommand $requestJson $agent $devices $session $ui $controllers
             if ($agent.Waiting) {return}
-        } catch { $result=@{error='操作未完成。请核对两端的 Agent 权限、连接状态及所选模型或作业，重试前先查进度。'} }
+        } catch {
+            $message=if ($_.Exception.Message -eq 'device') {'请用 list_devices 查询并传入唯一的远程 device。'}
+                     else {'操作未完成。请核对两端的 Agent 权限、连接状态及所选模型或作业，重试前先查进度。'}
+            $result=@{error=$message}
+        }
     }
     $agent.Pipe.Reply($agent.Ticket,(ConvertTo-Json -InputObject $result -Compress -Depth 7))
 }

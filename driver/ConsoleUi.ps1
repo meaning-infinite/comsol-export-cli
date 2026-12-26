@@ -3,6 +3,7 @@
 . (Join-Path $PSScriptRoot 'TerminalUpdates.ps1')
 . (Join-Path $PSScriptRoot 'Workspace.ps1')
 . (Join-Path $PSScriptRoot 'AgentControl.ps1')
+. (Join-Path $PSScriptRoot 'DeviceHub.ps1')
 # Console input and rendering run independently. Only this thread touches the queue.
 function Get-TerminalCatalog([string]$folder) {
     $archive = Join-Path $folder 'archive'
@@ -143,7 +144,13 @@ function ConvertTo-TerminalRow($job) {
 }
 
 # Session membership is assigned at submission. Shared jobs never reach log sampling.
-function Get-TerminalSnapshot($tracked, $previous = $null) {
+function Get-TrackedJobRow($job,$owners) {
+    $row=ConvertTo-TerminalRow $job
+    if ($owners -and $owners[$job.jobDir]) { $row.Name='['+$owners[$job.jobDir]+'] '+$row.Name }
+    $row
+}
+
+function Get-TerminalSnapshot($tracked, $previous = $null, $owners = $null) {
     if (-not $previous) {
         $rows = [Collections.Generic.List[ComsolCli.UiJob]]::new()
         $workers = @{}
@@ -157,13 +164,13 @@ function Get-TerminalSnapshot($tracked, $previous = $null) {
             if ($job.status -eq 'running') {
                 $workers[$rows.Count] = $job
                 $rows.Add($null)
-            } else { $rows.Add((ConvertTo-TerminalRow $job)) }
+            } else { $rows.Add((Get-TrackedJobRow $job $owners)) }
         }
         $previous = [pscustomobject]@{ Rows=$rows.ToArray(); Workers=$workers; Total=$queue.Count; Ended=$ended }
     }
     # Between queue changes only live rows need fresh progress data.
     foreach ($i in $previous.Workers.Keys) {
-        $previous.Rows[$i] = ConvertTo-TerminalRow $previous.Workers[$i]
+        $previous.Rows[$i] = Get-TrackedJobRow $previous.Workers[$i] $owners
     }
     $previous
 }
@@ -235,7 +242,7 @@ function Start-Terminal {
     $ticket = $env:COMSOL_TUI_LAUNCHER
     $managed = $ticket -match '^[0-9a-f]{32}$'
     $legacyRestart = -not $managed -and $restart -match '^[0-9a-f]{32}$'
-    if ($legacyRestart) { Write-Host '  COMSOL TUI   正在重新打开…' }
+    if ($legacyRestart) { Write-Host '  COMSOL 控制中台   正在重新打开…' }
     $comsolBatch = Resolve-Comsol $ComsolPath
     $Models = Resolve-ModelsFolder $Models
     # Keep the console path for SSH, explicit sizing and hosts without a desktop.
@@ -251,11 +258,8 @@ function Start-Terminal {
     $controllers = [Collections.ArrayList]::new()
     $session = New-TerminalSession
     $updates = $null
-    $link = $null
-    $linkRev = -1
-    $pairFile = Join-Path $session.Folder 'device.pair'
-    $workspace = New-WorkspaceState
-    $agent = @{Files=@{};Pipe=$null;Ticket=0}
+    $hub = $null
+    $agent = @{Pipe=$null;Ticket=0}
     $logging=$false
     try {
         try {
@@ -278,11 +282,15 @@ function Start-Terminal {
             Restore-TerminalSession $session $restart 3>$null
             if ($session.Dirs.Count) { $ui.Submitted($session.Focus) }
         } catch { $ui.Notify($_.Exception.Message) }
-        if ([IO.File]::Exists($pairFile) -or [IO.File]::Exists($pairFile+'.access')) {
-            try { $link = New-WorkspaceLink $Models $pairFile $true }
-            catch { $ui.Notify('配对信息未加载，请在设置中查看远程连接') }
+        try {
+            $hub=New-DeviceHub $Models $session.Folder
+            Sync-HubDisplay $hub $ui
+        } catch {
+            if ($logging) { [ComsolCli.SoftwareLog]::Failure('devices.load_failed',$_.Exception) }
+            $ui.Notify('设备列表未加载，请检查配对目录和 Windows PowerShell 环境')
         }
         $last = $null
+        $controllerPoll = [datetime]::MinValue
         $poll = [datetime]::MinValue
         $archivePoll = [datetime]::MinValue
         $watching = $false
@@ -292,42 +300,29 @@ function Start-Terminal {
                 if ($request.Kind -eq 'Quit') { break }
                 if ($request.Kind -eq 'Error') { throw $request.JobDir }
                 try {
-                    if ($request.Remote) {
-                        try {
-                            if ($request.Kind -eq 'Refresh') { $catalog = Get-TerminalCatalog $Models }
-                            Invoke-WorkspaceClient $link $workspace $request $ui $catalog
-                        } catch { $ui.Notify($_.Exception.Message) }
+                    if ($request.Kind -in 'Add','Manage','Rename','Switch','Link') {
+                        if (!$hub) { throw '设备管理不可用，请检查 Windows PowerShell 和 .NET Framework 4.8' }
+                        $wasRemote=$ui.Remote
+                        if (!$wasRemote -and $request.Kind -eq 'Switch') { $localCatalog=$catalog }
+                        Invoke-HubCommand $hub $request $ui $catalog
+                        if ($wasRemote -and !$ui.Remote) {
+                            $next=Get-TerminalCatalog $Models
+                            Set-TerminalCatalog $ui $next $localCatalog
+                            $catalog=$next
+                        }
+                        $last=$null
                         continue
                     }
+                    if ($request.DeviceId -and $request.DeviceId -ne $ui.ActiveDeviceId) { throw '计算目标已切换，请重新操作' }
+                    if ($request.Remote) {
+                        $device=$hub.Devices[$request.DeviceId]
+                        if (!$device -or $device.Id -eq 'local') { throw '计算端已移除，请重新选择设备' }
+                        if ($request.Kind -eq 'Refresh') { $catalog=Get-TerminalCatalog $Models }
+                        Invoke-WorkspaceClient $device.Link $device.State $request $ui $catalog
+                        continue
+                    }
+                    if ($ui.Remote -and $request.Kind -notin 'Toggle','Check','Install') { throw '请先切回本机' }
                     switch ($request.Kind) {
-                        'Switch' {
-                            $ui.SwitchDevice($request.Mode -eq 1)
-                            if ($ui.Remote) { Show-Workspace $workspace $catalog $ui }
-                            else {
-                                $next=Get-TerminalCatalog $Models
-                                Set-TerminalCatalog $ui $next $catalog
-                                $catalog=$next
-                            }
-                        }
-                        'Link' {
-                            if ($request.Mode -eq -1 -and !$link) {
-                                $link = New-WorkspaceLink $Models $pairFile $false
-                            } elseif ($link -and $request.Mode -ge 0) {
-                                $nav = if ($request.Groups.Length -gt 1) { $request.Groups[1] } else { 0 }
-                                $link.Navigate($request.Mode,$request.Groups[0],$nav)
-                                if ($link.Stopped) {
-                                    $resumeLine = $link.ReopenRoute
-                                    if (![IO.File]::Exists($pairFile)) {
-                                        $ui.ForgetRemote()
-                                        Close-WorkspaceState $workspace
-                                        $workspace=New-WorkspaceState
-                                    }
-                                    $link = New-WorkspaceLink $Models $pairFile $resumeLine
-                                    $linkRev = -1
-                                }
-                            }
-                            $ui.Notify('')
-                        }
                         'Refresh' {
                             $next = Get-TerminalCatalog $Models
                             if ($request.PreserveSelection) { Set-TerminalCatalog $ui $next $catalog }
@@ -371,42 +366,17 @@ function Start-Terminal {
                     }
                 } catch {
                     if ($logging) { [ComsolCli.SoftwareLog]::Failure('tui.command_failed',$_.Exception) }
-                    if ($request.Kind -eq 'Link') {
-                        $ui.SetLink(-1,'联机不可用','请检查 Windows PowerShell 和 .NET Framework 4.8。',@(),@(),-1)
-                        $ui.Notify('')
-                    } else { $ui.Notify($_.Exception.Message) }
+                    $ui.Notify($_.Exception.Message)
                 }
                 $last = $null
             }
-            if ($link) {
-                $link.ClearCopy()
-                $ui.SetDevice($link.Paired,$link.Online,$link.Personal,$link.Latency)
-                try {
-                    if ($link.Personal) { Step-WorkspaceClient $link $workspace $ui $catalog }
-                    elseif ($link.Online) {
-                        $oldCount=$workspace.Map.Count
-                        Step-WorkspaceServer $link $workspace $session $ui $controllers
-                        if ($workspace.Map.Count -ne $oldCount) { $last=$null; $snapshot=$null }
-                    }
-                } catch {
-                    if ($logging) { [ComsolCli.SoftwareLog]::Failure('workspace.refresh_failed',$_.Exception) }
-                    $ui.Notify('远程工作区刷新失败，请检查连接和目录')
-                }
-                try { Step-Agent $agent $link $workspace $session $ui $controllers }
-                catch {
-                    if ($logging) { [ComsolCli.SoftwareLog]::Failure('agent.channel_failed',$_.Exception) }
-                    $ui.Notify('Agent 通道不可用，请检查是否已有本目录的 TUI 在运行')
-                }
-                $screen = $link.Read($linkRev)
-                if ($screen) {
-                    $linkRev = $screen.Revision
-                    $ui.SetLink($linkRev,$screen.Status,$screen.Note,$screen.Choices,$screen.Items,$screen.Percent,$screen.Active,$screen.Stage,$screen.Focus)
+            if ($hub) {
+                Step-DeviceHub $hub $session $ui $catalog $controllers $agent
+                if ($hub.JobsChanged) {
+                    $last=$snapshot=$null
+                    $hub.JobsChanged=$false
                 }
             }
-            $showTransfer=$false
-            if ($link -and $link.Personal -and $ui.Remote -and $link.Online -and $workspace.Frame -and
-                $workspace.Frame.FileTransfer -ge 2 -and !$workspace.Frame.Restricted) { $showTransfer=$true }
-            $ui.SetFileTransfer($showTransfer)
             try { Step-TerminalUpdate $updates $ui }
             catch { $ui.Notify($_.Exception.Message) }
             if ($updates.Restart) { break }
@@ -414,29 +384,25 @@ function Start-Terminal {
                 $archivePoll = [datetime]::UtcNow.AddSeconds(1)
                 try { Sync-TerminalArchive $ui $catalog } catch { Write-Verbose $_.Exception.Message }
             }
+            if ($controllers.Count -and [datetime]::UtcNow -ge $controllerPoll) {
+                $controllerPoll=[datetime]::UtcNow.AddSeconds(1)
+                foreach ($controller in @($controllers)) {
+                    if (-not $controller.HasExited) { continue }
+                    if ($controller.ExitCode -eq 1) { $ui.ReportTransfer('调度中断，可用 run.bat -Resume 接续') }
+                    $controllers.Remove($controller)
+                    $controller.Dispose()
+                }
+            }
             if (-not $ui.Watching) { $watching = $false; continue }
             if ($watching -and $last -and [datetime]::UtcNow -lt $poll) { continue }
             $poll = [datetime]::UtcNow.AddSeconds(1)
             try {
-                foreach ($controller in @($controllers)) {
-                    if (-not $controller.HasExited) { continue }
-                    if ($controller.ExitCode -eq 1) { $ui.Notify('调度中断，可用 run.bat -Resume 接续') }
-                    $controllers.Remove($controller)
-                    $controller.Dispose()
-                }
                 $stampNow = [IO.File]::GetLastWriteTimeUtc($QueueFile)
                 $changed = $last -ne $stampNow
                 if ($changed) { $snapshot = $null }
                 if ($changed -or $snapshot.Workers.Count -or -not $watching) {
-                    $tracked=$session.Dirs
-                    if ($workspace.Key -and $link -and !$link.Personal -and $link.Workspace -eq $workspace.Key) {
-                        $tracked=[Collections.Generic.HashSet[string]]::new($session.Dirs,[StringComparer]::OrdinalIgnoreCase)
-                        $tracked.UnionWith([string[]]@($workspace.Map.Values | ForEach-Object {$_.jobDir}))
-                        if ($workspace.Session) {$tracked.UnionWith($workspace.Session.Dirs)}
-                        if ($previousTrackedCount -ne $tracked.Count) {$snapshot=$null}
-                        $previousTrackedCount=$tracked.Count
-                    }
-                    $snapshot = Get-TerminalSnapshot $tracked $snapshot 3>$null
+                    $tracked=Get-HubTrackedJobs $hub $session
+                    $snapshot = Get-TerminalSnapshot $tracked.Dirs $snapshot $tracked.Owners 3>$null
                     $ui.SetJobs($snapshot.Rows,$snapshot.Total,$snapshot.Ended)
                     $last = $stampNow
                 }
@@ -446,16 +412,15 @@ function Start-Terminal {
         $saveName = if (-not $updates.Restart) { 'last' }
                     elseif ($managed) { $ticket }
                     else { [guid]::NewGuid().ToString('N') }
-        if ($ui.Remote) { $ui.SwitchDevice($false) }
+        if ($ui.Remote) { $null=$ui.SwitchDevice('local') }
         Save-TerminalSession $session $ui $saveName
     } catch {
         if ($logging) { [ComsolCli.SoftwareLog]::Failure('tui.failed',$_.Exception) }
         throw
     } finally {
         if ($agent.Pipe) { $agent.Pipe.Dispose() }
-        if ($link) { $link.Dispose();$link.WaitForClose() }
+        if ($hub) { Close-DeviceHub $hub }
         if ($logging) { [ComsolCli.SoftwareLog]::Stop() }
-        Close-WorkspaceState $workspace
         $ui.Dispose()
         foreach ($lease in $session.Leases.Values) { $lease.Dispose() }
         foreach ($controller in $controllers) { $controller.Dispose() }

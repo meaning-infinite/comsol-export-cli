@@ -1,7 +1,7 @@
 ﻿# COMSOL 导出 CLI 更新脚本：从 GitHub 拉最新版，保留 logs / output / models 与机器配置
 # 仓库是公开的，不需要 token；若哪天改回私有，脚本会在 401/403 时提示粘贴 token。
 param(
-    [string]$Repo = 'meaning-infinite/comsol-export-cli',
+    [string]$Repo = 'meaning-infinite/COMSOL-Control-Hub',
     [string]$Branch = 'master',
     [string]$Offline = '',        # 离线包：本地 zip 路径（U 盘/微信传过来的）
     [string]$Source = '',         # 指定一个 zip 直链（内网镜像）

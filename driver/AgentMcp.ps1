@@ -6,14 +6,14 @@ Add-Type -Path (Join-Path $PSScriptRoot 'AgentPipe.cs')
 $logging=$false
 try {
     Add-Type -Path (Join-Path $PSScriptRoot 'SoftwareLog.cs') -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll
-    [ComsolCli.SoftwareLog]::Start((Join-Path $env:LOCALAPPDATA 'comsol-export\logs\software'),'mcp','v2.13.0')
+    [ComsolCli.SoftwareLog]::Start((Join-Path $env:LOCALAPPDATA 'comsol-export\logs\software'),'mcp','v3.0.0')
     $logging=$true
 } catch { Write-Verbose 'Software log unavailable' }
 
 function Wait-WorkspaceJob($p){
     if ($p.target -isnot [string] -or $p.target -cnotin 'local','remote' -or
         $p.job -isnot [string] -or $p.job -notmatch '\A[a-f0-9]{64}\z' -or
-        @($p.PSObject.Properties.Name | Where-Object {$_ -cnotin 'target','job','seconds'}).Count){
+        @($p.PSObject.Properties.Name | Where-Object {$_ -cnotin 'target','device','job','seconds'}).Count){
         return '{"error":"Invalid wait parameters"}'
     }
     $seconds=14400
@@ -23,7 +23,14 @@ function Wait-WorkspaceJob($p){
         }
         $seconds=[int]$p.seconds
     }
-    $query=ConvertTo-Json -Compress -InputObject @{tool='get_jobs';params=@{target=$p.target}}
+    $selection=@{target=$p.target}
+    if ($p.PSObject.Properties['device']) {
+        if ($p.target -cne 'remote' -or $p.device -isnot [string] -or $p.device -cnotmatch '\A[a-f0-9]{32}\z') {
+            return '{"error":"Invalid device"}'
+        }
+        $selection.device=$p.device
+    }
+    $query=ConvertTo-Json -Compress -InputObject @{tool='get_jobs';params=$selection}
     # Register first, then read. A fast completion before registration is visible
     # on the first read. A lost signal is recovered on the second read.
     $event=[ComsolCli.AgentPipe]::Listen($PSScriptRoot,$p.job)
@@ -33,6 +40,11 @@ function Wait-WorkspaceJob($p){
         while ($true){
             $state=ConvertFrom-Json -InputObject ([ComsolCli.AgentPipe]::Call($PSScriptRoot,$query))
             if ($state.error){return (ConvertTo-Json -InputObject $state -Compress)}
+            # Pin the first authorized peer even when the caller used the single-device shortcut.
+            if ($p.target -eq 'remote' -and !$selection.device -and $state.device) {
+                $selection.device=$state.device
+                $query=ConvertTo-Json -Compress -InputObject @{tool='get_jobs';params=$selection}
+            }
             $row=@($state.jobs | Where-Object {$_.id -eq $p.job})
             if ($row.Count -gt 1){return '{"error":"Duplicate job"}'}
             $terminal=$row.Count -eq 1 -and $row[0].status -in 'done','failed','killed'
@@ -56,10 +68,12 @@ $target=@{type='string';enum=@('local','remote')}
 $idSchema=@{type='string';pattern='^[a-fA-F0-9]{64}$'}
 function New-Tool($name,$description,$properties,$required){
     $properties.target=$target
+    $properties.device=@{type='string';pattern='^[a-f0-9]{32}$';description='Remote only. Use the device ID from list_devices. Required with multiple paired compute devices.'}
     @{name=$name;description=$description;inputSchema=@{type='object';properties=$properties;required=@('target')+@($required);additionalProperties=$false}}
 }
 $tools=@(
-    New-Tool 'get_workspace' 'List model IDs, recipes and CPU groups for a target. Local models can be submitted to remote.' @{} @()
+    @{name='list_devices';description='List remote compute devices enabled for this Agent, including their device IDs and online status.';inputSchema=@{type='object';properties=@{};additionalProperties=$false}}
+    New-Tool 'get_workspace' 'List model IDs, recipes and CPU groups for a target. For remote uploads use local model IDs from that remote workspace.' @{} @()
     New-Tool 'get_jobs' 'Snapshot only. Includes elapsed_seconds, stage_remaining_seconds (null if unknown), eta_rough and cpu_group. Do not poll. Use wait_for_job after submitting.' @{} @()
     New-Tool 'wait_for_job' 'Preferred after submission. Block passively until done, failed or killed. Omit seconds for 4 hours, maximum 24 hours. No progress polling needed. Zero reads one snapshot. On timeout wait again with the original ID, never resubmit.' @{
         job=$idSchema;seconds=@{type='integer';minimum=0;maximum=86400;default=14400}
@@ -91,7 +105,7 @@ while ($null -ne ($line=[Console]::ReadLine())) {
             'initialize' {
                 $version=$message.params.protocolVersion
                 if($version -notin '2024-11-05','2025-03-26','2025-06-18','2025-11-25'){$version='2025-06-18'}
-                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='2.13.0'};capabilities=@{tools=@{}}}
+                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='3.0.0'};capabilities=@{tools=@{}}}
             }
             'ping' { $response.result=@{} }
             'tools/list' { $response.result=@{tools=$tools} }
@@ -112,7 +126,7 @@ while ($null -ne ($line=[Console]::ReadLine())) {
                     $reply=ConvertFrom-Json -InputObject $json
                     $failed=[bool]$reply.error
                 }catch{
-                    $json='TUI 未响应。请检查 F3 中的 Agent 权限。提交状态不明时，请先查进度，勿重复提交。'
+                    $json='TUI 未响应。请检查 F6 中的 Agent 权限。提交状态不明时，请先查进度，勿重复提交。'
                     $failed=$true
                 }
                 if ($logging) {

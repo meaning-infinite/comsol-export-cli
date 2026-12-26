@@ -36,7 +36,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $tests = @('tui', 'link', 'workspace', 'transfer', 'queue', 'package', 'software-log', 'mirror')
+          $tests = @('tui', 'device-hub', 'link', 'workspace', 'transfer', 'terminal-window', 'queue', 'package', 'software-log', 'mirror')
           foreach ($name in $tests) {
             $passed = $false
             for ($attempt = 1; $attempt -le 2; $attempt++) {

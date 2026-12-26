@@ -1,27 +1,26 @@
-<h1 align="center">COMSOL TUI</h1>
+<h1 align="center">COMSOL 控制中台</h1>
 
 <p align="center">
-  本机或远程批量求解，实时跟踪进度，取回结果。F3 配对，Ctrl+D 切换计算位置。
+  一台电脑管理多台计算端，也能接收多台控制端的作业。按 Ctrl+D 选择提交目标。
 </p>
 
 <p align="center">
-  <a href="docs/API.md#7-变更记录"><img alt="版本 v2.13.0" src="https://img.shields.io/badge/version-v2.13.0-70DCC5?style=flat-square"></a>
+  <a href="docs/API.md#7-变更记录"><img alt="版本 v3.0.0" src="https://img.shields.io/badge/version-v3.0.0-70DCC5?style=flat-square"></a>
   <img alt="Windows PowerShell 5.1" src="https://img.shields.io/badge/Windows-PowerShell%205.1-87B7FA?style=flat-square">
   <img alt="COMSOL 6.1–6.4" src="https://img.shields.io/badge/COMSOL-6.1%E2%80%936.4-F2BE70?style=flat-square">
 </p>
 
 <p align="center">
-  <a href="https://github.com/meaning-infinite/comsol-export-cli/archive/refs/heads/master.zip"><strong>下载 ZIP</strong></a>　·　
-  <a href="assets/terminal-create.png">工作区</a>　·　
-  <a href="assets/terminal-archive.png">模型归档</a>　·　
-  <a href="assets/terminal-settings.png">更新设置</a>　·　
+  <a href="https://github.com/meaning-infinite/COMSOL-Control-Hub/archive/refs/heads/master.zip"><strong>下载 ZIP</strong></a>　·　
+  <a href="https://github.com/meaning-infinite/COMSOL-Control-Hub/releases/latest">离线更新包</a>　·　
+  <a href="docs/API.md#连接和进度">设备与线路</a>　·　
   <a href="recipes/README.md">配方指南</a>　·　
   <a href="docs/API.md">命令行参考</a>
 </p>
 
-![作业进度页。金色为求解，绿色为导出，右侧显示本阶段预计完成时刻。作业与 CPU 数据为模拟示例。](assets/terminal-progress.png)
+![设备列表。光子实验室 01 是计算目标，光标停在 02。](assets/terminal-devices.png)
 
-<p align="center"><sub>金色为求解，绿色为导出。顶部显示整组 CPU 占用率，作业行显示平均占用的逻辑核数。界面预览使用模拟数据。</sub></p>
+<p align="center"><sub>绿色勾选标记当前提交目标，蓝色箭头标记光标位置。图中设备、延迟和进度均为模拟示例。</sub></p>
 
 ## 第一次运行
 
@@ -34,14 +33,13 @@
 
 已求解模型保存在 `models/solved/`。工具旁会自动创建 `output/`，按模型名存放导出结果和日志。
 
-## 远程计算
+## 连接多台设备
 
-- **控制端**发起作业。按 `F3` 复制邀请，在**计算端**按 `F3` 选择「计算端」并授权一次。
-- **控制端**按 `Ctrl+D` 选择「远程计算」，按 `Enter` 提交。导出后自动取回，进度页按 `D` 可单独下载。
-- 两端按 `F4` 选线路。**校园直连**先在控制端恢复，再在计算端恢复。**飞连 / VPN** 先在计算端选接收网卡、复制线路，再由控制端粘贴。两端需有可互访的网络。
-- `F6` 管理权限。计算端可关闭本窗口进度共享，其他窗口的作业保持隔离。
-- 联机后按 `F2` 可手动发送或接收单个文件。仅人工可用，Agent 不可操作；流式传输，不设单文件大小上限，两端显示进度条；重名自动加序号，不覆盖已有文件。
-- [Agent 接入与权限](docs/API.md#agent)默认关闭。
+1. **添加设备**　控制端按 `F3`，选「控制端」和网卡，复制邀请。计算端按 `F3`，选「计算端」并授权。每新增一条连接，两端重复一次。旧配对会自动加载。
+2. **选择目标**　按 `Ctrl+D` 或点击右上角设备名。选本机或在线计算端，按 `Enter` 切换。回到工作区核对右上角名称，再按 `Enter` 提交。其他连接继续同步进度并自动取回结果。
+3. **管理设备**　在列表中用方向键选中一行。按 `R` 改名，`M` 管理，`F4` 选线路，`F6` 管权限。控制端也有自己的条目，可单独授权和断开。
+
+进度页按 `D` 下载、`O` 打开结果。选定在线计算端后，按 `F2` 手动收发文件。[远程目录和权限](docs/API.md#连接和进度) · [Agent 接入](docs/API.md#agent)
 
 ## 常用操作
 

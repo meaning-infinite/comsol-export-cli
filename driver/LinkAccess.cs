@@ -197,7 +197,8 @@ namespace ComsolCli {
         void StartPage(){
             var options=new List<string>{"控制端    从这里提交作业","计算端    在这里运行 COMSOL"};
             if(!pairingOnly)options.Add("Agent 权限");
-            Display("start","设置本机用途","只需首次配对。先在控制端生成邀请。",options.ToArray());
+            Display("start",pairingOnly?"添加设备 · 选择本次连接的角色":"设置本机用途",
+                pairingOnly?"先在控制端生成邀请。已有连接保持在线。":"只需首次配对。先在控制端生成邀请。",options.ToArray());
         }
         void Browse(string kind,string root,string current){
             if(!Directory.Exists(root))Directory.CreateDirectory(root);

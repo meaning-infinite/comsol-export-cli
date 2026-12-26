@@ -38,8 +38,8 @@ namespace ComsolCli
                 mono = Face("Consolas",17.3f);
                 monoBold = Face("Consolas",17.3f,true);
                 key = Face("Consolas",15.5f,true);
-                title = Face("Segoe UI",26,true);
-                compactTitle = Face("Segoe UI",20,true);
+                title = Face("Microsoft YaHei UI",21,true);
+                compactTitle = Face("Microsoft YaHei UI",17,true);
                 versionFont = Face("Consolas",16);
                 format = (StringFormat)StringFormat.GenericTypographic.Clone();
                 format.LineAlignment = StringAlignment.Center;
@@ -145,7 +145,7 @@ namespace ComsolCli
                 Label(g,text,text=="空格"?small:key,active ? 0xcce3ff : Text,x,cy-h/2,w,h,StringAlignment.Center);
             }
             void Tab(Graphics g,Terminal ui,View tab,int x,int cy,int h) {
-                bool current=!ui.linkPage && !ui.settings && tab==ui.view;
+                bool current=!ui.deviceMenu && !ui.linkPage && !ui.settings && tab==ui.workspace.view;
                 int w=ui.navWidth*CellWidth;
                 if(current) Box(g,x,cy-h/2,w,h,U(9),0x274366,0x3e6088);
                 string name=ui.TabName(tab);
@@ -165,33 +165,39 @@ namespace ComsolCli
                 bool tall=ui.navHeight>1;
                 int tx=x+ui.navX*CellWidth;
                 int space=tx-x;
-                if (tall && space>=U(177) && ui.iconData!=null) {
+                if (tall && space>=U(222) && ui.iconData!=null) {
                     if (mark==null) using(var icon=ui.GetIcon(U(44))) mark=icon.ToBitmap();
                     int size=U(42);
                     g.DrawImage(mark,new Rectangle(x,cy-size/2,size,size));
                     x+=size+U(12); space=tx-x;
                 }
-                Font face=space>=U(164) && tall ? title :
-                    tall && space>=U(139) ? compactTitle : space>=U(108) ? strong : key;
-                int left=(int)Math.Ceiling(g.MeasureString("COMSOL",face,300,format).Width)+U(6);
-                Label(g,"COMSOL",face,Text,x,y,left,h);
-                Label(g,"TUI",face,Sky,x+left,y,space-left,h);
+                if(space>0) {
+                    Font face=space>=U(198) && tall ? title : space>=U(158) ? compactTitle : strong;
+                    int left=(int)Math.Ceiling(g.MeasureString("COMSOL",face,300,format).Width)+U(6);
+                    Label(g,"COMSOL",face,Text,x,y,left,h);
+                    Label(g,"控制中台",face,Sky,x+left,y,space-left-U(3),h);
+                }
                 int stride=(ui.navWidth+ui.navGap)*CellWidth;
                 int tabH=tall ? U(43) : h-U(4);
                 int end=tx+2*stride+ui.navWidth*CellWidth;
                 if(tall) Box(g,tx-U(4),cy-tabH/2-U(4),end-tx+U(8),tabH+U(8),U(13),Card,Edge);
                 for(int i=0;i<PageKeys.Length;i++) Tab(g,ui,(View)i,tx+i*stride,cy,tabH);
                 int right=(ui.inset+ui.inner)*CellWidth;
-                int badgeWidth=right-end-(ui.version.Length+2)*CellWidth;
-                if(ui.inner>=78 && badgeWidth>U(64)) {
-                    int bw=Math.Min(badgeWidth,U(164)), bh=Math.Min(U(36),h-U(2)), bx=end+(badgeWidth-bw)/2+U(5);
-                    int c=ui.remote&&!ui.linked?Gold:ui.linked?Mint:Soft;
-                    Box(g,bx,cy-bh/2,bw-U(7),bh,U(9),ui.deviceMenu?Active:Card,ui.deviceMenu?Azure:Edge);
-                    g.FillEllipse(Brush(c),bx+U(11),cy-U(4),U(8),U(8));
-                    Label(g,ui.LinkBadge,bw<U(116)?small:strong,Text,bx+U(20),cy-bh/2,bw-U(30),bh,StringAlignment.Center);
-                }
-                if(right-end >= (ui.version.Length+1)*CellWidth)
-                    Label(g,ui.version,versionFont,Soft,end,y,right-end,h,StringAlignment.Far);
+                int bw=ui.deviceButtonWidth*CellWidth, bh=Math.Min(U(37),h-U(2));
+                int bx=(ui.inset+ui.deviceButtonX)*CellWidth;
+                bool alert=!ui.Active.Selectable;
+                Box(g,bx,cy-bh/2,bw,bh,U(9),ui.deviceMenu?Active:Card,ui.deviceMenu?Azure:Edge);
+                g.FillEllipse(Brush(alert?Gold:Mint),bx+U(9),cy-U(4),U(8),U(8));
+                string suffix=ui.PendingBadge;
+                int tail=ui.pendingCount>0?U(ui.deviceButtonWidth>=19?82:38):U(22);
+                string name=(ui.Active.Selectable?"":"离线 ")+ui.Active.Name;
+                Label(g,name,bw<U(140)?small:strong,Text,bx+U(21),cy-bh/2,bw-U(21)-tail,bh,StringAlignment.Center);
+                if(ui.pendingCount>0) {
+                    Box(g,bx+bw-tail,cy-U(12),tail-U(6),U(24),U(7),0x4a3824);
+                    Label(g,suffix.Trim(),small,Gold,bx+bw-tail,cy-bh/2,tail-U(6),bh,StringAlignment.Center);
+                } else Label(g,suffix,small,Sky,bx+bw-tail,cy-bh/2,tail,bh,StringAlignment.Center);
+                if(right-bx-bw >= (ui.version.Length+1)*CellWidth)
+                    Label(g,ui.version,versionFont,Soft,bx+bw,y,right-bx-bw,h,StringAlignment.Far);
                 if(tall) Line(g,Edge,ui.inset*CellWidth,y+h-1,w);
             }
 
@@ -201,17 +207,17 @@ namespace ComsolCli
                 int xx=x+3*CellWidth;
                 for (int i=0;i<Modes.Length;i++) {
                     int width=(Width(Modes[i])+2)*CellWidth;
-                    bool selected=i==ui.mode;
+                    bool selected=i==ui.workspace.mode;
                     if(selected) Box(g,xx,y,width,h,U(7),Active);
                     Label(g,Modes[i],selected?strong:body,selected?Sky:Soft,xx,y,width,h,StringAlignment.Center);
                     xx+=width+CellWidth;
                 }
-                string counts=ui.Models.Count+" 模型"+(ui.mode==1?"":"     "+ui.recipes.Count+" 配方");
+                string counts=ui.Models.Count+" 模型"+(ui.workspace.mode==1?"":"     "+ui.workspace.recipes.Count+" 配方");
                 if(x+w-xx>U(122)) Label(g,counts,small,Soft,xx,y,x+w-xx,h,StringAlignment.Far);
             }
             void Pane(Graphics g,Terminal ui,bool model,int x,int y,int w,int row) {
-                ChoiceList list=ui.inArchive?ui.archived:model?ui.Models:ui.recipes;
-                bool focus=ui.inArchive || ui.pane==(model?0:1);
+                ChoiceList list=ui.inArchive?ui.workspace.archived:model?ui.Models:ui.workspace.recipes;
+                bool focus=ui.inArchive || ui.workspace.pane==(model?0:1);
                 int count=list.Items.Length, h=CellHeight, cy=y+h/2;
                 if(row<0) {
                     int color=focus?Sky:Soft;
@@ -248,7 +254,7 @@ namespace ComsolCli
                     int from=x+num+U(54);
                     string name=ui.Name(list.Items[index],w/CellWidth-digits-7).TrimEnd();
                     Label(g,name,here?strong:body,here || selected?Text:0xcbd7e7,from,y,x+w-from-U(10),h);
-                } else if(row==0) Label(g,ui.ready?"暂无":"读取中…",small,Dim,x+U(20),y,w-U(30),h);
+                } else if(row==0) Label(g,ui.workspace.ready?"暂无":"读取中…",small,Dim,x+U(20),y,w-U(30),h);
                 if(count>ui.rows) {
                     int thumb=Math.Max(1,ui.rows*ui.rows/count);
                     int start=(ui.rows-thumb)*list.Top/(count-ui.rows);
@@ -263,21 +269,21 @@ namespace ComsolCli
             }
             void Cpu(Graphics g,Terminal ui,int x,int y,int w) {
                 int h=CellHeight,cy=y+h/2;
-                bool single=ui.layout.Length==1, focus=!ui.monitor && ui.pane==2;
+                bool single=ui.workspace.layout.Length==1, focus=!ui.monitor && ui.workspace.pane==2;
                 int labelColor=focus?Sky:Soft;
                 if(focus) Box(g,x,y,U(102),h,U(7),Active);
                 Symbol(g,"cpu",labelColor,x+U(8),cy,U(18));
                 Label(g,ui.monitor?"CPU":"CPU 组",strong,labelColor,x+U(34),y,U(70),h);
                 if(!single) {
-                    string page=ui.cpuLast-ui.cpuFirst<ui.layout.Length?
-                        (ui.cpuFirst+1)+"–"+ui.cpuLast+" / "+ui.layout.Length+"     ":"";
+                    string page=ui.cpuLast-ui.cpuFirst<ui.workspace.layout.Length?
+                        (ui.cpuFirst+1)+"–"+ui.cpuLast+" / "+ui.workspace.layout.Length+"     ":"";
                     string stamp=ui.SampleLabel.Length>0?ui.SampleLabel+"     ":"";
                     Label(g,page+stamp+"总占用  "+ui.Usage(-1),small,Soft,x+U(112),y,w-U(112),h,StringAlignment.Far);
                     y+=h; cy+=h;
                 } else if(ui.SampleLabel.Length>0) Label(g,ui.SampleLabel,small,Soft,x,y,w,h,StringAlignment.Far);
                 if(!ui.monitor) {
                     int auto=x+ui.cpuAuto*CellWidth, aw=ui.cpuAutoWidth*CellWidth;
-                    bool chosen=ui.cpu==0;
+                    bool chosen=ui.workspace.cpu==0;
                     Box(g,auto,y+1,aw,h-1,U(7),chosen?(focus?Focus:Green):Card,chosen && focus?Mint:0);
                     if(chosen) Symbol(g,focus?"arrow":"check",Mint,auto+U(8),cy,U(15));
                     Label(g,"自动",strong,chosen?Mint:Soft,auto+(chosen?U(13):0),y,aw-(chosen?U(13):0),h,StringAlignment.Center);
@@ -286,13 +292,13 @@ namespace ComsolCli
                 for(int i=ui.cpuFirst;i<ui.cpuLast;i++) {
                     int xx=x+(ui.cpuStart+(i-ui.cpuFirst)*ui.cpuWidth)*CellWidth;
                     int width=ui.cpuWidth*CellWidth-gap;
-                    bool chosen=!ui.monitor && ui.cpu==i+1;
+                    bool chosen=!ui.monitor && ui.workspace.cpu==i+1;
                     Box(g,xx,y+1,width,h-1,U(7),chosen?(focus?Focus:Green):Card,chosen && focus?Mint:0);
                     if(chosen) Symbol(g,focus?"arrow":"check",Mint,xx+U(6),cy,U(15));
                     int start=xx+(chosen?U(25):U(12)), end=xx+width-U(12);
                     bool cores=end-start>=U(178);
-                    Label(g,"G"+ui.layout[i].Id,monoBold,chosen?Mint:Text,start,y,U(33),h);
-                    if(cores) Label(g,ui.layout[i].Count+" 核",small,Soft,start+U(35),y,U(55),h);
+                    Label(g,"G"+ui.workspace.layout[i].Id,monoBold,chosen?Mint:Text,start,y,U(33),h);
+                    if(cores) Label(g,ui.workspace.layout[i].Count+" 核",small,Soft,start+U(35),y,U(55),h);
                     int pct=ui.Load(i), from=start+U(cores?91:36);
                     Meter(g,from,cy,end-U(48)-from,U(7),pct,pct>=90?Gold:Mint);
                     Label(g,ui.Usage(i),monoBold,pct>=90?Gold:Text,end-U(44),y,U(44),h,StringAlignment.Far);
@@ -331,19 +337,54 @@ namespace ComsolCli
                 Label(g,clocks,small,Text,left,top,end-left-dw-U(22),h,StringAlignment.Far);
                 Label(g,j.Detail,small,Soft,left,top,end-left-dw-cw-U(45),h);
             }
-            void DeviceList(Graphics g,Terminal ui){
-                int x=(ui.inset+ui.deviceX)*CellWidth,y=ui.deviceY*CellHeight;
-                int w=ui.deviceWidth*CellWidth,step=ui.deviceStep*CellHeight;
-                Box(g,x-U(5),y-U(5),w+U(5),step*3+U(10),U(13),Raised,Edge);
-                for(int i=0;i<3;i++){
-                    int top=y+i*step,cy=top+step/2;
-                    bool sel=i==ui.deviceIndex,current=(i==0&&!ui.remote)||(i==1&&ui.remote);
-                    if(sel)Box(g,x+U(3),top+U(2),w-U(11),step-U(4),U(8),Focus,0x38736f);
-                    if(current)g.FillEllipse(Brush(Mint),x+U(15),cy-U(4),U(8),U(8));
-                    string title=i==0?"本机计算":i==1?"远程计算":ui.remembered?"连接设置":"＋ 添加设备";
-                    Label(g,title,sel?strong:body,sel?Mint:i==2?Sky:Text,x+U(32),top,w-U(42),step);
-                    string state=i==0?"本地运行":i==1?(ui.linked&&ui.canRemote?ui.latency:ui.remembered?"离线":"未配对"):"F3";
-                    Label(g,state,small,i==1&&ui.linked?Mint:Soft,x,top,w-U(22),step,StringAlignment.Far);
+            void DeviceList(Graphics g,Terminal ui) {
+                int h=CellHeight, x=(ui.inset+ui.deviceX)*CellWidth, w=ui.deviceWidth*CellWidth;
+                int y=(ui.renaming?ui.renameY-2:ui.deviceY-1)*h;
+                int counter=U(84);
+                string heading=ui.renaming?"重命名   /   "+ui.Focused.Name:"设备   /   当前工作区   "+ui.Active.Name;
+                Label(g,heading,nav,Text,x+U(9),y,w-counter-U(10),h);
+                Label(g,(ui.deviceIndex+1)+" / "+ui.devices.Length,mono,Sky,x,y,w-U(12),h,StringAlignment.Far);
+                if(ui.renaming) {
+                    Label(g,"此名称仅在本机显示",small,Soft,x+U(10),y+h,w-U(20),h);
+                    Box(g,x,y+2*h,w,h,U(5),Raised,Azure);
+                    Label(g,ui.renameText,body,Text,x+U(10),y+2*h,w-U(20),h);
+                    Label(g,ui.renameText.Length+" / 24      Ctrl+A  全选      Ctrl+V  粘贴",small,Soft,x+U(10),y+3*h,w-U(20),h);
+                } else {
+                    int step=ui.deviceStep*h, margin=ui.deviceStep==2?U(3):1;
+                    bool latency=w>=U(560);
+                    int statusX=x+w-U(latency?180:87), roleX=statusX-U(83);
+                    for(int i=ui.deviceTop;i<ui.deviceTop+ui.deviceCount;i++) {
+                        DeviceInfo d=ui.devices[i];
+                        int row=ui.deviceY*h+(i-ui.deviceTop)*step, cy=row+step/2;
+                        bool focus=i==ui.deviceIndex, current=d.Id==ui.activeId;
+                        int ink=d.Pending?Gold:d.Online||d.Local?Mint:Soft;
+                        Box(g,x,row+margin,w,step-2*margin,U(8),focus?Active:current?Green:Card,focus?Azure:Edge);
+                        if(focus) Symbol(g,"arrow",Sky,x+U(10),cy,U(14));
+                        if(current) Symbol(g,"check",Mint,x+U(32),cy,U(16));
+                        bool detail=ui.deviceStep==2&&!string.IsNullOrEmpty(d.Detail);
+                        int labelX=x+U(58), area=roleX-labelX-U(13);
+                        Label(g,d.Name,current||focus?strong:body,current?Mint:Text,labelX,row,area,detail?h:step);
+                        if(detail) Label(g,d.Detail,small,Soft,labelX,row+h-U(3),area,h);
+                        Label(g,d.Role,small,d.Controller?Sky:Soft,roleX,row,U(79),step);
+                        g.FillEllipse(Brush(ink),statusX,cy-U(4),U(8),U(8));
+                        Label(g,d.Status,small,ink,statusX+U(15),row,U(68),step);
+                        if(latency&&d.Online) Label(g,d.Latency,mono,Soft,x+w-U(104),row,U(86),step,StringAlignment.Far);
+                    }
+                    if(ui.deviceCount<ui.devices.Length) {
+                        int span=ui.deviceCount*step;
+                        Box(g,x+w-U(4),ui.deviceY*h+ui.deviceTop*span/ui.devices.Length,U(4),
+                            Math.Max(U(4),ui.deviceCount*span/ui.devices.Length),U(2),Azure);
+                    }
+                    Label(g,ui.DeviceDetail,small,Soft,x+U(9),(ui.deviceActionY-1)*h,w-U(18),h);
+                }
+                string[] actions=ui.DeviceActions;
+                for(int i=0;i<actions.Length;i++) {
+                    int left=x+i*ui.deviceWidth/actions.Length*CellWidth;
+                    int width=x+(i+1)*ui.deviceWidth/actions.Length*CellWidth-left;
+                    int row=ui.deviceActionY*h;
+                    bool primary=ui.renaming?i==0:i==actions.Length-1;
+                    Box(g,left+U(2),row+1,width-U(4),h-2,U(6),primary?Active:Raised,primary?Azure:Edge);
+                    Label(g,actions[i],small,primary?Sky:Text,left,row,width,h,StringAlignment.Center);
                 }
             }
             void RouteCards(Graphics g,Terminal ui,int x,int w){
@@ -387,19 +428,18 @@ namespace ComsolCli
                         bool selected=section==k;
                         int row=(ui.settingY+k*2)*h;
                         if(selected)Box(g,x,row+U(3),side-U(20),2*h-U(6),U(9),Active);
-                        string name=k==0?"常规与更新":k==1?"远程连接":k==2?"网络线路":"访问权限";
+                        string name=k==0?"常规与更新":k==1?"设备":k==2?"网络线路":"访问权限";
                         Label(g,name,strong,selected?Sky:Soft,x+U(12),row,side-U(32),2*h);
-                        if(side>U(165))Label(g,k==0?"F2":k==1?"F3":k==2?"F4":"F6",small,selected?Sky:Soft,x,row,side-U(34),2*h,StringAlignment.Far);
+                        if(side>U(165))Label(g,k==0?"F2":k==1?"Ctrl+D":k==2?"F4":"F6",small,selected?Sky:Soft,x,row,side-U(34),2*h,StringAlignment.Far);
                     }
                     x+=side;w-=side;
                 }
                 if(ui.linkPage){
-                    string heading=ui.linkStage=="browse"?"选择文件与目录":ui.routeSection?"网络线路":ui.accessSection?"访问权限":"远程连接";
-                    Label(g,heading,nav,Text,x,y,w-U(96),h);
+                    string heading=ui.ManagedTitle;
                     int back=Math.Min(13*CellWidth,U(110));
+                    Label(g,heading,nav,Text,x,y,w-back-U(10),h);
                     Box(g,x+w-back,y+1,back,h-2,U(7),Raised,Edge);
                     Label(g,"返回   Esc",strong,Sky,x+w-back,y,back,h,StringAlignment.Center);
-                    if(!ui.routeGrid&&w>U(320))Label(g,ui.linked?"已连接":ui.remembered?"未连接":"未配对",strong,ui.linked?Mint:Soft,x,y,w-back-U(18),h,StringAlignment.Far);
                     int row=ui.settingY*h;
                     Label(g,ui.linkTitle,strong,Text,x+U(8),row,w-U(12),h);
                     Label(g,ui.linkNote,small,Soft,x+U(8),row+h,w-U(12),h);
@@ -445,16 +485,18 @@ namespace ComsolCli
                         Label(g,(j+1)+"    "+ui.linkItems[j],body,Text,x+U(10),row,w-U(14),h);
                     return;
                 }
-                Label(g,side>0?"常规与更新":"设置",nav,Text,x,y,w,h);
-                Label(g,"GitHub     "+ui.repository,body,Soft,x+U(75),y,w-U(75),h,StringAlignment.Far);
+                if(ui.settingY>ui.navHeight) {
+                    Label(g,side>0?"常规与更新":"设置",nav,Text,x,y,w,h);
+                    Label(g,"GitHub     "+ui.repository,body,Soft,x+U(75),y,w-U(75),h,StringAlignment.Far);
+                }
                 y=ui.settingY*h;
                 int step=h*ui.settingStep, pad=ui.settingStep==2?U(4):1;
-                for(int i=0;i<ui.SettingCount;i++,y+=step) {
+                foreach(int i in ui.SettingIds()) {
                     bool current=i==ui.setting;
                     int cy=y+step/2;
                     Box(g,x,y+pad,w,step-2*pad,U(8),current?Focus:Card,current?0x38736f:0);
                     if(current) Symbol(g,"arrow",Mint,x+U(9),cy,U(16));
-                    Label(g,options[i],current?strong:body,Text,x+U(34),y,w-U(151),step);
+                    Label(g,ui.SettingLabel(i),current?strong:body,Text,x+U(34),y,w-U(151),step);
                     if(IsSwitch(i)) {
                         bool on=ui.switches[i];
                         int th=U(20), tw=U(38), d=th-2*U(3);
@@ -465,6 +507,7 @@ namespace ComsolCli
                     else {
                         Label(g,ui.SettingValue(i),strong,i==Install?Gold:Sky,end-w/2,y,w/2,step,StringAlignment.Far);
                     }
+                    y+=step;
                 }
                 if(y/h<ui.height-2) Label(g,ui.updateMessage,small,ui.updateVersion.Length>0?Gold:Soft,x,y,w,h,StringAlignment.Far);
             }
@@ -482,31 +525,29 @@ namespace ComsolCli
                     Label(g,text,strong,shortcut=="Enter"?Text:Soft,x+kw+U(7),y,tw,h);
                     x+=kw+tw+gap+U(7);
                 }
-                bool update=ui.updateVersion.Length!=0;
+                bool update=!ui.deviceMenu && ui.updateVersion.Length!=0;
                 Box(g,badge,y,right-badge,h,U(7),update?Gold:Active);
                 Label(g,ui.badgeText,strong,update?Bg:Sky,badge,y,right-badge,h,StringAlignment.Center);
             }
 
             // Frame computes hit targets and scroll offsets. Compare its rows in logical
             // groups, so a CPU sample never triggers a repaint of unchanged lists.
-            bool priorMenu;
             public Rectangle PaintFrame(Terminal ui,Graphics g,int cols,int rows,ref string[] previous) {
                 lock(ui.sync) {
                     string[] lines=ui.Frame(cols,rows);
-                    int page=cols<42 || rows<12 ? -1 : ui.linkPage?5:ui.settings?3:ui.history?2:ui.inArchive?4:ui.monitor?1:0;
-                    bool full=previous==null || lines.Length!=previous.Length || page!=previousPage || priorMenu || ui.deviceMenu;
-                    priorMenu=ui.deviceMenu;
+                    int page=cols<42 || rows<12 ? -1 : ui.deviceMenu?6:ui.linkPage?5:ui.settings?3:ui.workspace.history?2:ui.inArchive?4:ui.monitor?1:0;
+                    bool full=previous==null || lines.Length!=previous.Length || page!=previousPage;
                     g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
                     g.SmoothingMode=SmoothingMode.AntiAlias;
                     if(full) g.Clear(ColorOf(Bg));
                     int h=CellHeight, x=ui.inset*CellWidth, w=ui.inner*CellWidth;
                     int first=rows,last=0;
-                    int cpuTop=ui.cpuY-(ui.layout.Length==1?0:1);
+                    int cpuTop=ui.cpuY-(ui.workspace.layout.Length==1?0:1);
                     for(int row=0,n;row<lines.Length;row+=n) {
                         n=1;
                         int idx=-1, offset=row-ui.jobY;
                         if(page>=0 && row==0) n=ui.navHeight;
-                        else if((page==3||page==5) && row==ui.navHeight) n=rows-2-row;
+                        else if((page==3||page==5||page==6) && row==ui.navHeight) n=rows-2-row;
                         else if((page==0 || page==1) && row==cpuTop) n=ui.cpuY-cpuTop+1;
                         else if(page==1 && offset>=0 && offset<ui.jobHits.Count) {
                             idx=ui.jobHits[offset];
@@ -524,7 +565,8 @@ namespace ComsolCli
                         if(page<0) Label(g,Sgr.Replace(lines[row],""),body,Text,0,y,cols*CellWidth,h);
                         else if(row==0) Header(g,ui,x,y,w,n*h);
                         else if(row==ui.badgeY) Footer(g,ui,x,y,w);
-                        else if(row==rows-2 && ui.linkPct>=0 && !ui.linkPage && ui.pendingConfirmation==null){
+                        else if(page==6 && row==ui.navHeight) DeviceList(g,ui);
+                        else if(row==rows-2 && ui.linkPct>=0 && !ui.linkPage && !ui.deviceMenu && ui.pendingConfirmation==null && ui.notice.Length==0){
                             int length=w/4,fill=length*ui.linkPct/100;
                             Box(g,x,y+h/2-U(4),length,U(8),U(4),Edge);
                             if(fill>0)Box(g,x,y+h/2-U(4),Math.Max(U(8),fill),U(8),U(4),Mint);
@@ -539,11 +581,11 @@ namespace ComsolCli
                         else if(page==0 && row>=ui.panelY && row<ui.itemsY+ui.rows) {
                             int left=ui.leftWidth*CellWidth, start=left+2*CellWidth;
                             Pane(g,ui,true,x,y,left,row-ui.itemsY);
-                            if(ui.mode!=1) Pane(g,ui,false,x+start,y,w-start,row-ui.itemsY);
-                        } else if(idx>=0) Job(g,ui,ui.jobs[idx],ui.job==idx,false,x,y,w,n);
+                            if(ui.workspace.mode!=1) Pane(g,ui,false,x+start,y,w-start,row-ui.itemsY);
+                        } else if(idx>=0) Job(g,ui,ui.workspace.jobs[idx],ui.workspace.job==idx,false,x,y,w,n);
                         else if(page==2 && row>=ui.recordY && row<ui.recordY+ui.recordCount &&
-                            (idx=ui.record/ui.recordCount*ui.recordCount+row-ui.recordY)<ui.records.Length)
-                            Job(g,ui,ui.records[idx],idx==ui.record,true,x,y,w,1);
+                            (idx=ui.workspace.record/ui.recordCount*ui.recordCount+row-ui.recordY)<ui.workspace.records.Length)
+                            Job(g,ui,ui.workspace.records[idx],idx==ui.workspace.record,true,x,y,w,1);
                         else {
                             if((page==1 || page==2) && row==ui.summaryY) {
                                 int right=Math.Max(U(65),Width(ui.summaryIndex)*CellWidth+U(12));
@@ -558,7 +600,6 @@ namespace ComsolCli
                             }
                         }
                     }
-                    if(ui.deviceMenu && page>=0)DeviceList(g,ui);
                     previous=lines;
                     previousPage=page;
                     if(full) return new Rectangle(0,0,cols*CellWidth,rows*h);

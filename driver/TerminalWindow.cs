@@ -44,6 +44,66 @@ namespace ComsolCli
             string[] lines;
             int offsetX, offsetY;
             bool quitting;
+            readonly NameEditor editor;
+            // A real edit control provides native IME composition, selection and undo.
+            // Validate pasted text before a single-line control can silently truncate it.
+            sealed class NameEditor : TextBox
+            {
+                readonly Terminal ui;
+                public NameEditor(Terminal owner) {
+                    ui=owner;
+                    BorderStyle=BorderStyle.None;
+                    ImeMode=ImeMode.On;
+                    BackColor=Color.FromArgb(26,38,54);
+                    ForeColor=Color.FromArgb(227,235,246);
+                    Visible=false;
+                    ShortcutsEnabled=true;
+                }
+                protected override void WndProc(ref Message m) {
+                    if(m.Msg==0x0302) { // WM_PASTE
+                        string text=ClipboardText();
+                        if(text==null) { lock(ui.sync) {ui.notice="无法读取剪贴板";ui.dirty=true;} return; }
+                        string value=Text.Remove(SelectionStart,SelectionLength).Insert(SelectionStart,text);
+                        if(!ValidName(value)) { lock(ui.sync) ui.ReplaceName(value); return; }
+                        SelectedText=text;
+                        return;
+                    }
+                    base.WndProc(ref m);
+                }
+                protected override void OnTextChanged(EventArgs e) {
+                    base.OnTextChanged(e);
+                    lock(ui.sync) {
+                        if(!ui.renaming || Text==ui.renameText) return;
+                        ui.ReplaceName(Text);
+                        if(Text!=ui.renameText) {
+                            int caret=SelectionStart;
+                            Text=ui.renameText;
+                            SelectionStart=Math.Min(caret,TextLength);
+                        }
+                    }
+                }
+            }
+            Font editorFont;
+            bool editing;
+            void SyncEditor() {
+                lock(ui.sync) {
+                    bool show=ui.renaming && ui.width>=42 && ui.height>=12;
+                    if(!show) {
+                        if(editing) { editor.Hide(); Focus(); editing=false; }
+                        return;
+                    }
+                    int h=grid.CellHeight, w=grid.CellWidth;
+                    editor.Bounds=new Rectangle(offsetX+(ui.inset+ui.deviceX+1)*w,
+                        offsetY+ui.renameY*h+(h-editor.PreferredHeight)/2,(ui.deviceWidth-2)*w,editor.PreferredHeight);
+                    if(!editing) {
+                        editor.Text=ui.renameText;
+                        editing=true;
+                        editor.Show();
+                        editor.Focus();
+                        editor.SelectAll();
+                    }
+                }
+            }
             public Window(Terminal owner, Screen screen, IntPtr hide) {
                 ui = owner; console = hide;
                 Text = Product;
@@ -52,6 +112,8 @@ namespace ComsolCli
                 StartPosition = FormStartPosition.Manual;
                 AutoScaleMode = AutoScaleMode.None;
                 ImeMode = ImeMode.Disable;
+                editor=new NameEditor(ui);
+                Controls.Add(editor);
                 BackColor = Color.FromArgb(13,18,26);
                 KeyPreview = true;
                 DoubleBuffered = true;
@@ -89,6 +151,10 @@ namespace ComsolCli
                 Size target = screen.WorkingArea.Size;
                 if (grid != null) grid.Dispose();
                 grid = new Grid(dpi,target.Width-client.Width,target.Height-client.Height);
+                Font prior=editorFont;
+                editorFont=new Font("Microsoft YaHei UI",grid.CellHeight*0.52f,FontStyle.Regular,GraphicsUnit.Pixel);
+                editor.Font=editorFont;
+                if(prior!=null) prior.Dispose();
                 MinimumSize = SizeFromClientSize(new Size(42*grid.CellWidth,12*grid.CellHeight));
                 lines = null;
             }
@@ -156,6 +222,7 @@ namespace ComsolCli
                 }
                 Rectangle changed;
                 using (var g = Graphics.FromImage(image)) changed = grid.PaintFrame(ui,g,cols,rows,ref lines);
+                SyncEditor();
                 if (!changed.IsEmpty) { changed.Offset(offsetX,offsetY); Invalidate(changed); Update(); }
             }
             protected override void OnPaint(PaintEventArgs e) {
@@ -169,6 +236,10 @@ namespace ComsolCli
                     WindowState = WindowState == FormWindowState.Maximized
                         ? FormWindowState.Normal : FormWindowState.Maximized;
                     Render();
+                    return;
+                }
+                if(editing && e.KeyCode!=Keys.Enter && e.KeyCode!=Keys.Escape) {
+                    base.OnKeyDown(e);
                     return;
                 }
                 char ch = (char)0;
@@ -198,6 +269,7 @@ namespace ComsolCli
                 if (disposing) {
                     timer.Dispose();
                     if (appIcon != null) appIcon.Dispose();
+                    if (editorFont != null) editorFont.Dispose();
                     if (image != null) image.Dispose();
                     if (grid != null) grid.Dispose();
                 }

@@ -24,12 +24,13 @@ try {
     $ui.SetCatalog($names,@('solved/A.mph'),@('配方一','配方二','配方三'))
     $ui.SetSample($groups)
     $first = Frame
-    Assert ($first -match 'COMSOL TUI' -and $first -match '(?m)v9\.8\.7\r?$' -and $first -match '总占用 63%' -and
+    Assert ($first -match 'COMSOL 控制中台' -and $first -match '(?m)v9\.8\.7\r?$' -and $first -match '总占用 63%' -and
         $first -match 'G0 16核 .*50%' -and $first -match 'G1 8核 .*88%') 'raised title, version and weighted CPU levels'
     Assert ($first -match 'N +工作区 +P +作业进度 +G +模型归档' -and (Frame 42 12) -match 'N +工作区 +P +进度 +G +归档') 'three tabs with compact labels in narrow consoles'
     Press F2
     Press F3
-    Assert ($ui.Next(0).Kind -eq 'Link') 'open the built-in connection page from settings'
+    Assert ($ui.Next(0).Kind -eq 'Add') 'F3 adds a device from settings'
+    $ui.Notify('')
     $ui.SetLink(12,'联机','核对清单',@('拒绝接收','选择接收目录'),@('结果.csv'),-1,$true)
     Assert ((Frame 42 12) -match '结果.csv' -and !$ui.ReserveInstall()) 'narrow transfer preview and defer updates'
     Press Tab
@@ -352,6 +353,110 @@ foreach ($set in @(@{Cpu=@([ComsolCli.CpuGroup]@{Id=0;Count=16;Idle=14.56})},
     } finally { $ui.Dispose() }
 }
 Write-Output 'PASS edit, mixed progress, history and settings layouts at 45 sizes on one and three CPU groups'
+
+# Address jobs and device administration independently, including duplicate model names.
+$ui=[ComsolCli.Terminal]::new('v3.0.0',$groups)
+try {
+    $ui.SetCatalog(@('local.mph'),@(),@('local recipe'))
+    $ui.SetSample($groups)
+    $local=[ComsolCli.DeviceInfo]@{Id='local';Name='随身电脑';Online=$true}
+    $a=[ComsolCli.DeviceInfo]@{Id='a';Name='光学 A';Online=$true;Paired=$true;Controller=$true;Latency='8 ms'}
+    $b=[ComsolCli.DeviceInfo]@{Id='b';Name='光学 B';Online=$true;Paired=$true;Controller=$true}
+    $other=[ComsolCli.DeviceInfo]@{Id='client';Name='控制室';Online=$true;Paired=$true;Pending=$true}
+    $ui.SetDevices(@($local,$a,$b,$other))
+    Press D -Ctrl
+    Press DownArrow
+    $view=Frame 128 24
+    Assert ($view -match '✓ 随身电脑' -and $view -match '› +光学 A' -and $view -match '控制端 +待确认' -and
+        $view -match '待确认 1' -and $ui.ActiveDeviceId -eq 'local') 'focus, checked workspace and pending controller are separate'
+    $ui.SetDevices(@($local,$b,$a,$other))
+    Press Enter
+    $cmd=$ui.Next(0)
+    Assert ($cmd.Kind -eq 'Switch' -and $cmd.DeviceId -eq 'a' -and $ui.SwitchDevice($cmd.DeviceId)) 'a reordered list keeps the selected device ID'
+    $ui.SetCatalog(@('shared.mph','second.mph'),@(),@('recipe A'))
+    $ui.SetRemoteCpu(@([ComsolCli.CpuGroup]@{Id=0;Count=3;Idle=2}))
+    Press DownArrow
+    Press D -Ctrl
+    Press UpArrow
+    Press F4
+    $cmd=$ui.Next(0)
+    Assert ($cmd.Kind -eq 'Manage' -and $cmd.Mode -eq 4 -and $cmd.DeviceId -eq 'b') 'route access follows focus'
+    $ui.Notify('')
+    $ui.SetLink(3,'线路','选择',@('线路一'),@(),-1,$true,'routes')
+    Press F6
+    $cmd=$ui.Next(0)
+    Assert ($cmd.DeviceId -eq 'b' -and $cmd.Mode -eq 5 -and $ui.ManagedDeviceId -eq 'b' -and
+        $ui.ActiveDeviceId -eq 'a' -and (Frame 96 18) -match '光学 B') 'permissions stay on the managed device'
+    $ui.Notify('')
+    $ui.SetLink(4,'远程连接','确认',@('断开'),@(),-1,$true,'ready')
+    Press Escape
+    Assert (!$ui.ManagedDeviceId -and (Frame 90 18) -match '✓ 光学 A') 'return to list preserves the workspace tick'
+    Press Enter
+    $cmd=$ui.Next(0)
+    Assert ($cmd.DeviceId -eq 'b' -and $ui.SwitchDevice($cmd.DeviceId) -and (Frame 90 18) -notmatch 'recipe A|shared.mph|3核') 'empty second workspace cannot reuse the first catalog or CPU'
+    $ui.SetCatalog(@('shared.mph'),@(),@('recipe B'))
+    $ui.SetFileTransfer($true)
+    Press F2
+    Assert ((Frame 92 18) -match '发送文件到计算端 +· +光学 B') 'settings show the transfer destination'
+    Press DownArrow
+    Press Enter
+    $cmd=$ui.Next(0)
+    Assert ($cmd.Kind -eq 'SendFile' -and $cmd.DeviceId -eq 'b' -and $cmd.Remote) 'manual upload carries its own destination'
+    $ui.Notify('')
+    $b.Online=$false
+    $ui.SetDevices(@($local,$b,$a,$other))
+    Assert ((Frame 92 18) -notmatch '发送文件到计算端' -and !$ui.SwitchDevice('b') -and $ui.ActiveDeviceId -eq 'b') 'offline workspace does not redirect transfers'
+    Press Escape
+    Press Enter
+    Assert (!$ui.Next(0) -and (Frame 42 12) -match '离线') 'stale catalog cannot submit while offline'
+    $null=$ui.SwitchDevice('a')
+    Press Enter
+    $cmd=$ui.Next(0)
+    Assert ($cmd.DeviceId -eq 'a' -and $cmd.Models[0] -eq 1 -and $cmd.Sample[0].Count -eq 3 -and
+        $ui.LocalSample[0].Count -eq 16) 'per-ID cursor and samples restored, host sample unchanged'
+    $ui.Notify('')
+    $ui.ForgetDevice('b')
+    $b.Online=$true
+    $ui.SetDevices(@($local,$a,$b,$other))
+    Assert ($ui.SwitchDevice('b') -and (Frame) -notmatch 'recipe B') 'forgetting a peer evicts its workspace cache'
+    $null=$ui.SwitchDevice('local')
+    Press D -Ctrl
+    Press R
+    Press Q 'Q'
+    Press A '中'
+    Press B '台'
+    Press Enter
+    $cmd=$ui.Next(0)
+    Assert ($cmd.Kind -eq 'Rename' -and $cmd.Name -ceq 'Q中台' -and $cmd.DeviceId -eq 'local') 'rename accepts Chinese and never interprets Q as quit'
+    $ui.Notify('')
+    Press DownArrow
+    Press R
+    foreach ($ch in '随身电脑'.ToCharArray()) { $ui.Key('Packet',$ch,$false,$false) }
+    Press Enter
+    Assert (!$ui.Next(0) -and (Frame 42 12) -match '名称已使用') 'duplicate names stay in editor'
+    Press Escape
+    $list=@($local,$a,$b,$other)+@(1..30 | ForEach-Object {
+        [ComsolCli.DeviceInfo]@{Id="id$_";Name=(('光'*22)+$_);Paired=$true;Detail='等待连接';Latency='23 ms'}
+    })
+    $ui.SetDevices($list)
+    Press End
+    foreach ($width in 42,47,53,57,65,76,80,90,118,168) {
+        foreach ($height in 12,15,17,24,40) {
+            $rows=$ui.Frame($width,$height) -replace '\x1b\[[0-9;]+m',''
+            if ($rows.Count -ne $height -or ($rows -join '') -notmatch '34 / 34') { throw "Device pagination at $width x $height" }
+            foreach ($row in $rows) {
+                if (($row -replace '[\u2e80-\ua4cf\uff01-\uff60]','  ').Length -gt $width) { throw "Device overflow $width x $height [$row]" }
+            }
+        }
+    }
+    Press Enter
+    $cmd=$ui.Next(0)
+    Assert ($cmd.Kind -eq 'Manage' -and $cmd.DeviceId -eq 'id30' -and $ui.ActiveDeviceId -eq 'local') 'multi-page offline entry opens only that connection'
+    $ui.Notify('')
+    Press F3
+    $cmd=$ui.Next(0)
+    Assert ($cmd.Kind -eq 'Add' -and !$cmd.DeviceId -and !$ui.ManagedDeviceId) 'add never reuses a previously managed identity'
+} finally { $ui.Dispose() }
 
 $folder = Join-Path ([IO.Path]::GetTempPath()) ('TEMP_comsol_cache_' + [guid]::NewGuid().ToString('N'))
 $file = Join-Path $folder 'cpu-groups.conf'

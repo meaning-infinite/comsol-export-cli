@@ -12,7 +12,7 @@ $dist = Join-Path $PSScriptRoot 'dist'
 $key = (Get-Date -Format 'yyyyMMddHHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
 $zip = Join-Path $dist ("comsol-export-$version-$key.zip")
 $stage = Join-Path ([IO.Path]::GetTempPath()) ("TEMP_comsol_pack_$key")
-$root = Join-Path $stage 'comsol-export-cli'
+$root = Join-Path $stage 'COMSOL-Control-Hub'
 try {
     [IO.Directory]::CreateDirectory($root) | Out-Null
     foreach ($rel in @($layout.Files) + @($layout.Required)) {

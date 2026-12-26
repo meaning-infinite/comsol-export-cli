@@ -2,7 +2,7 @@
 setlocal DisableDelayedExpansion
 rem Windows PowerShell must find its own modules first when started from PowerShell 7.
 if defined PSModulePath set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules;%PSModulePath%"
-title COMSOL TUI
+title COMSOL Control Hub
 if /i "%~1"=="-Classic" goto classic
 :launch
 rem Per-window handoff ID, in the same format as the saved GUI sessions.
@@ -14,7 +14,7 @@ rem Only a completed install with a saved session returns the restart code.
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\cli.ps1" %*
     if errorlevel 75 if not errorlevel 76 (
         set "COMSOL_EXPORT_RESTORE=%COMSOL_TUI_LAUNCHER%"
-        echo   COMSOL TUI   Restarting...
+        echo   COMSOL Control Hub   Restarting...
         goto launch
     )
     if errorlevel 1 goto failed

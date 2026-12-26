@@ -5,7 +5,7 @@ $repo=Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'driver/CpuPlacement.ps1')
 . (Join-Path $repo 'driver/ConsoleUi.ps1')
 Import-CliRuntime
-$script:CliVersion='v2.13.0'
+$script:CliVersion='v3.0.0'
 $base=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_devices_'+[guid]::NewGuid().ToString('N'))
 $modelsHome=Join-Path $base 'models'
 $JobsDir=Join-Path $base 'output'
@@ -76,7 +76,7 @@ try {
     $ui.SetCatalog(@('本机一','本机二'),@(),@('本机配方'))
     $ui.SetSample($groups)
     $ui.SetDevice($true,$true,$true,'2 ms')
-    Send-Key D $true; Send-Key Enter
+    Send-Key D $true; Send-Key DownArrow; Send-Key Enter
     $switch=$ui.Next(0)
     Verify-Device ($switch.Kind -eq 'Switch' -and $switch.Mode -eq 1) 'Ctrl+D and switch by keyboard'
     $ui.SwitchDevice($true)
@@ -96,7 +96,7 @@ try {
     Verify-Device ($state.Frame.Jobs.Count -eq 1 -and !$json.Contains('别人的结果') -and !$json.Contains('TEMP_devices_')) 'workspace scope and privacy'
     Show-Workspace $state ([pscustomobject]@{Source=@()}) $ui
     $frame=$ui.Frame(115,30)-join ''
-    Verify-Device ($frame.Contains('样本.mph') -and $frame.Contains('远程计算') -and !$frame.Contains('本机一')) 'remote catalog'
+    Verify-Device ($ui.ActiveDeviceId -eq 'remote' -and $frame.Contains('样本.mph') -and $frame.Contains('远程提交') -and !$frame.Contains('本机一')) 'remote catalog'
     $localCatalog=[pscustomobject]@{Source=@([pscustomobject]@{Name='本机测试模型.mph';FullName='opaque本地路径.mph';Entry=@{};Missing=$false})}
     $state.Frame.AllowUpload=$false
     Show-Workspace $state $localCatalog $ui
@@ -130,8 +130,9 @@ try {
     $ui.SwitchDevice($false)
     Verify-Device (($ui.Frame(115,30)-join '').Contains('本机一')) 'original local catalog restored'
     $ui.SetDevice($true,$true,$false,'')
-    Send-Key D $true
-    Verify-Device ($ui.Next(0).Kind -eq 'Link') 'worker skips device dropdown'
+    Send-Key D $true; Send-Key DownArrow; Send-Key Enter
+    Verify-Device ($ui.Next(0).Kind -eq 'Manage') 'worker opens management without switching compute'
+    $ui.Notify('')
     $ui.SetLink(10,'发送结果文件夹','output',[string[]]@(1..100),@(),-1,$true,'browse')
     $null=$ui.Frame(88,24)
     Send-Key End;Send-Key Spacebar
@@ -139,12 +140,13 @@ try {
     Verify-Device ($nav.Groups[0] -eq 99 -and $nav.Groups[1] -eq 2) 'inline folder navigation'
     $Root=$base
     $Models=$dir
-    $agent=@{Files=@{};Pipe=$null}
+    $agent=@{Pipe=$null}
+    $devices=[ordered]@{local=@{Id='local';Link=$pair;State=$state;Name='本机'}}
     $session=$state.Session
     $controllers=[Collections.ArrayList]::new()
     function Call-Fixture($name,$params) {
         $call=[pscustomobject]@{tool=$name;params=[pscustomobject]$params}
-        Invoke-AgentCommand $call $agent $pair $state $session $ui $controllers
+        Invoke-AgentCommand $call $agent $devices $session $ui $controllers
     }
     function Verify-Denied($name,$params) {
         $denied=$false
@@ -179,7 +181,7 @@ try {
         [IO.File]::Copy((Join-Path $repo "driver\$file"),(Join-Path $agentDir $file))
     }
     . (Join-Path $agentDir 'AgentControl.ps1')
-    Step-Agent $agent $pair $state $session $ui $controllers
+    Step-Agent $agent $devices $session $ui $controllers
     $QueueFile=Join-Path $base 'fixture.queue'
     [IO.File]::WriteAllText($QueueFile,'mock')
     $agent.WatchLocal=$true
@@ -204,6 +206,9 @@ try {
     $psi.StandardOutputEncoding=[Text.Encoding]::UTF8
     $proc=[Diagnostics.Process]::Start($psi)
     try {
+        # The tool schemas can exceed the redirected stream's fixed buffer.
+        $stdout=$proc.StandardOutput.ReadToEndAsync()
+        $stderr=$proc.StandardError.ReadToEndAsync()
         # Test UTF-8 with an explicit preamble regardless of the test host's code page.
         if (!$proc.StandardInput.Encoding.GetPreamble().Length) {
             $proc.StandardInput.BaseStream.Write([byte[]](239,187,191),0,3)
@@ -215,13 +220,13 @@ try {
         $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_shell","arguments":{}}}')
         $proc.StandardInput.Close()
         for ($i=0;$i -lt 500 -and !$proc.HasExited;$i++) {
-            Step-Agent $agent $pair $state $session $ui $controllers
+            Step-Agent $agent $devices $session $ui $controllers
             Start-Sleep -Milliseconds 25
         }
         if (!$proc.HasExited) {throw 'MCP timeout'}
-        if ($proc.ExitCode) {throw $proc.StandardError.ReadToEnd()}
-        $parts=@($proc.StandardOutput.ReadToEnd().Trim() -split '\r?\n' | ForEach-Object {ConvertFrom-Json -InputObject $_})
-        Verify-Device ($parts.Count -eq 4 -and $parts[0].result.serverInfo.name -eq 'comsol-tui' -and $parts[1].result.tools.Count -eq 6 -and $parts[3].error.code -eq -32602) 'MCP handshake'
+        if ($proc.ExitCode) {throw $stderr.Result}
+        $parts=@($stdout.Result.Trim() -split '\r?\n' | ForEach-Object {ConvertFrom-Json -InputObject $_})
+        Verify-Device ($parts.Count -eq 4 -and $parts[0].result.serverInfo.version -eq '3.0.0' -and $parts[1].result.tools.Count -eq 7 -and $parts[3].error.code -eq -32602) 'MCP handshake'
         Verify-Device ($parts[2].result.content[0].text.Contains('样本.mph')) 'MCP stdio to controller'
     } finally {
         if (!$proc.HasExited) {$proc.Kill()}
@@ -232,6 +237,8 @@ try {
         $navUi.SetCatalog(@('test.mph'),@(),@('r'))
         $navUi.SetDevice($true,$true,$true,'1 ms')
         $navUi.SetLink(1,'控制端','已配对',@('进入远程工作区'),@(),-1,$true,'ready')
+        $navUi.Key('D',0,$false,$true)
+        $navUi.Key('DownArrow',0,$false,$false)
         $navUi.Key('F4',0,$false,$false)
         Verify-Device ($navUi.Next(0).Groups[1] -eq 4) 'F4 opens routes directly'
         $navUi.Notify('')
@@ -268,13 +275,18 @@ try {
     [ComsolCli.TerminalLink]::PairFixture($client,$worker)
     $peerState=New-WorkspaceState
     $serverState=New-WorkspaceState
+    $devices['legacy']=@{Id='legacy';Link=$client;State=$peerState;Name='A'}
     $workerSession=@{Folder=$remoteBase;Dirs=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)}
     [void]$workerSession.Dirs.Add($jobpath)
     function Pump-Remote($check) {
         for ($i=0;$i -lt 500;$i++) {
             Step-WorkspaceServer $worker $serverState $workerSession $ui $controllers
-            Step-WorkspaceClient $client $peerState $ui $null
-            Step-Agent $agent $client $peerState $session $ui $controllers
+            Step-WorkspaceClient $client $peerState $ui $null ($ui.ActiveDeviceId -eq 'legacy')
+            if ($clientB) {
+                Step-WorkspaceServer $workerB $serverB $workerSession $ui $controllers '控制端 B'
+                Step-WorkspaceClient $clientB $peerB $ui $null ($ui.ActiveDeviceId -eq $idB)
+            }
+            Step-Agent $agent $devices $session $ui $controllers
             if (& $check) {return}
             Start-Sleep -Milliseconds 25
         }
@@ -312,7 +324,7 @@ try {
     $writer.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
     $rpc=@{Id=1}
     function Invoke-FixtureRemote($name,$params,[switch]$ExpectDenied) {
-        $params.target='remote'
+        if ($name -ne 'list_devices') {$params.target='remote'}
         $rpc.Id++
         $msg=@{jsonrpc='2.0';id=$rpc.Id;method='tools/call';params=@{name=$name;arguments=$params}}
         $writer.WriteLine((ConvertTo-Json -InputObject $msg -Compress -Depth 7))
@@ -356,7 +368,7 @@ try {
         while($hold.Elapsed.TotalSeconds -lt 36){
             Step-WorkspaceServer $worker $serverState $workerSession $ui $controllers
             Step-WorkspaceClient $client $peerState $ui $null
-            Step-Agent $agent $client $peerState $session $ui $controllers
+            Step-Agent $agent $devices $session $ui $controllers
             Start-Sleep -Milliseconds 100
         }
         Verify-Device (!$wake.IsCompleted -and $startTicket -eq $agent.Ticket) '36 seconds with no intermediate query or response'
@@ -397,6 +409,73 @@ try {
     Pump-Remote {!($peerState.Frame.AgentMask -band 2)}
     Invoke-FixtureRemote submit_job @{model=$remoteList.models[0].id;mode='solve'} -ExpectDenied
     Verify-Device ($dispatches -eq 3) 'revoked submission never reaches scheduler'
+    $worker.Navigate($worker.Read(-1).Revision,0,1)
+
+    # Two independent loopback pairs, one shared scheduler, one MCP process and one pipe.
+    $firstPipe=$agent.Pipe
+    $idB=[guid]::NewGuid().ToString('N')
+    $workerB=New-WorkspaceLink $modelsHome (Join-Path $remoteBase "device-$idB.pair") $false
+    $clientB=New-WorkspaceLink $Models (Join-Path $base "device-$idB.pair") $false
+    [ComsolCli.TerminalLink]::PairFixture($clientB,$workerB)
+    $peerB=New-WorkspaceState
+    $serverB=New-WorkspaceState
+    $devices[$idB]=@{Id=$idB;Link=$clientB;State=$peerB;Name='B'}
+    $a=$client.Workspace
+    $b=$clientB.Workspace
+    # Even a stale viewing set containing A's work must not let B mirror it.
+    [void]$workerSession.Dirs.Add($items[0].jobDir)
+    $pathB=[IO.Directory]::CreateDirectory((Join-Path $workerB.PairRoot 'output\mock')).FullName
+    [IO.File]::WriteAllText((Join-Path $pathB 'remote.csv'),'B,42')
+    $jobB=Get-WorkspaceJobId $pathB
+    $items+=@([pscustomobject]@{jobDir=$pathB;name='B only';status='done'})
+    $peerB.Awaiting[$jobB]=$true
+    $ui.SetDevices([ComsolCli.DeviceInfo[]]@(
+        [ComsolCli.DeviceInfo]@{Id='local';Name='本机';Online=$true}
+        [ComsolCli.DeviceInfo]@{Id='legacy';Name='A';Paired=$true;Controller=$true;Online=$true}
+        [ComsolCli.DeviceInfo]@{Id=$idB;Name='B';Paired=$true;Controller=$true;Online=$true}
+    ))
+    $null=$ui.SwitchDevice('legacy')
+    Show-Workspace $peerState $null $ui
+    Pump-Remote {$peerB.Results[$jobB]}
+    Verify-Device ($peerB.Frame.Jobs.Count -eq 1 -and $peerB.Frame.Jobs[0].Dir -eq $jobB -and !$serverB.Map.ContainsKey($remoteJob)) 'worker never mirrors another controller'
+    Verify-Device ($peerB.Results[$jobB].StartsWith((Join-Path $JobsDir "远程计算\$b\")) -and !$peerState.Results.Count -and
+        $peerB.Rows.Count -eq 0 -and $ui.ActiveDeviceId -eq 'legacy' -and $peerState.Rows[0].Dir -eq $remoteJob) 'background automatic download leaves active view intact'
+    $peers=Invoke-FixtureRemote list_devices @{}
+    Verify-Device ($peers.devices.Count -eq 2 -and $a -in $peers.devices.device -and $b -in $peers.devices.device -and $agent.Pipe -eq $firstPipe) 'discover authorized peers on a single pipe'
+    Invoke-FixtureRemote get_jobs @{} -ExpectDenied
+    Invoke-FixtureRemote get_jobs @{device='B'} -ExpectDenied
+    Invoke-FixtureRemote wait_for_job @{job=$jobB;seconds=0} -ExpectDenied
+    Invoke-FixtureRemote read_result @{device=$b;job=$remoteJob} -ExpectDenied
+    Invoke-FixtureRemote submit_job @{device=$b;model=$remoteList.models[0].id;mode='solve'} -ExpectDenied
+    $listB=Invoke-FixtureRemote get_workspace @{device=$b}
+    $waitB=Invoke-FixtureRemote wait_for_job @{device=$b;job=$jobB;seconds=0}
+    Verify-Device ($listB.models[0].id -ne $remoteList.models[0].id -and $waitB.terminal -and $waitB.job.name -eq 'B only' -and $dispatches -eq 3) 'remote model IDs and wait queries are pair scoped'
+
+    $rpc.Id++
+    $msg=@{jsonrpc='2.0';id=$rpc.Id;method='tools/call';params=@{name='download_results';arguments=@{target='remote';device=$b;job=$jobB}}}
+    $writer.WriteLine((ConvertTo-Json -InputObject $msg -Compress -Depth 7))
+    $collect=$remoteProc.StandardOutput.ReadLineAsync()
+    Pump-Remote {$agent.Waiting}
+    Verify-Device ($agent.Waiting.Link -eq $clientB) 'pending download pinned to B while viewing A'
+    $null=$ui.SwitchDevice($idB)
+    Show-Workspace $peerB $null $ui
+    Pump-Remote {$collect.IsCompleted}
+    $received=ConvertFrom-Json -InputObject $collect.Result
+    Verify-Device (!$received.result.isError -and $peerB.AgentFiles[$jobB].StartsWith((Join-Path $JobsDir "Agent\$b\")) -and
+        !$peerState.AgentFiles.ContainsKey($jobB) -and $peerState.AgentFiles.ContainsKey($remoteJob)) 'switching views cannot redirect a receipt'
+    $resultB=Invoke-FixtureRemote read_result @{device=$b;job=$jobB}
+    $pageB=Invoke-FixtureRemote read_result @{device=$b;job=$jobB;file=$resultB.files[0].id}
+    Verify-Device ($pageB.text -eq 'B,42') 'read result from B only'
+    $devices.Remove('local')
+    Verify-Denied get_workspace @{target='local'}
+    $clientB.Navigate($clientB.Read(-1).Revision,2,0)
+    foreach ($i in 0,1,2,3) {$clientB.Navigate($clientB.Read(-1).Revision,$i,0)}
+    Invoke-FixtureRemote get_jobs @{device=$b} -ExpectDenied
+    Invoke-FixtureRemote get_jobs @{} -ExpectDenied
+    $remaining=Invoke-FixtureRemote list_devices @{}
+    $stillVisible=Invoke-FixtureRemote get_jobs @{device=$a}
+    Verify-Device ($remaining.devices.Count -eq 1 -and $remaining.devices[0].device -eq $a -and
+        $stillVisible.jobs[0].id -eq $remoteJob -and !$peerB.AgentFiles.Count) 'revoking B retains A and never grants implicit routing'
     $writer.Dispose()
     $remoteProc.StandardInput.BaseStream.Close()
     if (!$remoteProc.WaitForExit(5000) -or $remoteProc.ExitCode -ne 0) {throw 'MCP shutdown'}
@@ -411,6 +490,8 @@ try {
     }
     if($worker){$worker.Dispose()}
     if($client){$client.Dispose()}
+    if($workerB){$workerB.Dispose()}
+    if($clientB){$clientB.Dispose()}
     if($agent.Pipe){$agent.Pipe.Dispose()}
     $ui.Dispose()
     if($pair){$pair.Dispose()}

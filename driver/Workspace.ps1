@@ -20,7 +20,7 @@ function New-WorkspaceLink([string]$folder,[string]$file,[bool]$resume) {
 
 function New-WorkspaceState {
     @{ Key=''; Root=''; Session=$null; Next=[datetime]::MinValue; Map=@{}; Frame=$null; Revision='';
-       Models=@(); Recipes=@(); Rows=@(); Stay=$false; Awaiting=@{}; Results=@{}; Receiving=$false }
+       Models=@(); Recipes=@(); Rows=@(); Stay=$false; Awaiting=@{}; Results=@{}; Receiving=$false; AgentFiles=@{} }
 }
 
 function Close-WorkspaceState($state) {
@@ -49,6 +49,7 @@ function Get-WorkspaceRows($state,$limits=$null,$ui=$null) {
     $prefix=$prefix.TrimEnd('\')+'\'
     $watch=$state.Monitor
     $mirror=$limits -and $limits.ShareWindow -and $watch -and $watch.Dirs
+    if ($mirror) { $localPrefix=[IO.Path]::GetFullPath($JobsDir).TrimEnd('\')+'\' }
     $paired=@{}
     $jobs=@(foreach ($candidate in Get-Queue) {
         if (!$candidate.jobDir) {continue}
@@ -57,7 +58,8 @@ function Get-WorkspaceRows($state,$limits=$null,$ui=$null) {
             $result=if ($candidate.resultDir) {$candidate.resultDir}else{$path}
             if ($limits -and !$limits.VisibleJob($candidate.model,$result)) {continue}
             $paired[$path]=$true
-        } elseif (!$mirror -or !$watch.Dirs.Contains($path)) {continue}
+        } elseif (!$mirror -or !$watch.Dirs.Contains($path) -or
+                  !$path.StartsWith($localPrefix,[StringComparison]::OrdinalIgnoreCase)) {continue}
         if ($ui -and $ui.IsDismissed($path)) {continue}
         $candidate
     })
@@ -130,7 +132,7 @@ function Invoke-WorkspaceRequest($q,$state,$ui,$controllers,$localModel=$null) {
         return
     }
     if ($q.Action -eq 5) {
-        $path=Show-WorkspaceOpenFile '选择要发送给控制端的文件'
+        $path=Show-WorkspaceOpenFile ('选择要发送给控制端的文件 · '+$state.Name)
         if (!$path) { $q.Result='计算端已取消选择文件'; throw 'cancelled' }
         $item=Get-Item -LiteralPath $path
         if ($item.PSIsContainer) { $q.Result='请选择文件，而不是目录'; throw 'not a file' }
@@ -188,8 +190,9 @@ function Invoke-WorkspaceRequest($q,$state,$ui,$controllers,$localModel=$null) {
     } finally { $view.Dispose() }
 }
 
-function Step-WorkspaceServer($link,$state,$session,$ui,$controllers) {
+function Step-WorkspaceServer($link,$state,$session,$ui,$controllers,$name='') {
     if ($link.Workspace -notmatch '^[a-f0-9]{32}$') {return}
+    $state.Name=if ($name) {$name} else {$link.Workspace.Substring(0,8)}
     if ($state.Key -ne $link.Workspace) {
         Close-WorkspaceState $state
         $state.Key=$link.Workspace
@@ -233,6 +236,11 @@ function ConvertTo-WorkspaceText([string]$value) {
     if ($value.Length -gt 512 -or $value -match '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]') { throw 'invalid label' }
     $value
 }
+function Get-WorkspaceDownloadRoot($link,[bool]$agentDownload) {
+    if ($link.Workspace -cnotmatch '\A[a-f0-9]{32}\z') {throw 'workspace'}
+    $base=if ($agentDownload) {'Agent'} else {'远程计算'}
+    Join-Path $JobsDir ($base+'\'+$link.Workspace)
+}
 function Show-Workspace($state,$catalog,$ui) {
     if (!$ui.Remote -or !$state.Frame) {return}
     $view=$state.Frame
@@ -243,6 +251,14 @@ function Show-Workspace($state,$catalog,$ui) {
         $state.Rows=@(); $state.Models=@(); $state.Recipes=@(); $state.Revision=''
         $ui.Notify('计算端已关闭远程访问')
         return
+    }
+    if ($state.Submission) {
+        $ui.Submitted($state.Submission.Job,$state.Stay,1)
+        $state.Submission=$null
+    }
+    if ($state.Message) {
+        $ui.ReportTransfer($state.Message)
+        $state.Message=$null
     }
     $groups=[ComsolCli.CpuGroup[]]@(foreach ($g in $view.Groups) {
         if ($g.Count -lt 1 -or $g.Count -gt 64) {throw 'group'}
@@ -303,17 +319,17 @@ function Invoke-WorkspaceClient($link,$state,$cmd,$ui,$catalog) {
             if (@($state.Rows | Where-Object { $_.Dir -eq $cmd.JobDir -and $_.MonitorOnly }).Count) {throw '此项仅同步进度，请从计算端发送结果'}
             $q=[ComsolCli.WorkspaceRequest]::new()
             $q.Action=3;$q.Job=$cmd.JobDir
-            $q.LocalFolder=Join-Path $JobsDir '远程计算'
+            $q.LocalFolder=Get-WorkspaceDownloadRoot $link $false
         }
         'SendFile' {
-            $file=Show-WorkspaceOpenFile '选择要发送到计算端的文件'
+            $file=Show-WorkspaceOpenFile ('选择要发送的文件 · '+$state.Name)
             if (!$file) { $ui.Notify('已取消发送文件');return }
             $item=Get-Item -LiteralPath $file
             $q=[ComsolCli.WorkspaceRequest]::new()
             $q.Action=4;$q.LocalFile=$item.FullName
         }
         'ReceiveFile' {
-            $folder=Show-WorkspaceFolder '选择接收文件的保存目录'
+            $folder=Show-WorkspaceFolder ('选择接收文件的保存目录 · '+$state.Name)
             if (!$folder) { $ui.Notify('已取消接收文件');return }
             $q=[ComsolCli.WorkspaceRequest]::new()
             $q.Action=5;$q.LocalFolder=$folder
@@ -331,28 +347,31 @@ function Invoke-WorkspaceClient($link,$state,$cmd,$ui,$catalog) {
             $q.Group=if($cmd.Groups.Length){$cmd.Groups[0]}else{-1}
             $q.Recipes=[string[]]@(if($cmd.Mode -ne 1){foreach($i in $cmd.Recipes){$state.Recipes[$i]}})
             if($q.Recipes.Length -gt 32){throw '单次最多 32 份配方'}
-            $state.Stay=$cmd.StayOnCreate
         }
         default {throw '当前远程工作区不支持此操作'}
     }
     if(!$link.Queue($q)){throw '连接忙，请稍后再试'}
+    if ($cmd.Kind -eq 'Submit') { $state.Stay=$cmd.StayOnCreate }
 }
 
-function Step-WorkspaceClient($link,$state,$ui,$catalog) {
+function Step-WorkspaceClient($link,$state,$ui,$catalog,[bool]$active=$true) {
+    $visible=$active -and $ui.Remote
     $done=$link.Finish()
     if($done){
         if ($done.Agent) {
             $state.AgentDone=$done
         } elseif($done.Accepted -and $done.Action -in 1,2){
             if ($done.Mode -ne 1 -and $done.Job -match '^[a-f0-9]{64}$') { $state.Awaiting[$done.Job]=$true }
-            $ui.Submitted($done.Job,$state.Stay,1)
-            $ui.SetJobs([ComsolCli.UiJob[]]$state.Rows)
+            if ($visible) {
+                $ui.Submitted($done.Job,$state.Stay,1)
+                $ui.SetJobs([ComsolCli.UiJob[]]$state.Rows)
+            } else { $state.Submission=$done }
         }else{
-            if($done.Accepted){$state.Results[$done.Job]=$done.LocalFolder}
-            if ($state.Receiving) {
-                $state.Receiving=$false
-                if ($ui.Remote) { $ui.ReportTransfer($done.Result) }
-            } else { $ui.Notify($done.Result) }
+            if($done.Accepted -and $done.Action -eq 3){$state.Results[$done.Job]=$done.LocalFolder}
+            if (!$visible) { $state.Message=$done.Result }
+            elseif ($state.Receiving) { $ui.ReportTransfer($done.Result) }
+            else { $ui.Notify($done.Result) }
+            $state.Receiving=$false
         }
     }
     if(!$link.Online){return}
@@ -360,13 +379,18 @@ function Step-WorkspaceClient($link,$state,$ui,$catalog) {
     if($frame){
         $data=ConvertFrom-Json -InputObject $frame
         $state.Frame=$data
-        Show-Workspace $state $catalog $ui
+        if ($data.Restricted) {
+            $state.Rows=@(); $state.Models=@(); $state.Recipes=@(); $state.Revision=''
+            $state.Message=$null; $state.Submission=$null
+        }
+        if ($visible) { Show-Workspace $state $catalog $ui }
+        if ($data.Restricted -or !$state.Awaiting.Count) {return}
         foreach($job in $data.Jobs){
             if($job.MonitorOnly -or !$state.Awaiting.ContainsKey($job.Dir)){continue}
             if($job.Status -in 'failed','killed'){$state.Awaiting.Remove($job.Dir);continue}
             if($job.Status -ne 'done'){continue}
             $q=[ComsolCli.WorkspaceRequest]::new()
-            $q.Action=3;$q.Job=$job.Dir;$q.LocalFolder=Join-Path $JobsDir '远程计算'
+            $q.Action=3;$q.Job=$job.Dir;$q.LocalFolder=Get-WorkspaceDownloadRoot $link $false
             if($link.Queue($q)){$state.Receiving=$true;$state.Awaiting.Remove($job.Dir)}
             break
         }

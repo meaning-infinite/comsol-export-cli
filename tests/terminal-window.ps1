@@ -62,7 +62,7 @@ try {
             try {
                 if ($bitmap.Width -gt $w -or $bitmap.Height -gt $h) { throw 'Clipped frame' }
                 $view = Lines $cols $rows
-                if (-not ($view -match 'COMSOL TUI') -or -not ($view -match 'CPU 组')) {throw 'Missing header or CPU'}
+                if (-not ($view -match 'COMSOL 控制中台') -or -not ($view -match 'CPU 组')) {throw 'Missing header or CPU'}
             } finally { $bitmap.Dispose() }
             Write-Output ("PASS {0}x{1} at {2}% = {3} columns x {4} rows, {5}px pitch" -f $case[0],$case[1],($case[2]/0.96),$cols,$rows,$grid.CellHeight)
         } finally { $grid.Dispose() }
@@ -120,7 +120,8 @@ try {
         $lines=$previous -replace '\x1b\[[0-9;]+m',''
         if ($change.Height -ne 2*$grid.CellHeight -or -not ($lines -match 'G1 24核 [^%]+ 0%') -or
             -not ($lines -match 'G1 +作业 -- 核')) { throw 'Group-only change leaked into worker load or did not repaint' }
-        $ui.GetType().GetField('sampleTick','Instance,NonPublic').SetValue($ui,[long]0)
+        $viewState=$ui.GetType().GetField('workspace','Instance,NonPublic').GetValue($ui)
+        $viewState.sampleTick=[long]0
         $null=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
         if (-not (($previous -join '') -match '总占用 --%')) { throw 'Stale group reading still displayed' }
         Write-Output 'PASS progress repaints CPU without input or focus, worker readout stays separate and stale readings expire'
@@ -138,6 +139,46 @@ try {
         if ($ui.Next(0).Kind -ne 'Refresh') { throw 'N did not refresh after leaving archive' }
         $ui.Notify('')
         Write-Output 'PASS all three tab hit targets and archive row selection'
+        function Read-GridField([string]$name) { $ui.GetType().GetField($name,'Instance,NonPublic').GetValue($ui) }
+        $hostDevice=[ComsolCli.DeviceInfo]@{Id='local';Name='此电脑';Online=$true}
+        $left=[ComsolCli.DeviceInfo]@{Id='left';Name='计算甲';Online=$true;Controller=$true;Paired=$true}
+        $right=[ComsolCli.DeviceInfo]@{Id='right';Name='计算乙';Online=$true;Controller=$true;Paired=$true}
+        $ui.SetDevices(@($hostDevice,$left,$right))
+        $null=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        $button=(Read-GridField inset)+(Read-GridField deviceButtonX)+1
+        Invoke-GridClick $button 1
+        $null=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        if (!(Read-GridField deviceMenu)) { throw 'Title did not open device picker' }
+        $row=(Read-GridField deviceY)+(Read-GridField deviceStep)
+        $col=(Read-GridField inset)+(Read-GridField deviceX)+8
+        $ui.SetDevices(@($hostDevice,$right,$left))
+        Invoke-GridClick $col $row
+        if ($ui.Next(0)) { throw 'Stale pointer target after reordering' }
+        $null=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        $change=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        if (!$change.IsEmpty) { throw 'Idle picker repainted' }
+        Invoke-GridClick $col $row
+        $cmd=$ui.Next(0)
+        if ($cmd.Kind -ne 'Switch' -or $cmd.DeviceId -ne 'right') { throw 'Pointer selected the wrong device' }
+        $null=$ui.SwitchDevice($cmd.DeviceId)
+        $ui.SetCatalog(@('right.mph'),@(),@('测试'))
+        $ui.SetFileTransfer($true)
+        $ui.Key('F2',0,$false,$false)
+        $null=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        $col=(Read-GridField inset)+(Read-GridField settingsX)+(Read-GridField settingsSide)+6
+        Invoke-GridClick $col ((Read-GridField settingY)+7*(Read-GridField settingStep))
+        $cmd=$ui.Next(0)
+        if ($cmd.Kind -ne 'ReceiveFile' -or $cmd.DeviceId -ne 'right') { throw 'Transfer row missed its target' }
+        $ui.Notify('')
+        $null=$ui.SwitchDevice('local')
+        $ui.Key('D',0,$false,$true)
+        $ui.GetType().GetField('windowHint','Instance,NonPublic').SetValue($ui,'还原')
+        foreach($size in @(@(42,12),@(64,15),@(78,18),@(112,24))) {
+            $shot=$grid.Snapshot($ui,$size[0],$size[1])
+            $shot.Dispose()
+        }
+        $ui.Key('Escape',0,$false,$false)
+        Write-Output 'PASS device pointer targets, stale rows, idle and compact layouts, manual transfers'
     } finally { $g.Dispose(); $bitmap.Dispose(); $grid.Dispose() }
     if ([Environment]::UserInteractive) {
         # Construct the real form without showing it or switching focus on the desktop.
@@ -172,6 +213,20 @@ try {
             if ($form.WindowState -ne 'Maximized') { throw 'F11 ignored native window state' }
             if ($ui.Next(0)) { throw 'F11 must never send a job command' }
             Write-Output 'PASS native maximize, F11 restore, title bar state and keyboard hints'
+            $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new([Windows.Forms.Keys]::D -bor [Windows.Forms.Keys]::Control)))
+            $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new([Windows.Forms.Keys]::R)))
+            $editor=$type.GetField('editor','Instance,NonPublic').GetValue($form)
+            $editor.Text='实验'+[char]10+'室'
+            if ($editor.Text -match '[\r\n]') { throw 'Control character allowed in desktop editor' }
+            $editor.Text='甲'*25
+            if ($editor.Text.Length -gt 24) { throw 'Overlong name retained' }
+            $editor.Text='中文输入 A'
+            $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new([Windows.Forms.Keys]::Return)))
+            $cmd=$ui.Next(0)
+            if ($cmd.Kind -ne 'Rename' -or $cmd.Name -ne '中文输入 A' -or $cmd.DeviceId -ne 'local') { throw 'Desktop editor lost Chinese text' }
+            $ui.Notify('')
+            $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new([Windows.Forms.Keys]::Escape)))
+            Write-Output 'PASS native text control accepts Chinese input and rejects control characters and overlong names'
             $enter = [Windows.Forms.Keys]::Return
             $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new($enter -bor [Windows.Forms.Keys]::Control)))
             $request = $ui.Next(0)
