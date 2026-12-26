@@ -252,7 +252,11 @@ namespace ComsolCli {
         WorkspaceRequest request, incoming, finished;
         string published="", received="", lastSent="";
         public void Publish(string value){lock(gate)published=value;}
-        public string Snapshot(){lock(gate){var v=received;received="";return v;}}
+        long receivedAt;
+        public string Snapshot(){long tick;return Snapshot(out tick);}
+        public string Snapshot(out long tick){
+            lock(gate){tick=receivedAt;var v=received;received="";return v;}
+        }
         public WorkspaceRequest Take(){lock(gate){var q=incoming;incoming=null;return q;}}
         public WorkspaceRequest Finish(){lock(gate){var q=finished;finished=null;return q;}}
         public bool Queue(WorkspaceRequest q){
@@ -498,7 +502,10 @@ namespace ComsolCli {
                 latencySamples.Add(Math.Round(clock.Elapsed.TotalMilliseconds,3));
                 if(latencyWindow.ElapsedMilliseconds>=30000)LogLatency();
             }
-            if(frame.Length!=0)lock(gate)received=frame;
+            if(frame.Length!=0)lock(gate){
+                receivedAt=System.Diagnostics.Stopwatch.GetTimestamp();
+                received=frame;
+            }
         }
         static string FileDenied(bool agent){
             return agent?"Agent 不可使用文件传输":"计算端当前未授权此文件操作";

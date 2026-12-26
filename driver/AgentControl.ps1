@@ -56,6 +56,83 @@ function Read-AgentTable($folder,$p) {
     } finally { $reader.Dispose() }
 }
 
+# Idle is an equivalent number of logical processors, not a percentage.
+# Sum unrounded capacities before calculating whole-machine usage.
+function Get-AgentCpuSummary($groups,$sampleAgeMs,[long]$frameAgeMs=0) {
+    $legacy=$null -eq $sampleAgeMs
+    if (!$legacy -and $sampleAgeMs -isnot [int] -and $sampleAgeMs -isnot [long]) {return @{status='unavailable'}}
+    if ($frameAgeMs -ge 4000 -or (!$legacy -and ($sampleAgeMs+$frameAgeMs) -ge 4000)) {
+        return @{status='stale'}
+    }
+    if ((!$legacy -and $sampleAgeMs -lt 0) -or !$groups -or $groups.Count -gt 64) {
+        return @{status='unavailable'}
+    }
+    $count=0
+    $idle=0.0
+    $seen=@{}
+    $details=[Collections.Generic.List[object]]::new()
+    foreach ($g in $groups) {
+        try {
+            $id=[int]$g.Id
+            $n=[int]$g.Count
+            $free=[double]$g.Idle
+        } catch {return @{status='unavailable'}}
+        if ($null -eq $g.Id -or $id -lt 0 -or $id -gt 65535 -or $seen.ContainsKey($id) -or
+            $n -lt 1 -or $n -gt 64 -or $null -eq $g.Idle -or [double]::IsNaN($free) -or $free -lt 0 -or $free -gt $n) {
+            return @{status='unavailable'}
+        }
+        $seen[$id]=$true
+        $count+=$n
+        $idle+=$free
+        $details.Add(@{id=$id; logical_processors=$n; idle_cores=[math]::Round($free,2)
+            usage_percent=[math]::Round(100.0*($n-$free)/$n,1)})
+    }
+    # Old peers use all zeroes for both missing samples and full load.
+    if (!$count -or ($legacy -and $idle -eq 0)) {return @{status='unavailable'}}
+    $summary=@{status='ok'; logical_processors=$count; idle_cores=[math]::Round($idle,2)
+        usage_percent=[math]::Round(100.0*($count-$idle)/$count,1); groups=$details.ToArray(); age_ms=$null}
+    if ($legacy) { $summary.status='legacy' }
+    else { $summary.age_ms=$frameAgeMs+$sampleAgeMs }
+    $summary
+}
+
+function Get-AgentFrameAge($state) {
+    if (!$state.ReceivedAt) {return [long]::MaxValue}
+    [long][math]::Floor(([Diagnostics.Stopwatch]::GetTimestamp()-$state.ReceivedAt)*1000.0/[Diagnostics.Stopwatch]::Frequency)
+}
+
+function Get-AgentRemoteMask($link,$frame) {
+    if (!$link.Online -or !$link.Personal -or $frame.Protocol -lt 28 -or $frame.Restricted) {return 0}
+    $link.AgentMask -band $frame.AgentMask -band $frame.RemoteMask
+}
+
+function Get-AgentDeviceSummary($device) {
+    $link=$device.Link
+    $state=$device.State
+    $frame=$state.Frame
+    $info=@{device=$link.Workspace; name=$device.Name; online=$link.Online; status='offline'}
+    if (!$info.online) {return $info}
+    $info.status='syncing'
+    if (!$frame -or !$state.ReceivedAt) {return $info}
+    $mask=Get-AgentRemoteMask $link $frame
+    if (!($mask -band 1)) { $info.status='restricted'; return $info }
+    $age=Get-AgentFrameAge $state
+    if ($age -ge 4000) { $info.status='stale'; return $info }
+    $info.status='ready'
+    $info.can_submit=[bool]($mask -band 2)
+    $info.can_upload=$info.can_submit -and [bool]$frame.AllowUpload
+    $info.can_download=[bool]($mask -band 4)
+    if ($link.Latency -match '^(\d+) ms$') { $info.latency_ms=[int]$Matches[1] }
+    $info.running_jobs=$info.queued_jobs=0
+    foreach ($job in $frame.Jobs) {
+        if ($job.MonitorOnly) {continue}
+        if ($job.Status -eq 'running') { $info.running_jobs++ }
+        elseif ($job.Status -eq 'pending') { $info.queued_jobs++ }
+    }
+    $info.cpu=Get-AgentCpuSummary $frame.Groups $frame.CpuAgeMs $age
+    $info
+}
+
 function Invoke-AgentCommand($call,$agent,$devices,$session,$ui,$controllers) {
     $tool=$call.tool
     $p=$call.params
@@ -68,7 +145,7 @@ function Invoke-AgentCommand($call,$agent,$devices,$session,$ui,$controllers) {
     if ($tool -ceq 'list_devices') {
         foreach ($field in $p.PSObject.Properties) {throw 'field'}
         return @{devices=@(foreach ($d in $peers) {
-            if ($d.Link.HasAgent) { @{device=$d.Link.Workspace;name=$d.Name;online=$d.Link.Online} }
+            if ($d.Link.HasAgent) { Get-AgentDeviceSummary $d }
         })}
     }
     if ($tool -cnotin $rules.Keys -or $p.target -isnot [string] -or $p.target -cnotin 'local','remote') {throw 'request'}
@@ -107,8 +184,7 @@ function Invoke-AgentCommand($call,$agent,$devices,$session,$ui,$controllers) {
     $frame=$null
     if ($remote) {
         $frame=$state.Frame
-        if (!$link.Online -or !$link.Personal -or $frame.Protocol -lt 28 -or $frame.Restricted -or
-            !($frame.AgentMask -band $perm) -or !($frame.RemoteMask -band $perm)) {throw 'remote disabled'}
+        if (!((Get-AgentRemoteMask $link $frame) -band $perm)) {throw 'remote disabled'}
     }
     if ($tool -in 'get_workspace','submit_job') {
         $modelsList=@(Get-AgentModels $frame $scope)
@@ -116,7 +192,13 @@ function Invoke-AgentCommand($call,$agent,$devices,$session,$ui,$controllers) {
         $groups=if($remote){$frame.Groups}else{[ComsolCli.CpuGroups]::Topology()}
         if ($tool -eq 'get_workspace') {
             $list=@(foreach ($m in $modelsList){@{id=$m.id;name=$m.name;source=$m.source}})
-            return @{device=$scope;models=$list;recipes=$recipes;groups=@($groups|ForEach-Object {$_.Id})}
+            if ($remote) { $cpu=Get-AgentCpuSummary $frame.Groups $frame.CpuAgeMs (Get-AgentFrameAge $state) }
+            else {
+                $ageMs=-1
+                $sample=$ui.ReadLocalSample([ref]$ageMs)
+                $cpu=Get-AgentCpuSummary $sample $ageMs
+            }
+            return @{device=$scope;models=$list;recipes=$recipes;groups=@($groups|ForEach-Object {$_.Id});cpu=$cpu}
         }
     }
     $local=New-WorkspaceState
@@ -197,9 +279,7 @@ function Send-LocalJobSignal($agent,$link) {
 }
 
 function Send-AgentJobSignal($agent,$link,$frame) {
-    if (!$link.Online -or !$link.Personal -or !$link.HasAgent -or $frame.Protocol -lt 28 -or
-        $frame.Restricted -or !(1 -band $link.AgentMask -band $frame.AgentMask -band $frame.RemoteMask) -or
-        $agent.LastTick -eq $frame.Tick) {return}
+    if (!$link.HasAgent -or !((Get-AgentRemoteMask $link $frame) -band 1) -or $agent.LastTick -eq $frame.Tick) {return}
     $agent.LastTick=$frame.Tick
     $ended=@{}
     foreach($job in $frame.Jobs){

@@ -360,7 +360,18 @@ namespace ComsolCli
         public void ReportTransfer(string message) { lock(sync) { if(!busy){notice=message;dirty=true;} } }
         public bool IsDismissed(string dir) { lock(sync) return workspaces["local"].dismissed.Contains(dir); }
         public bool CanRefreshRemote { get { lock(sync) return remote&&!busy&&!workspace.invalidNumber&&pendingConfirmation==null; } }
-        public CpuGroup[] LocalSample { get { lock(sync) return workspaces["local"].sample; } }
+        public CpuGroup[] LocalSample { get { int age; return ReadLocalSample(out age); } }
+        // Read the local sample and its monotonic age together, even behind a remote view.
+        public CpuGroup[] ReadLocalSample(out int ageMs) {
+            lock(sync) {
+                DeviceView local=workspaces["local"];
+                long elapsed=Stopwatch.GetTimestamp()-local.sampleTick;
+                ageMs=-1;
+                if(local.sample==null || elapsed>=4*Stopwatch.Frequency) return null;
+                ageMs=(int)(elapsed*1000/Stopwatch.Frequency);
+                return local.sample;
+            }
+        }
 
         void FocusDevice(string id) {
             deviceIndex=Array.FindIndex(devices,d=>d.Id==id);

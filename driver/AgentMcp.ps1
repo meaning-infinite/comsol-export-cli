@@ -72,8 +72,8 @@ function New-Tool($name,$description,$properties,$required){
     @{name=$name;description=$description;inputSchema=@{type='object';properties=$properties;required=@('target')+@($required);additionalProperties=$false}}
 }
 $tools=@(
-    @{name='list_devices';description='List remote compute devices enabled for this Agent, including their device IDs and online status.';inputSchema=@{type='object';properties=@{};additionalProperties=$false}}
-    New-Tool 'get_workspace' 'List model IDs, recipes and CPU groups for a target. For remote uploads use local model IDs from that remote workspace.' @{} @()
+    @{name='list_devices';description='Compare all Agent-enabled remote compute hosts in one snapshot. Use status=ready, can_submit and cpu.status=ok. Compare cpu.usage_percent, idle_cores, logical_processors, groups, running_jobs, queued_jobs and latency_ms. Missing data is unknown. Pass the chosen device ID to each remote call.';inputSchema=@{type='object';properties=@{};additionalProperties=$false}}
+    New-Tool 'get_workspace' 'List model IDs, recipes, CPU group IDs and current CPU usage by group for one local or remote target. For remote uploads use local model IDs from that remote workspace.' @{} @()
     New-Tool 'get_jobs' 'Snapshot only. Includes elapsed_seconds, stage_remaining_seconds (null if unknown), eta_rough and cpu_group. Do not poll. Use wait_for_job after submitting.' @{} @()
     New-Tool 'wait_for_job' 'Preferred after submission. Block passively until done, failed or killed. Omit seconds for 4 hours, maximum 24 hours. No progress polling needed. Zero reads one snapshot. On timeout wait again with the original ID, never resubmit.' @{
         job=$idSchema;seconds=@{type='integer';minimum=0;maximum=86400;default=14400}

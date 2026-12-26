@@ -19,7 +19,7 @@ function New-WorkspaceLink([string]$folder,[string]$file,[bool]$resume) {
 }
 
 function New-WorkspaceState {
-    @{ Key=''; Root=''; Session=$null; Next=[datetime]::MinValue; Map=@{}; Frame=$null; Revision='';
+    @{ Key=''; Root=''; Session=$null; Next=[datetime]::MinValue; Map=@{}; Frame=$null; ReceivedAt=0L; Revision='';
        Models=@(); Recipes=@(); Rows=@(); Stay=$false; Awaiting=@{}; Results=@{}; Receiving=$false; AgentFiles=@{} }
 }
 
@@ -80,13 +80,15 @@ function Get-WorkspaceRows($state,$limits=$null,$ui=$null) {
 }
 
 function Publish-Workspace($link,$state,$ui) {
-    $cpu=$ui.LocalSample
-    if (!$cpu) { $cpu=[ComsolCli.CpuGroups]::Topology() }
-    $groups=@(foreach ($g in $cpu) { @{Id=[int]$g.Id; Count=$g.Count; Idle=$g.Idle} })
     $models=@(Get-WorkspaceFolders (Join-Path $state.Root 'models') | Where-Object { $link.ModelAllowed($_.Id) } | Sort-Object Id -Descending | Select-Object -First 512 -Property Id,Name)
     $recipes=@(Get-Recipes -NamesOnly | ForEach-Object { [string]$_.Name })
     $rows=@(Get-WorkspaceRows $state $link $ui)
-    $view=@{Protocol=28; FileTransfer=2; AllowUpload=$link.Allows(2,$false); AgentMask=$link.AgentMask; RemoteMask=$link.RemoteMask; Groups=$groups; Models=$models; Recipes=$recipes; Jobs=$rows; Tick=[datetime]::UtcNow.Ticks}
+    # Topology-only groups have Idle=0 too. Distinguish missing samples from a fully busy host.
+    $ageMs=-1
+    $cpu=$ui.ReadLocalSample([ref]$ageMs)
+    if (!$cpu) { $cpu=[ComsolCli.CpuGroups]::Topology() }
+    $groups=@(foreach ($g in $cpu) { @{Id=[int]$g.Id; Count=$g.Count; Idle=$g.Idle} })
+    $view=@{Protocol=28; FileTransfer=2; CpuAgeMs=$ageMs; AllowUpload=$link.Allows(2,$false); AgentMask=$link.AgentMask; RemoteMask=$link.RemoteMask; Groups=$groups; Models=$models; Recipes=$recipes; Jobs=$rows; Tick=[datetime]::UtcNow.Ticks}
     $link.Publish((ConvertTo-Json -InputObject $view -Compress -Depth 5))
 }
 
@@ -374,10 +376,12 @@ function Step-WorkspaceClient($link,$state,$ui,$catalog,[bool]$active=$true) {
             $state.Receiving=$false
         }
     }
-    if(!$link.Online){return}
-    $frame=$link.Snapshot()
+    if(!$link.Online){$state.ReceivedAt=0;return}
+    $receivedAt=0L
+    $frame=$link.Snapshot([ref]$receivedAt)
     if($frame){
         $data=ConvertFrom-Json -InputObject $frame
+        $state.ReceivedAt=$receivedAt
         $state.Frame=$data
         if ($data.Restricted) {
             $state.Rows=@(); $state.Models=@(); $state.Recipes=@(); $state.Revision=''

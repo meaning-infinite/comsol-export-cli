@@ -157,7 +157,16 @@ try {
     $pair.Navigate($pair.Read(-1).Revision,2,0)
     foreach ($i in 0,1,2,3){$pair.Navigate($pair.Read(-1).Revision,$i,0)}
     Verify-Device ($pair.AgentMask -eq 15) 'agent grants'
+    $ui.SetSample($groups)
     $list=Call-Fixture get_workspace @{target='local'}
+    Verify-Device ($list.cpu.status -eq 'ok' -and $list.cpu.usage_percent -eq 50 -and $list.cpu.idle_cores -eq 4) 'local CPU sample returned with workspace'
+    $full=@(@{Id=0; Count=8; Idle=0})
+    Verify-Device ((Get-AgentCpuSummary $full 0).usage_percent -eq 100 -and
+        (Get-AgentCpuSummary $full -1).status -eq 'unavailable' -and
+        (Get-AgentCpuSummary $full $null).status -eq 'unavailable' -and
+        (Get-AgentCpuSummary $groups $null).status -eq 'legacy' -and
+        (Get-AgentCpuSummary $groups 3100 900).status -eq 'stale' -and
+        (Get-AgentCpuSummary @(@{Id=0; Count=8; Idle=9}) 0).status -eq 'unavailable') 'distinguish full load, missing, invalid, legacy and stale samples'
     Verify-Device ($list.models.Count -eq 1 -and $list.models[0].name -eq '样本.mph') 'scoped model'
     Verify-Denied get_workspace @{target='remote'}
     Verify-Denied run_shell @{target='local'}
@@ -278,12 +287,19 @@ try {
     $devices['legacy']=@{Id='legacy';Link=$client;State=$peerState;Name='A'}
     $workerSession=@{Folder=$remoteBase;Dirs=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)}
     [void]$workerSession.Dirs.Add($jobpath)
+    # Different group sizes catch unweighted averages. No live CPU or COMSOL work.
+    $cpuA=[ComsolCli.CpuGroup[]]@([ComsolCli.CpuGroup]@{Id=0;Count=8;Idle=8},[ComsolCli.CpuGroup]@{Id=1;Count=24;Idle=0})
+    $cpuB=[ComsolCli.CpuGroup[]]@([ComsolCli.CpuGroup]@{Id=0;Count=16;Idle=12})
+    $viewA=[ComsolCli.Terminal]::new($script:CliVersion,$cpuA)
+    $viewB=[ComsolCli.Terminal]::new($script:CliVersion,$cpuB)
     function Pump-Remote($check) {
         for ($i=0;$i -lt 500;$i++) {
-            Step-WorkspaceServer $worker $serverState $workerSession $ui $controllers
+            $viewA.SetSample($cpuA)
+            Step-WorkspaceServer $worker $serverState $workerSession $viewA $controllers
             Step-WorkspaceClient $client $peerState $ui $null ($ui.ActiveDeviceId -eq 'legacy')
             if ($clientB) {
-                Step-WorkspaceServer $workerB $serverB $workerSession $ui $controllers '控制端 B'
+                $viewB.SetSample($cpuB)
+                Step-WorkspaceServer $workerB $serverB $workerSession $viewB $controllers '控制端 B'
                 Step-WorkspaceClient $clientB $peerB $ui $null ($ui.ActiveDeviceId -eq $idB)
             }
             Step-Agent $agent $devices $session $ui $controllers
@@ -366,7 +382,8 @@ try {
         $startTicket=$agent.Ticket
         $hold=[Diagnostics.Stopwatch]::StartNew()
         while($hold.Elapsed.TotalSeconds -lt 36){
-            Step-WorkspaceServer $worker $serverState $workerSession $ui $controllers
+            $viewA.SetSample($cpuA)
+            Step-WorkspaceServer $worker $serverState $workerSession $viewA $controllers
             Step-WorkspaceClient $client $peerState $ui $null
             Step-Agent $agent $devices $session $ui $controllers
             Start-Sleep -Milliseconds 100
@@ -442,12 +459,40 @@ try {
         $peerB.Rows.Count -eq 0 -and $ui.ActiveDeviceId -eq 'legacy' -and $peerState.Rows[0].Dir -eq $remoteJob) 'background automatic download leaves active view intact'
     $peers=Invoke-FixtureRemote list_devices @{}
     Verify-Device ($peers.devices.Count -eq 2 -and $a -in $peers.devices.device -and $b -in $peers.devices.device -and $agent.Pipe -eq $firstPipe) 'discover authorized peers on a single pipe'
+    $rowA=$peers.devices | Where-Object device -eq $a
+    $rowB=$peers.devices | Where-Object device -eq $b
+    Verify-Device ($rowA.status -eq 'ready' -and $rowA.cpu.status -eq 'ok' -and $rowA.cpu.logical_processors -eq 32 -and
+        $rowA.cpu.usage_percent -eq 75 -and $rowA.cpu.idle_cores -eq 8 -and $rowA.cpu.groups[1].usage_percent -eq 100 -and
+        $rowB.cpu.usage_percent -eq 25 -and $rowB.cpu.idle_cores -eq 12 -and $rowB.can_submit -and
+        $rowB.can_upload -and $rowB.can_download -and $null -ne $rowB.queued_jobs -and $rowB.running_jobs -eq 0 -and
+        $ui.ActiveDeviceId -eq 'legacy') 'MCP compares A (75%, 8 idle) and B (25%, 12 idle) in one call without switching views'
+    $savedJobs=$peerB.Frame.Jobs
+    $peerB.Frame.Jobs=@(@{Status='running'},@{Status='pending'},@{Status='pending'},@{Status='done'},
+        @{Status='running';MonitorOnly=$true},@{Status='pending';MonitorOnly=$true})
+    $visible=Get-AgentDeviceSummary $devices[$idB]
+    $peerB.Frame.Jobs=$savedJobs
+    Verify-Device ($visible.running_jobs -eq 1 -and $visible.queued_jobs -eq 2) 'count only visible running and pending jobs'
+    $savedAt=$peerB.ReceivedAt
+    $peerB.ReceivedAt=$savedAt-5*[Diagnostics.Stopwatch]::Frequency
+    $old=Get-AgentDeviceSummary $devices[$idB]
+    $peerB.ReceivedAt=$savedAt
+    Verify-Device ($old.status -eq 'stale' -and !$old.cpu -and !$old.can_submit) 'no stale CPU or permission hints'
+    $workerB.Navigate($workerB.Read(-1).Revision,1,0)
+    $workerB.Navigate($workerB.Read(-1).Revision,6,0)
+    Pump-Remote {!($peerB.Frame.AgentMask -band 1)}
+    $hidden=(Invoke-FixtureRemote list_devices @{}).devices | Where-Object device -eq $b
+    Verify-Device ($hidden.status -eq 'restricted' -and !$hidden.cpu -and $null -eq $hidden.queued_jobs -and
+        $null -eq $hidden.latency_ms) 'no CPU, queue or latency disclosed without peer inspect permission'
+    $workerB.Navigate($workerB.Read(-1).Revision,6,0)
+    $workerB.Navigate($workerB.Read(-1).Revision,0,1)
+    Pump-Remote {($peerB.Frame.AgentMask -band 1)}
     Invoke-FixtureRemote get_jobs @{} -ExpectDenied
     Invoke-FixtureRemote get_jobs @{device='B'} -ExpectDenied
     Invoke-FixtureRemote wait_for_job @{job=$jobB;seconds=0} -ExpectDenied
     Invoke-FixtureRemote read_result @{device=$b;job=$remoteJob} -ExpectDenied
     Invoke-FixtureRemote submit_job @{device=$b;model=$remoteList.models[0].id;mode='solve'} -ExpectDenied
     $listB=Invoke-FixtureRemote get_workspace @{device=$b}
+    Verify-Device ($listB.cpu.usage_percent -eq 25 -and $listB.groups[0] -eq 0 -and $listB.cpu.groups[0].logical_processors -eq 16) 'workspace preserves group IDs and exposes selected host load'
     $waitB=Invoke-FixtureRemote wait_for_job @{device=$b;job=$jobB;seconds=0}
     Verify-Device ($listB.models[0].id -ne $remoteList.models[0].id -and $waitB.terminal -and $waitB.job.name -eq 'B only' -and $dispatches -eq 3) 'remote model IDs and wait queries are pair scoped'
 
@@ -488,6 +533,8 @@ try {
         if (!$remoteProc.HasExited) {$remoteProc.Kill()}
         $remoteProc.Dispose()
     }
+    if ($viewA) { $viewA.Dispose() }
+    if ($viewB) { $viewB.Dispose() }
     if($worker){$worker.Dispose()}
     if($client){$client.Dispose()}
     if($workerB){$workerB.Dispose()}
