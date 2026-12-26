@@ -5,7 +5,7 @@ $repo=Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'driver/CpuPlacement.ps1')
 . (Join-Path $repo 'driver/ConsoleUi.ps1')
 Import-CliRuntime
-$script:CliVersion='v3.0.1'
+$script:CliVersion='v3.1.0'
 $base=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_devices_'+[guid]::NewGuid().ToString('N'))
 $modelsHome=Join-Path $base 'models'
 $JobsDir=Join-Path $base 'output'
@@ -235,7 +235,7 @@ try {
         if (!$proc.HasExited) {throw 'MCP timeout'}
         if ($proc.ExitCode) {throw $stderr.Result}
         $parts=@($stdout.Result.Trim() -split '\r?\n' | ForEach-Object {ConvertFrom-Json -InputObject $_})
-        Verify-Device ($parts.Count -eq 4 -and $parts[0].result.serverInfo.version -eq '3.0.1' -and $parts[1].result.tools.Count -eq 7 -and $parts[3].error.code -eq -32602) 'MCP handshake'
+        Verify-Device ($parts.Count -eq 4 -and $parts[0].result.serverInfo.version -eq '3.1.0' -and $parts[1].result.tools.Count -eq 7 -and $parts[3].error.code -eq -32602) 'MCP handshake'
         Verify-Device ($parts[2].result.content[0].text.Contains('样本.mph')) 'MCP stdio to controller'
     } finally {
         if (!$proc.HasExited) {$proc.Kill()}
