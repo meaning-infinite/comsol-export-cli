@@ -141,7 +141,7 @@ try {
         Write-Output 'PASS all three tab hit targets and archive row selection'
         function Read-GridField([string]$name) { $ui.GetType().GetField($name,'Instance,NonPublic').GetValue($ui) }
         $hostDevice=[ComsolCli.DeviceInfo]@{Id='local';Name='此电脑';Online=$true}
-        $left=[ComsolCli.DeviceInfo]@{Id='left';Name='计算甲';Online=$true;Controller=$true;Paired=$true}
+        $left=[ComsolCli.DeviceInfo]@{Id='left';Name='计算甲';Online=$true;Controller=$true;Paired=$true;Version='v3.1.0'}
         $right=[ComsolCli.DeviceInfo]@{Id='right';Name='计算乙';Online=$true;Controller=$true;Paired=$true}
         $ui.SetDevices(@($hostDevice,$left,$right))
         $null=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
@@ -157,6 +157,12 @@ try {
         $null=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
         $change=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
         if (!$change.IsEmpty) { throw 'Idle picker repainted' }
+        $left.Version='v3.2.0'
+        $ui.SetDevices(@($hostDevice,$right,$left))
+        $change=$grid.PaintFrame($ui,$g,112,24,[ref]$previous)
+        if ($change.IsEmpty -or ($previous -join '') -notmatch 'v3\.2\.0' -or ($previous -join '') -notmatch '版本未知') {
+            throw 'Changing only a peer version did not repaint live and unknown versions'
+        }
         Invoke-GridClick $col $row
         $cmd=$ui.Next(0)
         if ($cmd.Kind -ne 'Switch' -or $cmd.DeviceId -ne 'right') { throw 'Pointer selected the wrong device' }
@@ -238,7 +244,22 @@ try {
             $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new($enter)))
             $request = $ui.Next(0)
             if ($request.Kind -ne 'Submit' -or $request.StayOnCreate) { throw 'Enter did not submit' }
+            if ($ui.CanInstall()) { throw 'Installation interrupted an outstanding submission' }
+            $ui.Submitted('b',$false,1)
             Write-Output 'PASS Windows Ctrl+Enter, repeat protection and Enter'
+            $ui.SetLink(11,'已连接','空闲',@(),@(),-1,$true,'ready')
+            $closing=$type.GetMethod('OnFormClosing',[Reflection.BindingFlags]'Instance,NonPublic')
+            foreach ($phase in 'restore','install') {
+                if ($phase -eq 'restore') { $ui.BeginDeviceRestore() }
+                elseif (!$ui.ReserveInstall()) { throw 'Idle connected UI failed update reservation' }
+                $eventArgs=[Windows.Forms.FormClosingEventArgs]::new([Windows.Forms.CloseReason]::UserClosing,$false)
+                $closing.Invoke($form,@($eventArgs))
+                $key.Invoke($form,@([Windows.Forms.KeyEventArgs]::new([Windows.Forms.Keys]::F3)))
+                Invoke-GridClick 56 1
+                if (!$eventArgs.Cancel -or $ui.Next(0)) { throw "Desktop lock failed during $phase" }
+                if ($phase -eq 'restore') { $null=$ui.RestoreDevice('local') }
+            }
+            Write-Output 'PASS desktop close and interaction guards during target restore and installation'
         } finally { $form.Dispose() }
     }
 } finally { $ui.Dispose() }

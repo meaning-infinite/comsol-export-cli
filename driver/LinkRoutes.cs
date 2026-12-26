@@ -273,15 +273,17 @@ namespace ComsolCli {
                     Display("waiting","控制端 · 正在重试",message+"  ("+ex.ErrorCode+")","停止连接","网络线路");
                 }catch(TimeoutException){
                     Display("waiting","控制端 · 正在重试","等待 30 秒未接通，请检查 VPN 的访问范围。","停止连接","网络线路");
+                }catch(IOException){
+                    if(stopped)return;
+                    Display("waiting","控制端 · 正在重试","计算端在连接过程中中断，正在重新连接。","停止连接","网络线路");
                 }
                 WaitBeforeRetry(fail++);
             }
         }
         void ReverseListen(byte[] pin,byte[] secret){
+            if(!OpenListener(reverse))return;
             lock(gate){
                 if(stopped)return;
-                listener=new TcpListener(reverse);listener.ExclusiveAddressUse=true;
-                listener.Start(2);
                 if(reverse.Port==0)SaveRoute((IPEndPoint)listener.LocalEndpoint,"");
             }
             int rejected=0;

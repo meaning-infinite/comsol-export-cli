@@ -6,7 +6,7 @@ Add-Type -Path (Join-Path $PSScriptRoot 'AgentPipe.cs')
 $logging=$false
 try {
     Add-Type -Path (Join-Path $PSScriptRoot 'SoftwareLog.cs') -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll
-    [ComsolCli.SoftwareLog]::Start((Join-Path $env:LOCALAPPDATA 'comsol-export\logs\software'),'mcp','v3.1.0')
+    [ComsolCli.SoftwareLog]::Start((Join-Path $env:LOCALAPPDATA 'comsol-export\logs\software'),'mcp','v3.2.0')
     $logging=$true
 } catch { Write-Verbose 'Software log unavailable' }
 
@@ -37,9 +37,26 @@ function Wait-WorkspaceJob($p){
     try {
         $woke=$false
         $timer=[Diagnostics.Stopwatch]::StartNew()
+        $resumeBy=0L
+        $observed=$false
         while ($true){
-            $state=ConvertFrom-Json -InputObject ([ComsolCli.AgentPipe]::Call($PSScriptRoot,$query))
+            # A restart can close the pipe or temporarily hide a remote snapshot.
+            # Retry only a read for a job already seen on this pinned device.
+            try { $state=ConvertFrom-Json -InputObject ([ComsolCli.AgentPipe]::Call($PSScriptRoot,$query)) }
+            catch [IO.IOException],[TimeoutException] {
+                if (!$observed) { throw }
+                $state=@{error='中台正在重启，请重新核对作业进度。';reconnecting=$true}
+            }
+            if ($state.reconnecting -and $observed) {
+                if (!$resumeBy) { $resumeBy=[math]::Min([long]$seconds*1000,$timer.ElapsedMilliseconds+45000L) }
+                $remain=$resumeBy-$timer.ElapsedMilliseconds
+                if ($remain -gt 0) {
+                    Start-Sleep -Milliseconds ([int][math]::Min(1000L,$remain))
+                    continue
+                }
+            }
             if ($state.error){return (ConvertTo-Json -InputObject $state -Compress)}
+            $resumeBy=0L
             # Pin the first authorized peer even when the caller used the single-device shortcut.
             if ($p.target -eq 'remote' -and !$selection.device -and $state.device) {
                 $selection.device=$state.device
@@ -47,6 +64,7 @@ function Wait-WorkspaceJob($p){
             }
             $row=@($state.jobs | Where-Object {$_.id -eq $p.job})
             if ($row.Count -gt 1){return '{"error":"Duplicate job"}'}
+            $observed=$row.Count -eq 1
             $terminal=$row.Count -eq 1 -and $row[0].status -in 'done','failed','killed'
             $left=$seconds*1000-$timer.ElapsedMilliseconds
             if ($terminal -or $left -le 0){
@@ -72,7 +90,12 @@ function New-Tool($name,$description,$properties,$required){
     @{name=$name;description=$description;inputSchema=@{type='object';properties=$properties;required=@('target')+@($required);additionalProperties=$false}}
 }
 $tools=@(
-    @{name='list_devices';description='Compare all Agent-enabled remote compute hosts in one snapshot. Use status=ready, can_submit and cpu.status=ok. Compare cpu.usage_percent, idle_cores, logical_processors, groups, running_jobs, queued_jobs and latency_ms. Missing data is unknown. Pass the chosen device ID to each remote call.';inputSchema=@{type='object';properties=@{};additionalProperties=$false}}
+    @{name='list_devices';description='Compare Agent-enabled compute hosts. For jobs use status=ready, can_submit, cpu.status=ok, cpu.usage_percent, idle_cores, logical_processors, groups, running_jobs, queued_jobs and latency_ms. Missing data is unknown. For hub updates check version, update_supported, can_update and update_status separately. Use the chosen device ID for each remote call.';inputSchema=@{type='object';properties=@{};additionalProperties=$false}}
+    @{name='update_hub';description='Request a trusted update check and installation when idle on one explicitly selected remote compute host. Requires both F6 update grants. An accepted request only acknowledges receipt. Verify the running version with list_devices after reconnection. Never retry an unknown outcome automatically.'
+      inputSchema=@{type='object';required=@('target','device');additionalProperties=$false;properties=@{
+          target=@{type='string';enum=@('remote')}
+          device=@{type='string';pattern='^[a-f0-9]{32}$';description='Exact full device ID from list_devices, even when only one host is paired.'}
+      }}}
     New-Tool 'get_workspace' 'List model IDs, recipes, CPU group IDs and current CPU usage by group for one local or remote target. For remote uploads use local model IDs from that remote workspace.' @{} @()
     New-Tool 'get_jobs' 'Snapshot only. Includes elapsed_seconds, stage_remaining_seconds (null if unknown), eta_rough and cpu_group. Do not poll. Use wait_for_job after submitting.' @{} @()
     New-Tool 'wait_for_job' 'Preferred after submission. Block passively until done, failed or killed. Omit seconds for 4 hours, maximum 24 hours. No progress polling needed. Zero reads one snapshot. On timeout wait again with the original ID, never resubmit.' @{
@@ -105,7 +128,7 @@ while ($null -ne ($line=[Console]::ReadLine())) {
             'initialize' {
                 $version=$message.params.protocolVersion
                 if($version -notin '2024-11-05','2025-03-26','2025-06-18','2025-11-25'){$version='2025-06-18'}
-                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='3.1.0'};capabilities=@{tools=@{}}}
+                $response.result=@{protocolVersion=$version;serverInfo=@{name='comsol-tui';version='3.2.0'};capabilities=@{tools=@{}}}
             }
             'ping' { $response.result=@{} }
             'tools/list' { $response.result=@{tools=$tools} }
@@ -126,7 +149,8 @@ while ($null -ne ($line=[Console]::ReadLine())) {
                     $reply=ConvertFrom-Json -InputObject $json
                     $failed=[bool]$reply.error
                 }catch{
-                    $json='TUI 未响应。请检查 F6 中的 Agent 权限。提交状态不明时，请先查进度，勿重复提交。'
+                    $json=if ($call.name -ceq 'update_hub') {'更新请求状态未知，请用 list_devices 核对版本和更新状态，勿自动重试。'}
+                          else {'TUI 未响应。请检查 F6 中的 Agent 权限。提交状态不明时，请先查进度，勿重复提交。'}
                     $failed=$true
                 }
                 if ($logging) {

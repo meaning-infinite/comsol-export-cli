@@ -138,12 +138,7 @@ namespace ComsolCli {
             }
         }
         void Listen(IPEndPoint bind,X509Certificate2 cert,byte[] pfx,byte[] secret,bool known){
-            lock(gate){
-                if(stopped)return;
-                listener=new TcpListener(bind);
-                listener.ExclusiveAddressUse=true;
-                listener.Start(2);
-            }
+            if(!OpenListener(bind))return;
             var ep=(IPEndPoint)listener.LocalEndpoint;
             byte[] pin=Hash(cert.RawData);
             if(!known){
@@ -153,7 +148,7 @@ namespace ComsolCli {
                     invitation=Signature+Convert.ToBase64String(stream.ToArray());
                 }
                 Display("invite","本机作为控制端 · 等待配对","复制邀请后，在另一台电脑按 F3，选「本机作为计算端」。","复制邀请","取消");
-            }else Display("waiting","控制端 · 等待计算端","计算端按 F4 恢复校园直连。若本机地址已更换，请在计算端粘贴新地址。","停止连接","网络线路");
+            }else Display("waiting","控制端 · 等待计算端","正在等待计算端自动接入。仅在地址更换后需要按 F4 更新线路。","停止连接","网络线路");
             DateTime until=DateTime.UtcNow.AddMinutes(3);
             int failures=0;
             while(!stopped){
@@ -171,12 +166,13 @@ namespace ComsolCli {
                         try{
                             tls.AuthenticateAsServer(cert,false,SslProtocols.Tls12,false);
                             if(!Same(ReadBytes(new BinaryReader(tls),32),secret))continue;
+                            if(known){tls.WriteByte(1);tls.Write(secret,0,secret.Length);}
                         }catch(IOException){continue;}catch(AuthenticationException){continue;}
                         failures=0;
                         invitation="";
-                        if(!known)secret=RandomBytes(32);
-                        tls.WriteByte(1);tls.Write(secret,0,secret.Length);
                         if(!known){
+                            secret=RandomBytes(32);
+                            tls.WriteByte(1);tls.Write(secret,0,secret.Length);
                             if(tls.ReadByte()!=1)throw new AuthenticationException();
                             SavePair(ep,pin,secret,pfx);known=true;
                             tls.WriteByte(1);
@@ -213,7 +209,7 @@ namespace ComsolCli {
                         })){
                             tls.AuthenticateAsClient("ctui.invalid",null,SslProtocols.Tls12,false);
                             tls.Write(secret,0,secret.Length);
-                            if(tls.ReadByte()!=1)throw new AuthenticationException();
+                            if(new BinaryReader(tls).ReadByte()!=1)throw new AuthenticationException();
                             byte[] next=ReadBytes(new BinaryReader(tls),32);
                             if(!known){
                                 secret=next;
@@ -227,8 +223,9 @@ namespace ComsolCli {
                         }
                     }
                 }catch(SocketException){if(!known)throw;}
+                catch(IOException){if(!known)throw;}
                 catch(TimeoutException){if(!known)throw;}
-                Display("waiting","计算端 · 等待控制端","正在重试。控制端按 F4 恢复校园直连，地址变更后须重新粘贴。","停止连接","网络线路");
+                Display("waiting","计算端 · 等待控制端","正在自动重连。仅在控制端地址更换后需要按 F4 更新线路。","停止连接","网络线路");
                 WaitBeforeRetry(retry++);
             }
         }
@@ -236,8 +233,10 @@ namespace ComsolCli {
 }
 namespace ComsolCli {
     using System;
+    using System.Collections.Generic;
     using System.IO;
     using System.Threading;
+    using System.Web.Script.Serialization;
 
     // No commands, scripts, credentials or local paths are interpreted from a peer.
     public sealed class WorkspaceRequest {
@@ -250,6 +249,43 @@ namespace ComsolCli {
     }
     public sealed partial class TerminalLink {
         WorkspaceRequest request, incoming, finished;
+        const int UpdateWire=4,VersionWire=5;
+        string localVersion="",peerVersion="",announcedVersion="",updateStatus="";
+        bool peerUpdates;
+        public string LocalVersion{
+            get{lock(gate)return localVersion;}
+            set{lock(gate)localVersion=ValidVersion(value)?value:"";}
+        }
+        public string PeerVersion{get{lock(gate)return peerVersion;}}
+        public string UpdateStatus{
+            get{lock(gate)return updateStatus;}
+            set{lock(gate)updateStatus=value??"";}
+        }
+        static bool ValidVersion(string value){
+            return !String.IsNullOrEmpty(value)&&value.Length<=24&&
+                System.Text.RegularExpressions.Regex.IsMatch(value,@"\Av(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}\z");
+        }
+        // Legacy peers never receive new opcodes. A nested key or a version string
+        // inside a job label does not constitute a capability announcement.
+        void ReadCapabilities(string frame){
+            peerUpdates=false;peerVersion="";
+            if(!frame.Contains("\"HubVersion\""))return;
+            try{
+                var data=new JavaScriptSerializer().DeserializeObject(frame) as Dictionary<string,object>;
+                object version,cap;
+                if(data!=null&&data.TryGetValue("HubVersion",out version)&&ValidVersion(version as string)){
+                    peerVersion=(string)version;
+                    peerUpdates=data.TryGetValue("HubUpdate",out cap)&&Object.Equals(cap,1);
+                }
+            }catch(ArgumentException){}catch(InvalidOperationException){}
+        }
+        string RestrictedFrame(){
+            if(localVersion=="")return "{\"Restricted\":true}";
+            var frame=new Dictionary<string,object>{{"Restricted",true},{"HubVersion",localVersion},
+                {"HubUpdate",1},{"AgentMask",agentMask&UpdateHub}};
+            if(Allows(6,true))frame["UpdateStatus"]=updateStatus;
+            return new JavaScriptSerializer().Serialize(frame);
+        }
         string published="", received="", lastSent="";
         public void Publish(string value){lock(gate)published=value;}
         long receivedAt;
@@ -261,9 +297,10 @@ namespace ComsolCli {
         public WorkspaceRequest Finish(){lock(gate){var q=finished;finished=null;return q;}}
         public bool Queue(WorkspaceRequest q){
             lock(gate){
-                if(!online||!personal||stage!="ready"||request!=null||finished!=null||source!="")return false;
+                if(updateReserved||!online||!personal||stage!="ready"||request!=null||finished!=null||source!="")return false;
+                if(q==null||q.Action<1||q.Action>6||q.Action==6&&(!q.Agent||!peerUpdates||!Allows(6,true)))return false;
                 request=q;
-                string title=q.Action==3?"取回结果":q.Action==4?"发送文件":q.Action==5?"接收文件":"提交作业";
+                string title=q.Action==6?"请求更新计算端":q.Action==3?"取回结果":q.Action==4?"发送文件":q.Action==5?"接收文件":"提交作业";
                 Display("busy",title,"目标 · 远程计算端","断开连接");
                 return true;
             }
@@ -271,6 +308,7 @@ namespace ComsolCli {
         void ResetExchange(){
             lock(gate){
                 incoming=null;lastSent=received=answer=source=destination="";
+                serving=peerUpdates=false;peerVersion=announcedVersion="";
                 if(request!=null){request.Accepted=false;request.Result="连接中断，请核对远程进度。";finished=request;request=null;}
             }
         }
@@ -396,7 +434,12 @@ namespace ComsolCli {
             }
         }
         void ClientExchange(BinaryReader r,BinaryWriter w){
-            WorkspaceRequest q;lock(gate)q=request;
+            WorkspaceRequest q;
+            string announcement="";
+            lock(gate){
+                q=request;
+                if(q==null&&peerUpdates&&localVersion!=announcedVersion)announcement=localVersion;
+            }
             Batch data=null;
             FileStream outgoingFile=null;
             string fileName=null;long fileLength=0;
@@ -421,12 +464,13 @@ namespace ComsolCli {
             }
             var clock=System.Diagnostics.Stopwatch.StartNew();
             try{
-                int wire=q==null?0:q.Action==4?6:q.Action==5?7:q.Action;
+                int wire=q==null?(announcement==""?0:VersionWire):q.Action==6?UpdateWire:q.Action==4?6:q.Action==5?7:q.Action;
                 w.Write((byte)(wire+(q!=null&&q.Agent?8:0)));
+                if(wire==VersionWire){PutText(w,announcement);announcedVersion=announcement;}
                 if(q!=null){
                     if(q.Action==3)PutText(w,q.Job);
                     else if(q.Action==4){PutText(w,fileName);w.Write(fileLength);}
-                    else if(q.Action!=5) {
+                    else if(q.Action!=5&&q.Action!=6) {
                         w.Write(q.Mode);w.Write(q.Group);w.Write(q.Recipes.Length);
                         foreach(string name in q.Recipes)PutText(w,name);
                         if(q.Action==2)SendFiles(w,data);else PutText(w,q.Model);
@@ -481,6 +525,8 @@ namespace ComsolCli {
                             LogLink("transfer.save","failed",saveFailure);
                             q.Accepted=false;q.Result="无法保存文件，请检查接收目录及可用空间";
                         }
+                    }else if(q.Action==6){
+                        q.Result=GetText(r,4096);
                     }else if(q.Action==4||q.Action==5){
                         q.Result=GetText(r,4096);
                         if(q.Result.Length==0)q.Result=q.Accepted?(q.Action==4?"已发送到计算端":"未收到文件"):"文件未传输";
@@ -504,6 +550,7 @@ namespace ComsolCli {
             }
             if(frame.Length!=0)lock(gate){
                 receivedAt=System.Diagnostics.Stopwatch.GetTimestamp();
+                ReadCapabilities(frame);
                 received=frame;
             }
         }
@@ -515,9 +562,17 @@ namespace ComsolCli {
             int wire=r.ReadByte();
             r.BaseStream.ReadTimeout=TransferTimeout;
             bool agent=(wire&8)!=0;if(agent)wire-=8;
-            if(wire<0||wire>7||wire==4||wire==5)throw new InvalidDataException();
-            int op=wire==6?4:wire==7?5:wire;
-            if(wire!=0){
+            if(wire<0||wire>7||wire==VersionWire&&agent||wire==UpdateWire&&!agent)throw new InvalidDataException();
+            if(wire==VersionWire){
+                string version=GetText(r,24);
+                if(!ValidVersion(version))throw new InvalidDataException();
+                lock(gate)peerVersion=version;
+            }else if(wire!=0){
+                int op=wire==UpdateWire?6:wire==6?4:wire==7?5:wire;
+                // Refuse new work during installation but drain the legacy request
+                // payload, preserving the frame boundary and normal heartbeat.
+                bool reserved;
+                lock(gate){serving=true;reserved=updateReserved;}
                 var clock=System.Diagnostics.Stopwatch.StartNew();
                 var q=new WorkspaceRequest{Action=op,Agent=agent};
                 FileStream target=null;string incomingPath=null;Exception receiveFailure=null;
@@ -527,7 +582,7 @@ namespace ComsolCli {
                     if(!ValidFileName(q.FileName))throw new InvalidDataException();
                     long size=r.ReadInt64();
                     if(size<0)throw new InvalidDataException();
-                    bool allowed=Allows(4,agent);
+                    bool allowed=!reserved&&Allows(4,agent);
                     Exception setupError=null;
                     if(allowed){
                         try{target=CreateIncomingFile(Path.Combine(PairRoot,"inbox"),q.FileName,out incomingPath);}
@@ -562,7 +617,7 @@ namespace ComsolCli {
                         q.Accepted=false;q.Completed=true;
                         q.Result="计算端保存文件失败，请检查目录及可用空间";
                     }else{q.Accepted=true;q.SavedFile=incomingPath;}
-                }else if(wire!=7){
+                }else if(wire!=7&&wire!=UpdateWire){
                     q.Mode=r.ReadInt32();q.Group=r.ReadInt32();
                     int count=r.ReadInt32();
                     if(q.Mode<0||q.Mode>2||q.Group< -1||q.Group>65535||count<0||count>32||
@@ -571,7 +626,7 @@ namespace ComsolCli {
                     for(int i=0;i<count;i++)q.Recipes[i]=GetText(r,960);
                     if(op==2){
                         var b=ReadFiles(r,true);
-                        if(Allows(op,agent)){
+                        if(!reserved&&Allows(op,agent)){
                             string dir=Path.Combine(PairRoot,"models");
                             Directory.CreateDirectory(dir);Batch.Local(dir);
                             q.Model=SaveBatch(b,dir,true);
@@ -579,15 +634,10 @@ namespace ComsolCli {
                     }else q.Model=GetText(r,128);
                 }
                 var dispatch=System.Diagnostics.Stopwatch.StartNew();
-                if(op>=4){
-                    if(!Allows(op,agent)){
-                        q.Accepted=false;q.Completed=true;
-                        q.Result=FileDenied(agent);
-                    }else if(wire==6){
-                        if(q.Accepted)lock(gate)incoming=q;
-                        else q.Completed=true;
-                    }else lock(gate)incoming=q;
-                }else if(!Allows(op,agent)||op==1&&!ModelAllowed(q.Model))q.Completed=true;
+                if(reserved||!Allows(op,agent)||op==1&&!ModelAllowed(q.Model)||wire==6&&!q.Accepted){
+                    q.Accepted=false;q.Completed=true;
+                    if(reserved)q.Result="计算端正在安装更新，请稍后重试。";
+                }
                 else lock(gate)incoming=q;
                 DateTime limit=DateTime.UtcNow.AddMinutes(2);
                 while(!stopped&&!q.Completed){
@@ -597,7 +647,8 @@ namespace ComsolCli {
                 if(stopped)throw new IOException();
                 if(!Allows(op,agent)){
                     q.Accepted=false;
-                    if(op>=4)q.Result=FileDenied(agent);
+                    if(op==6)q.Result="计算端未授权更新。";
+                    else if(op>=4)q.Result=FileDenied(agent);
                 }
                 LogLink("workspace.dispatch",q.Accepted?"ok":"rejected",null,
                     "job_id",q.Job,"duration_ms",dispatch.ElapsedMilliseconds);
@@ -637,7 +688,7 @@ namespace ComsolCli {
                     if(op==3){
                         if(result!=null)SendFiles(w,result);
                         else if(q.Accepted)PutText(w,q.Job);
-                    }else if(wire==6)PutText(w,q.Result);
+                    }else if(wire==6||wire==UpdateWire)PutText(w,q.Result);
                     else if(wire==7){
                         if(q.Accepted){
                             PutText(w,q.FileName);w.Write(outgoing.Length);
@@ -651,7 +702,7 @@ namespace ComsolCli {
                     LogRequest(q,clock.Elapsed.TotalMilliseconds);
                     lock(gate){
                         if(stage=="busy"||stage=="ready")
-                            Ready(q.Accepted?(op==3?"已回传结果":wire==6?"已接收文件":wire==7?"已发送文件":"已接收作业"):"请求未完成");
+                            Ready(q.Accepted?(op==6?q.Result:op==3?"已回传结果":wire==6?"已接收文件":wire==7?"已发送文件":"已接收作业"):"请求未完成");
                     }
                 }finally{
                     if(outgoing!=null){try{outgoing.Dispose();}catch{}}
@@ -659,10 +710,11 @@ namespace ComsolCli {
             }
             string frame;
             lock(gate){
-                frame=Allows(0,false)?published:"{\"Restricted\":true}";
+                frame=Allows(0,false)?published:RestrictedFrame();
                 if(frame==lastSent)frame="";else lastSent=frame;
             }
             PutText(w,frame);
+            lock(gate)serving=false;
         }
     }
 }

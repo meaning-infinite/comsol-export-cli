@@ -20,6 +20,7 @@ function New-TerminalSession {
         Dirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         Leases = @{}
         Focus = ''
+        Hub = $null
     }
 }
 
@@ -37,11 +38,11 @@ function Open-TerminalBatch($session, [string]$id) {
     }
 }
 
-function Save-TerminalSession($session, $ui, [string]$name='last') {
+function Save-TerminalSession($session, $ui, [string]$name='last', $hubState=$null) {
     $visible = [Collections.Generic.HashSet[string]]::new($session.Dirs, [StringComparer]::OrdinalIgnoreCase)
     $visible.ExceptWith($ui.Dismissed())
     Write-TerminalJson (Join-Path $session.Folder ($name + '.json')) @{
-        Version=$script:CliVersion; Dirs=[string[]]$visible; Focus=$ui.SelectedDir
+        Version=$script:CliVersion; Hub=$hubState; Dirs=[string[]]$visible; Focus=$ui.SelectedDir
     }
 }
 
@@ -53,6 +54,7 @@ function Restore-TerminalSession($session, [string]$restart) {
     if ([IO.File]::Exists($path)) {
         try {
             $saved = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+            if ($explicit) { $session.Hub=$saved.Hub }
             if ($explicit -or $saved.Version -ne $script:CliVersion) {
                 $keep.UnionWith([string[]]$saved.Dirs)
                 $session.Focus = $saved.Focus

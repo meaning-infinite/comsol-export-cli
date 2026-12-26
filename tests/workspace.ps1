@@ -5,7 +5,7 @@ $repo=Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'driver/CpuPlacement.ps1')
 . (Join-Path $repo 'driver/ConsoleUi.ps1')
 Import-CliRuntime
-$script:CliVersion='v3.1.0'
+$script:CliVersion='v3.2.0'
 $base=Join-Path ([IO.Path]::GetTempPath()) ('TEMP_devices_'+[guid]::NewGuid().ToString('N'))
 $modelsHome=Join-Path $base 'models'
 $JobsDir=Join-Path $base 'output'
@@ -26,6 +26,20 @@ function ConvertTo-TerminalRow($job) {
     [ComsolCli.UiJob]@{Dir=$job.jobDir;Status=$job.status;Name=$job.name;Pct=100;When='01-01 12:30';Stage='完成';Elapsed=31.7;Eta=420.2;RoughEta=$true;Group=0}
 }
 function Open-QueueGuard { [IO.MemoryStream]::new() }
+$fixtureUpdates=@{Count=0;Reject=$false}
+function Request-TerminalUpdate($updater,$link) {
+    # Stop at the controller boundary. Never run a real update or restart.
+    if ($updater -ne $script:fixtureUpdates -or $updater.Reject) {throw '模拟拒绝更新'}
+    $updater.Count++
+    $updater.Workspace=$link.Workspace
+    $updater.PublicStatus='模拟检查中'
+    $updater.PublicStatus
+}
+function Switch-FixtureGrants($connection,[int[]]$indices) {
+    $connection.Navigate(-1,0,5)
+    foreach ($index in $indices) { $connection.Navigate($connection.Read(-1).Revision,$index,0) }
+    $connection.Navigate($connection.Read(-1).Revision,0,1)
+}
 function Submit-Terminal($request,$catalog,$terminalSession,$view) {
     if($Root -ne $base -and $Root -ne $expectedRoot -or $catalog.Source.Count -ne 1 -or $request.Mode -ne 1 -or $catalog.Source[0].Name -ne '样本.mph'){throw 'wrong submission'}
     $script:dispatches++
@@ -157,6 +171,8 @@ try {
     $pair.Navigate($pair.Read(-1).Revision,2,0)
     foreach ($i in 0,1,2,3){$pair.Navigate($pair.Read(-1).Revision,$i,0)}
     Verify-Device ($pair.AgentMask -eq 15) 'agent grants'
+    Verify-Device (!$pair.Allows(6,$true) -and !($pair.Read(-1).Choices -match '更新')) 'unpaired Agent has no update grant'
+    Verify-Denied update_hub @{target='local';device=('a'*32)}
     $ui.SetSample($groups)
     $list=Call-Fixture get_workspace @{target='local'}
     Verify-Device ($list.cpu.status -eq 'ok' -and $list.cpu.usage_percent -eq 50 -and $list.cpu.idle_cores -eq 4) 'local CPU sample returned with workspace'
@@ -235,7 +251,11 @@ try {
         if (!$proc.HasExited) {throw 'MCP timeout'}
         if ($proc.ExitCode) {throw $stderr.Result}
         $parts=@($stdout.Result.Trim() -split '\r?\n' | ForEach-Object {ConvertFrom-Json -InputObject $_})
-        Verify-Device ($parts.Count -eq 4 -and $parts[0].result.serverInfo.version -eq '3.1.0' -and $parts[1].result.tools.Count -eq 7 -and $parts[3].error.code -eq -32602) 'MCP handshake'
+        Verify-Device ($parts.Count -eq 4 -and $parts[0].result.serverInfo.version -eq '3.2.0' -and $parts[1].result.tools.Count -eq 8 -and $parts[3].error.code -eq -32602) 'MCP handshake'
+        $schema=($parts[1].result.tools | Where-Object name -eq 'update_hub').inputSchema
+        Verify-Device (!$schema.additionalProperties -and $schema.properties.target.enum.Count -eq 1 -and
+            $schema.properties.target.enum[0] -eq 'remote' -and ($schema.required -join ',') -eq 'target,device' -and
+            @($schema.properties.PSObject.Properties).Count -eq 2) 'update_hub exposes only a specific remote target'
         Verify-Device ($parts[2].result.content[0].text.Contains('样本.mph')) 'MCP stdio to controller'
     } finally {
         if (!$proc.HasExited) {$proc.Kill()}
@@ -295,11 +315,11 @@ try {
     function Pump-Remote($check) {
         for ($i=0;$i -lt 500;$i++) {
             $viewA.SetSample($cpuA)
-            Step-WorkspaceServer $worker $serverState $workerSession $viewA $controllers
+            Step-WorkspaceServer $worker $serverState $workerSession $viewA $controllers '控制端 A' $fixtureUpdates
             Step-WorkspaceClient $client $peerState $ui $null ($ui.ActiveDeviceId -eq 'legacy')
             if ($clientB) {
                 $viewB.SetSample($cpuB)
-                Step-WorkspaceServer $workerB $serverB $workerSession $viewB $controllers '控制端 B'
+                Step-WorkspaceServer $workerB $serverB $workerSession $viewB $controllers '控制端 B' $fixtureUpdates
                 Step-WorkspaceClient $clientB $peerB $ui $null ($ui.ActiveDeviceId -eq $idB)
             }
             Step-Agent $agent $devices $session $ui $controllers
@@ -310,7 +330,7 @@ try {
     }
     # Exercise the published stdio interface and named pipe, including asynchronous replies.
     # The fixture never puts a download receipt into the controller on the agent's behalf.
-    Pump-Remote {$peerState.Frame}
+    Pump-Remote {$peerState.Frame -and $client.PeerVersion -eq $script:CliVersion}
     Verify-Device ($peerState.Frame.Jobs.Count -eq 1 -and $peerState.Frame.Jobs[0].MonitorOnly -and $serverState.Map.Count -eq 0) 'only this window is mirrored, no download handle'
     $mirror=[ComsolCli.Terminal]::new($script:CliVersion,$groups)
     try {
@@ -358,7 +378,54 @@ try {
         $body
     }
     $remoteList=Invoke-FixtureRemote get_workspace @{}
-    Verify-Device ($remoteList.models.Count -eq 1) 'remote agent catalog'
+    Verify-Device ($remoteList.models.Count -eq 1 -and $remoteList.version -eq 'v3.2.0') 'remote agent catalog and current version'
+    $a=$client.Workspace
+    $before=(Invoke-FixtureRemote list_devices @{}).devices[0]
+    Verify-Device ($before.update_supported -and !$before.can_update -and !$before.update_status -and
+        !$client.Allows(6,$true) -and !$worker.Allows(6,$true)) 'ordinary Agent grants never authorize updates'
+    $oldGrant=New-WorkspaceLink $Models (Join-Path $base 'controller.pair') $false
+    try { Verify-Device ($oldGrant.AgentMask -eq 15 -and !$oldGrant.Allows(6,$true)) 'existing grants reload without automatic update permission' }
+    finally { $oldGrant.Dispose() }
+    Invoke-FixtureRemote update_hub @{device=$a} -ExpectDenied
+    Switch-FixtureGrants $client @(4)
+    Invoke-FixtureRemote update_hub @{device=$a} -ExpectDenied
+    Switch-FixtureGrants $worker @(10,0,1,2,6,7,8)
+    Switch-FixtureGrants $client @(0,1,2,3)
+    Pump-Remote {$peerState.Frame.Restricted -and $peerState.Frame.AgentMask -eq 16}
+    $restricted=(Invoke-FixtureRemote list_devices @{}).devices[0]
+    Verify-Device ($restricted.status -eq 'restricted' -and $restricted.can_update -and !$restricted.cpu -and
+        $client.AgentMask -eq 16 -and $worker.AgentMask -eq 16 -and !$worker.Allows(6,$false) -and
+        !$worker.Allows(1,$true)) 'update-only grants disclose no compute details and allow no manual update'
+    $reopened=New-WorkspaceLink $Models (Join-Path $base 'controller.pair') $false
+    try { Verify-Device ($reopened.AgentMask -eq 16) 'pair-specific update permission survives reopen' }
+    finally { $reopened.Dispose() }
+    Invoke-FixtureRemote get_jobs @{device=$a} -ExpectDenied
+    Invoke-FixtureRemote update_hub @{} -ExpectDenied
+    Invoke-FixtureRemote update_hub @{device=$a.Substring(0,8)} -ExpectDenied
+    foreach ($extra in 'version','command','url','path') {
+        $bad=@{device=$a}
+        $bad[$extra]='invalid'
+        Invoke-FixtureRemote update_hub $bad -ExpectDenied
+    }
+    $savedFrame=$peerState.Frame
+    $peerState.Frame=@{AgentMask=16}
+    Verify-Denied update_hub @{target='remote';device=$a}
+    $peerState.Frame=$savedFrame
+    $fixtureUpdates.Reject=$true
+    Invoke-FixtureRemote update_hub @{device=$a} -ExpectDenied
+    $fixtureUpdates.Reject=$false
+    Verify-Device ($fixtureUpdates.Count -eq 0) 'legacy, ambiguous, custom and rejected updates do not reach installation'
+    $ack=Invoke-FixtureRemote update_hub @{device=$a}
+    Pump-Remote {$peerState.Frame.UpdateStatus -eq '模拟检查中'}
+    $checking=(Invoke-FixtureRemote list_devices @{}).devices[0]
+    Verify-Device ($fixtureUpdates.Count -eq 1 -and $fixtureUpdates.Workspace -eq $worker.Workspace -and
+        $ack.accepted -and $ack.device -eq $a -and !$ack.submitted -and !$ack.upgraded -and
+        $ack.update_status -eq '模拟检查中' -and $checking.update_status -eq $ack.update_status -and
+        $checking.version -eq $ack.version -and $ack.version -eq 'v3.2.0') 'restricted update acknowledgement never claims installation'
+    Switch-FixtureGrants $client @(0,1,2,3,4)
+    Invoke-FixtureRemote update_hub @{device=$a} -ExpectDenied
+    Switch-FixtureGrants $worker @(0,1,2,6,7,8,10)
+    Pump-Remote {!$peerState.Frame.Restricted -and $peerState.Frame.AgentMask -eq 7}
     Verify-Device ((Invoke-FixtureRemote get_jobs @{}).jobs.Count -eq 0) 'MCP excludes locally mirrored names'
     $expectedRoot=$serverState.Root
     $submitted=Invoke-FixtureRemote submit_job @{model=$remoteList.models[0].id;mode='solve'}
@@ -390,6 +457,19 @@ try {
         }
         Verify-Device (!$wake.IsCompleted -and $startTicket -eq $agent.Ticket) '36 seconds with no intermediate query or response'
     }
+    # Emulate a wake while the original connection has yet to publish its
+    # first progress snapshot after a restart. No submission may be retried.
+    $lastTicket=$agent.Ticket
+    $stamp=$peerState.ReceivedAt
+    $peerState.ReceivedAt=0L
+    [ComsolCli.AgentPipe]::Notify($agentDir,$remoteJob)
+    $limit=[datetime]::UtcNow.AddSeconds(5)
+    while ($lastTicket -eq $agent.Ticket -and [datetime]::UtcNow -lt $limit) {
+        Step-Agent $agent $devices $session $ui $controllers
+        Start-Sleep -Milliseconds 50
+    }
+    Verify-Device ($agent.Ticket -ne $lastTicket -and !$wake.IsCompleted) 'waiting for a known job tolerates a missing reconnect snapshot'
+    $peerState.ReceivedAt=$stamp
     $items[0].status='done'
     $serverState.Next=[datetime]::MinValue
     Pump-Remote {$wake.IsCompleted}
@@ -466,6 +546,16 @@ try {
         $rowB.cpu.usage_percent -eq 25 -and $rowB.cpu.idle_cores -eq 12 -and $rowB.can_submit -and
         $rowB.can_upload -and $rowB.can_download -and $null -ne $rowB.queued_jobs -and $rowB.running_jobs -eq 0 -and
         $ui.ActiveDeviceId -eq 'legacy') 'MCP compares A (75%, 8 idle) and B (25%, 12 idle) in one call without switching views'
+    Switch-FixtureGrants $clientB @(4)
+    Switch-FixtureGrants $workerB @(10)
+    Pump-Remote {$peerB.Frame.AgentMask -band 16}
+    Invoke-FixtureRemote update_hub @{device=$a} -ExpectDenied
+    $ackB=Invoke-FixtureRemote update_hub @{device=$b}
+    Verify-Device ($ackB.accepted -and $ackB.device -eq $b -and $fixtureUpdates.Count -eq 2 -and
+        $fixtureUpdates.Workspace -eq $workerB.Workspace -and $ui.ActiveDeviceId -eq 'legacy') 'explicit update routes to B only while A is active'
+    Switch-FixtureGrants $workerB @(10)
+    Switch-FixtureGrants $clientB @(4)
+    Pump-Remote {!($peerB.Frame.AgentMask -band 16)}
     $savedJobs=$peerB.Frame.Jobs
     $peerB.Frame.Jobs=@(@{Status='running'},@{Status='pending'},@{Status='pending'},@{Status='done'},
         @{Status='running';MonitorOnly=$true},@{Status='pending';MonitorOnly=$true})
@@ -527,7 +617,7 @@ try {
     $audit=Get-Content "$base\comsol-export\logs\software\*.jsonl" -Encoding UTF8
     if ($audit -match '样本|remote.csv|OK,28|TEMP_devices_|\.mph') {throw 'MCP log disclosure'}
     $calls=@($audit|ForEach-Object {ConvertFrom-Json -InputObject $_}|Where-Object event -eq 'mcp.call')
-    Verify-Device ('wait_for_job' -in $calls.operation -and $remoteJob -in $calls.job_id -and 'failed' -in $calls.outcome) 'MCP log correlation and rejection'
+    Verify-Device ('update_hub' -in $calls.operation -and 'wait_for_job' -in $calls.operation -and $remoteJob -in $calls.job_id -and 'failed' -in $calls.outcome) 'MCP log correlation and rejection'
 } finally {
     if ($remoteProc) {
         if (!$remoteProc.HasExited) {$remoteProc.Kill()}

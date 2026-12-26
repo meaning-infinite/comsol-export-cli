@@ -29,8 +29,12 @@ namespace ComsolCli {
         }
         static void Transfer(TerminalLink a,TerminalLink b,string src,string dst){
             lock(a.gate)a.source=src;
-            Wait(a,"review");Approve(a,"");
-            Wait(b,"receive");Approve(b,dst);
+            Wait(a,"review");
+            if(a.TryReserveUpdate())throw new Exception("install during outgoing confirmation");
+            Approve(a,"");
+            Wait(b,"receive");
+            if(b.TryReserveUpdate())throw new Exception("install during incoming confirmation");
+            Approve(b,dst);
             Wait(b,"ready");Wait(a,"ready");
             if(!a.note.Contains("校验")||!b.note.Contains("校验"))throw new Exception("no ACK");
         }
@@ -75,6 +79,71 @@ namespace ComsolCli {
             }
             throw new Exception("snapshot timeout / "+link.stage);
         }
+        static void RestartOne(ref TerminalLink link,TerminalLink other){
+            int before=other.reconnects;
+            string id=link.Workspace;
+            if(!link.TryReserveUpdate())throw new Exception("idle endpoint not reservable");
+            link.Dispose();link.WaitForClose();
+            link=new TerminalLink(link.folder,link.profile,true);
+            Wait(link,"ready");Wait(other,"ready");
+            if(!link.Online||!other.Online||link.Workspace!=id||other.reconnects<=before)
+                throw new Exception("restart did not resume pair");
+        }
+        static void CheckVersion(TerminalLink link,string version){
+            for(int i=0;i<250&&link.PeerVersion!=version;i++)Thread.Sleep(20);
+            if(link.PeerVersion!=version)throw new Exception("peer version / "+link.stage);
+        }
+        static void UpdateProtocol(TerminalLink control,TerminalLink worker){
+            string supported="{\"HubUpdate\":1,\"HubVersion\":\"v3.2.1\"}";
+            string legacy="{\"Protocol\":28,\"Jobs\":[{\"HubUpdate\":1,\"HubVersion\":\"v3.2.1\"}]}";
+            var command=new WorkspaceRequest{Action=6,Agent=true};
+            control.LocalVersion="v3.2.0";worker.LocalVersion="v3.2.1";
+            lock(control.gate)control.agentMask=UpdateHub;
+            worker.Publish(legacy);CheckFrame(control,legacy);
+            Thread.Sleep(650);
+            if(control.PeerVersion!=""||worker.PeerVersion!=""||control.Queue(command))throw new Exception("legacy poll changed");
+            foreach(string bad in new[]{"3.2.0","v3","v3.2.0\n","v03.2.1","v3.2.0 + script","v3.2.0/extra"})
+                if(ValidVersion(bad))throw new Exception("invalid version accepted");
+            worker.Publish(supported);CheckFrame(control,supported);
+            CheckVersion(control,"v3.2.1");CheckVersion(worker,"v3.2.0");
+            if(control.Queue(new WorkspaceRequest{Action=6})||!control.Queue(command))throw new Exception("update command type");
+            if(!Reply(control,false).Result.Contains("未授权")||worker.Take()!=null)throw new Exception("ungranted update dispatched");
+
+            lock(worker.gate){worker.peerMask=0;worker.agentMask=UpdateHub|Submit;worker.UpdateStatus="checking \"latest\"";}
+            string restricted=worker.RestrictedFrame();CheckFrame(control,restricted);
+            var entries=new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(restricted)
+                as System.Collections.Generic.Dictionary<string,object>;
+            if(entries.Count!=5||!(bool)entries["Restricted"]||(int)entries["AgentMask"]!=UpdateHub||
+               (string)entries["UpdateStatus"]!=worker.UpdateStatus)throw new Exception("restricted disclosure");
+            if(!control.Queue(new WorkspaceRequest{Action=6,Agent=true,LocalFile="ignore",Job="ignore",Model="ignore"}))
+                throw new Exception("authorized update rejected");
+            var q=Incoming(worker);
+            if(!q.Agent||q.Action!=6||q.LocalFile!=null||q.Job!=null||q.Model!=null||q.Recipes!=null||
+               control.TryReserveUpdate()||worker.TryReserveUpdate())throw new Exception("unsafe update request");
+            q.Result="已开始检查";q.Accepted=true;q.Completed=true;
+            if(Reply(control,true).Result!=q.Result)throw new Exception("update receipt");
+            lock(worker.gate){worker.agentMask=0;}
+            string revoked=worker.RestrictedFrame();CheckFrame(control,revoked);
+            if(revoked.Contains("UpdateStatus")||revoked.Contains("checking"))throw new Exception("private status after revoke");
+            lock(worker.gate){worker.peerMask=7;worker.agentMask=UpdateHub;}
+            CheckFrame(control,supported);
+
+            if(!worker.TryReserveUpdate()||!control.Queue(new WorkspaceRequest{Action=6,Agent=true}))
+                throw new Exception("reservation fixture");
+            if(!Reply(control,false).Result.Contains("安装")||worker.Take()!=null)throw new Exception("busy dispatch");
+            if(!control.TryReserveUpdate()||control.Queue(new WorkspaceRequest{Action=3,Job="anything"}))
+                throw new Exception("install accepted outbound request");
+            worker.Publish(supported+" ");CheckFrame(control,supported+" ");
+            worker.CancelUpdate();control.CancelUpdate();
+            if(!control.Queue(new WorkspaceRequest{Action=6,Agent=true}))throw new Exception("update cancellation");
+            q=Incoming(worker);
+            lock(worker.gate)worker.agentMask=0;
+            q.Accepted=true;q.Result="ignored";q.Completed=true;
+            if(!Reply(control,false).Result.Contains("未授权"))throw new Exception("update grant not rechecked");
+            lock(control.gate)control.agentMask=0;
+            if(control.Queue(new WorkspaceRequest{Action=6,Agent=true}))throw new Exception("local revoke");
+            Console.WriteLine("PASS legacy poll, version exchange, restricted status, two-sided update grants, reservation and cancellation");
+        }
         // A controls X and Y while B also controls X. All six endpoints are live.
         static void MultiLink(string root){
             var c=new[]{FixtureLink(root,"A",true),FixtureLink(root,"A",false),FixtureLink(root,"B",true)};
@@ -86,6 +155,7 @@ namespace ComsolCli {
                 }
                 for(int i=0;i<3;i++){
                     Wait(c[i],"invite");
+                    if(c[i].TryReserveUpdate())throw new Exception("install during pairing");
                     var worker=w[i];string code=c[i].invitation;
                     worker.Start(delegate{worker.Join(code);});
                 }
@@ -181,6 +251,15 @@ namespace ComsolCli {
                 if(File.Exists(w[2].profile)||File.Exists(w[2].PolicyFile)||File.Exists(w[2].profile+".route")||
                    !File.Exists(w[0].profile+".route")||!File.Exists(c[2].profile))throw new Exception("wrong pairing removed");
                 for(int i=0;i<2;i++){w[i].Publish("still-"+i);CheckFrame(c[i],"still-"+i);}
+                UpdateProtocol(c[0],w[0]);
+                for(int i=0;i<2;i++){
+                    RestartOne(ref w[i],c[i]);
+                    if(c[i].PeerVersion!="")throw new Exception("stale version after worker reboot");
+                    w[i].Publish("restarted-"+i);CheckFrame(c[i],"restarted-"+i);
+                    RestartOne(ref c[i],w[i]);
+                    CheckFrame(c[i],"restarted-"+i);
+                }
+                Console.WriteLine("PASS direct and reverse restart of either endpoint");
                 Console.WriteLine("PASS 2 controllers x 2 workers, 3 simultaneous TLS links, direct and reverse routes, same-name downloads, permission isolation, reconnect and forget");
             }catch{
                 foreach(var links in new[]{c,w})foreach(var link in links)

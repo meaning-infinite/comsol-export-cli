@@ -171,7 +171,7 @@ namespace ComsolCli
                     g.DrawImage(mark,new Rectangle(x,cy-size/2,size,size));
                     x+=size+U(12); space=tx-x;
                 }
-                if(space>0) {
+                if(ui.inner>=53) {
                     Font face=space>=U(198) && tall ? title : space>=U(158) ? compactTitle : strong;
                     int left=(int)Math.Ceiling(g.MeasureString("COMSOL",face,300,format).Width)+U(6);
                     Label(g,"COMSOL",face,Text,x,y,left,h);
@@ -352,7 +352,8 @@ namespace ComsolCli
                 } else {
                     int step=ui.deviceStep*h, margin=ui.deviceStep==2?U(3):1;
                     bool latency=w>=U(560);
-                    int statusX=x+w-U(latency?180:87), roleX=statusX-U(83);
+                    int statusX=x+w-U(latency?180:87), roleX=statusX-U(latency?83:65);
+                    int versionX=roleX-U(latency?114:78);
                     for(int i=ui.deviceTop;i<ui.deviceTop+ui.deviceCount;i++) {
                         DeviceInfo d=ui.devices[i];
                         int row=ui.deviceY*h+(i-ui.deviceTop)*step, cy=row+step/2;
@@ -362,10 +363,11 @@ namespace ComsolCli
                         if(focus) Symbol(g,"arrow",Sky,x+U(10),cy,U(14));
                         if(current) Symbol(g,"check",Mint,x+U(32),cy,U(16));
                         bool detail=ui.deviceStep==2&&!string.IsNullOrEmpty(d.Detail);
-                        int labelX=x+U(58), area=roleX-labelX-U(13);
+                        int labelX=x+U(58), area=versionX-labelX-U(10);
                         Label(g,d.Name,current||focus?strong:body,current?Mint:Text,labelX,row,area,detail?h:step);
                         if(detail) Label(g,d.Detail,small,Soft,labelX,row+h-U(3),area,h);
-                        Label(g,d.Role,small,d.Controller?Sky:Soft,roleX,row,U(79),step);
+                        Label(g,ui.DeviceVersion(d),small,Soft,versionX,row,roleX-versionX-U(6),step);
+                        Label(g,d.Role,small,d.Controller?Sky:Soft,roleX,row,statusX-roleX-U(4),step);
                         g.FillEllipse(Brush(ink),statusX,cy-U(4),U(8),U(8));
                         Label(g,d.Status,small,ink,statusX+U(15),row,U(68),step);
                         if(latency&&d.Online) Label(g,d.Latency,mono,Soft,x+w-U(104),row,U(86),step,StringAlignment.Far);
@@ -566,7 +568,7 @@ namespace ComsolCli
                         else if(row==0) Header(g,ui,x,y,w,n*h);
                         else if(row==ui.badgeY) Footer(g,ui,x,y,w);
                         else if(page==6 && row==ui.navHeight) DeviceList(g,ui);
-                        else if(row==rows-2 && ui.linkPct>=0 && !ui.linkPage && !ui.deviceMenu && ui.pendingConfirmation==null && ui.notice.Length==0){
+                        else if(row==rows-2 && ui.linkPct>=0 && !ui.linkPage && !ui.deviceMenu && ui.pendingConfirmation==null && !ui.restoringDevice && ui.notice.Length==0){
                             int length=w/4,fill=length*ui.linkPct/100;
                             Box(g,x,y+h/2-U(4),length,U(8),U(4),Edge);
                             if(fill>0)Box(g,x,y+h/2-U(4),Math.Max(U(8),fill),U(8),U(4),Mint);

@@ -458,6 +458,84 @@ try {
     Assert ($cmd.Kind -eq 'Add' -and !$cmd.DeviceId -and !$ui.ManagedDeviceId) 'add never reuses a previously managed identity'
 } finally { $ui.Dispose() }
 
+# Restart uses a stable destination even if the previous compute host is still offline.
+$ui=[ComsolCli.Terminal]::new('v3.2.0',$groups)
+try {
+    $ui.BeginDeviceRestore()
+    $ui.SetCatalog(@('local.mph'),@(),@('local recipe'))
+    $ui.Notify('')
+    $local=[ComsolCli.DeviceInfo]@{Id='local';Name='本机';Online=$true;Version='v3.2.0'}
+    $peer=[ComsolCli.DeviceInfo]@{Id='peer';Name='远端甲';Paired=$true;Controller=$true;Version='v3.1.0'}
+    $old=[ComsolCli.DeviceInfo]@{Id='old';Name='旧控制端';Online=$true;Paired=$true}
+    $ui.SetDevices(@($local,$peer,$old))
+    foreach($key in 'Enter','F3','F4','F6','Q') { Press $key }
+    Assert (!$ui.Next(0) -and !$ui.CanInstall() -and (Frame) -match '正在恢复计算目标') 'startup prevents local input before restoring the destination'
+    Assert ($ui.RestoreDevice('peer') -and $ui.ActiveDeviceId -eq 'peer' -and $ui.Remote -and
+        (Frame) -notmatch 'local.mph' -and (Frame) -match '等待自动重连') 'offline restore keeps the paired compute target'
+    Press Enter
+    Press F5
+    Assert (!$ui.Next(0) -and !$ui.SwitchDevice('peer')) 'offline restored workspace cannot submit or bypass normal switch rules'
+    Press D -Ctrl
+    foreach ($width in 42,54,80,130) {
+        $view=Frame $width 18
+        Assert ($view -match '本机 +v3\.2\.0' -and $view -match '✓ 远端甲 +v3\.1\.0' -and
+            $view -match '旧控制端 +版本未知' -and $view -match '中台 v3\.1\.0') "version and unknown peer at $width columns"
+    }
+    $peer.Version='v3.2.1'
+    $ui.SetDevices(@($local,$peer,$old))
+    Assert ((Frame 42 12) -match '中台 v3\.2\.1') 'version-only updates invalidate the selected row'
+    Press Escape
+    $peer.Online=$true
+    $ui.SetDevices(@($local,$peer,$old))
+    $ui.SetCatalog(@('peer.mph'),@(),@('peer recipe'))
+    Press Enter
+    $cmd=$ui.Next(0)
+    Assert ($cmd.Kind -eq 'Submit' -and $cmd.DeviceId -eq 'peer' -and $cmd.Remote -and !$ui.CanInstall()) 'reconnected submission stays on the original host and defers auto-install'
+    $ui.Notify('')
+    $null=$ui.SwitchDevice('local')
+    foreach($id in 'missing','old') {
+        $ui.BeginDeviceRestore()
+        Assert (!$ui.RestoreDevice($id) -and !$ui.CanInstall()) "missing or controller-only destination requires reselection ($id)"
+        Press Escape
+        Press Enter
+        Assert (!$ui.Next(0) -and (Frame) -match '请先确认计算目标') 'canceling target selection never arms local submission'
+        Press Enter
+        Assert ($ui.ActiveDeviceId -eq 'local' -and $ui.CanInstall()) 'explicit local selection releases the guard'
+    }
+    $ui.SetUpdates($false,$true,$true,'已跳过','3.3.0','离线包',$false,$false)
+    $ui.SetLink(11,'已连接','空闲',@(),@(),-1,$true,'ready')
+    Press F2
+    Assert ($ui.CanInstall() -and $ui.CanInstall() -and (Frame 42 12) -match '短暂重启后自动重连') 'idle paired links allow updates and show reconnect behavior'
+    $ui.SetLink(12,'传输','处理文件',@(),@(),35,$true,'busy')
+    Press Enter
+    Assert (!$ui.Next(0) -and !$ui.CanInstall() -and !$ui.ReserveInstall() -and (Frame 42 12) -match '传输中') 'transfer defers manual and automatic installs with a reason'
+    $ui.SetLink(13,'已连接','空闲',@(),@(),-1,$true,'ready')
+    $old.Pending=$true
+    $ui.SetDevices(@($local,$peer,$old))
+    Press Enter
+    Assert (!$ui.Next(0) -and !$ui.CanInstall() -and (Frame) -match '待确认请求') 'other device pending confirmation also defers install'
+    $old.Pending=$false
+    $ui.SetDevices(@($local,$peer,$old))
+    Press Enter
+    Assert ($ui.Next(0).Kind -eq 'Install' -and !$ui.CanInstall()) 'an idle live link no longer blocks manual installation'
+    $ui.Notify('')
+    Press Escape
+    Press D -Ctrl
+    Press R
+    Assert (!$ui.CanInstall()) 'auto-install respects in-progress rename'
+    Press Escape
+    Press Escape
+    Press D1 '1'
+    Assert (!$ui.CanInstall()) 'unfinished model index input defers restart'
+    Press Escape
+    Press Spacebar
+    Assert (!$ui.CanInstall()) 'background installation cannot discard a marked model'
+    Press Spacebar
+    Assert ($ui.CanInstall() -and $ui.ReserveInstall() -and !$ui.ReserveInstall()) 'install reservation is exclusive even when connected'
+    foreach($key in 'Q','F3','F4','F6','Enter','G','P','H') { Press $key }
+    Assert (!$ui.Next(0) -and !$ui.Watching -and !$ui.ManagedDeviceId) 'installation blocks navigation, pairing, routes, permissions, submission and quit'
+} finally { $ui.Dispose() }
+
 $folder = Join-Path ([IO.Path]::GetTempPath()) ('TEMP_comsol_cache_' + [guid]::NewGuid().ToString('N'))
 $file = Join-Path $folder 'cpu-groups.conf'
 try {

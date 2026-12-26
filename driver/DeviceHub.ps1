@@ -24,8 +24,9 @@ function Add-HubDevice($hub,[string]$id,[string]$file,[bool]$resume) {
     $entry
 }
 
-function New-DeviceHub([string]$modelsPath,[string]$folder) {
+function New-DeviceHub([string]$modelsPath,[string]$folder,$restore=$null) {
     $hub=@{ Devices=[ordered]@{}; Models=$modelsPath; Folder=$folder; Dirty=$true; ScreenKey=''; JobsChanged=$true }
+    $paused=@($restore.Paused)
     $legacy=Join-Path $folder 'device.pair'
     # Preserve local-only pre-3.0 grants, never borrow a paired peer's policy.
     $local=Join-Path $folder 'local.pair'
@@ -34,14 +35,53 @@ function New-DeviceHub([string]$modelsPath,[string]$folder) {
     }
     try {
         $null=Add-HubDevice $hub 'local' $local $false
-        if ([IO.File]::Exists($legacy)) { $null=Add-HubDevice $hub 'legacy' $legacy $true }
+        if ([IO.File]::Exists($legacy)) { $null=Add-HubDevice $hub 'legacy' $legacy ('legacy' -notin $paused) }
         foreach ($file in [IO.Directory]::GetFiles($folder,'device-*.pair') | Sort-Object) {
             if ([IO.Path]::GetFileName($file) -cmatch '^device-([0-9a-f]{32})\.pair$') {
-                $null=Add-HubDevice $hub $Matches[1] $file $true
+                $null=Add-HubDevice $hub $Matches[1] $file ($Matches[1] -notin $paused)
             }
         }
         $hub
     } catch { Close-DeviceHub $hub; throw }
+}
+
+# The launcher ticket is single use. Bind restoration to the saved pairing,
+# never to a display alias, row number or whichever peer reconnects first.
+function Get-HubRestartState($hub,$ui) {
+    $id=$ui.ActiveDeviceId
+    $active=if ($hub) { $hub.Devices[$id] }
+    $paused=@()
+    $downloads=@{}
+    foreach ($device in $hub.Devices.Values) {
+        $link=$device.Link
+        if ($device.Id -eq 'local' -or !$link.Paired) { continue }
+        if (!$link.Online -and !$link.Read(-1).Active) { $paused+=$device.Id }
+        if ($link.Personal -and $link.Workspace -cmatch '\A[0-9a-f]{32}\z' -and $device.State.Awaiting.Count) {
+            $downloads[$link.Workspace]=[string[]]$device.State.Awaiting.Keys
+        }
+    }
+    @{ Target=$id; Workspace=$active.Link.Workspace; Paused=$paused; Downloads=$downloads }
+}
+
+function Restore-HubSession($hub,$ui,$restore) {
+    $target='local'
+    if ($restore.Target -and $restore.Target -ne 'local') {
+        $target='missing'
+        if ($hub) {
+            $device=$hub.Devices[[string]$restore.Target]
+            if ($device.Link.Personal -and $device.Link.Workspace -cmatch '\A[0-9a-f]{32}\z' -and
+                $device.Link.Workspace -ceq $restore.Workspace) { $target=$device.Id }
+        }
+    }
+    try {
+        foreach ($device in $hub.Devices.Values) {
+            $key=$device.Link.Workspace
+            if (!$device.Link.Personal -or $key -cnotmatch '\A[0-9a-f]{32}\z') { continue }
+            foreach ($job in $restore.Downloads.$key) {
+                if ($job -is [string] -and $job -match '\A[0-9a-f]{64}\z') { $device.State.Awaiting[$job]=$true }
+            }
+        }
+    } finally { $null=$ui.RestoreDevice($target) }
 }
 
 function Close-DeviceHub($hub) {
@@ -85,6 +125,7 @@ function Get-HubDisplayName($device) {
 function Get-HubActivity($entry) {
     $state=$entry.State
     if ($entry.Link.Personal) {
+        if ($state.Frame.HubInstalling) { return '中台更新中' }
         if (!$state.Frame) { return '正在同步' }
         if ($state.Frame.Restricted) { return '访问受限' }
         $source=$state.Frame
@@ -127,6 +168,7 @@ function Sync-HubDisplay($hub,$ui) {
         $info=$entry.Info
         $name=Get-HubDisplayName $entry
         $online=$entry.Id -eq 'local' -or $link.Online
+        $version=if ($entry.Id -eq 'local') { [string]$script:CliVersion } else { [string]$link.PeerVersion }
         $pending=$current.Stage -in 'receive','review'
         $detail=switch ($current.Stage) {
             'busy' { if ($current.Percent -ge 0) {"传输 $($current.Percent)%"} else {'处理中'} }
@@ -139,10 +181,10 @@ function Sync-HubDisplay($hub,$ui) {
         }
         if (!$info -or $info.Name -cne $name -or $info.Online -ne $online -or $info.Controller -ne $link.Personal -or
             $info.Paired -ne $link.Paired -or $info.Pending -ne $pending -or $info.Detail -ne $detail -or
-            $info.Latency -ne [string]$link.Latency) {
+            $info.Version -cne $version -or $info.Latency -ne [string]$link.Latency) {
             $entry.Name=$entry.State.Name=$name
             $entry.Info=[ComsolCli.DeviceInfo]@{Id=$entry.Id; Name=$name; Online=$online; Controller=$link.Personal;
-                Paired=$link.Paired; Pending=$pending; Latency=[string]$link.Latency; Detail=$detail}
+                Paired=$link.Paired; Version=$version; Pending=$pending; Latency=[string]$link.Latency; Detail=$detail}
             $hub.Dirty=$true
         }
     }
@@ -235,7 +277,7 @@ function Step-DeviceHub($hub,$session,$ui,$catalog,$controllers,$agent) {
                 Step-WorkspaceClient $link $state $ui $catalog ($device.Id -eq $ui.ActiveDeviceId)
             } elseif ($link.Online) {
                 $oldCount=$state.Map.Count
-                Step-WorkspaceServer $link $state $session $ui $controllers $device.Name
+                Step-WorkspaceServer $link $state $session $ui $controllers $device.Name $hub.Updater
                 if ($state.Map.Count -ne $oldCount) { $hub.JobsChanged=$true }
             }
         } catch {
@@ -243,7 +285,7 @@ function Step-DeviceHub($hub,$session,$ui,$catalog,$controllers,$agent) {
             $ui.ReportTransfer($device.Name+' · 工作区刷新失败，请检查连接和目录')
         }
     }
-    try { Step-Agent $agent $hub.Devices $session $ui $controllers }
+    try { if (!$hub.Updater.Install) { Step-Agent $agent $hub.Devices $session $ui $controllers } }
     catch {
         if ($logging) { [ComsolCli.SoftwareLog]::Failure('agent.channel_failed',$_.Exception) }
         $ui.ReportTransfer('Agent 通道不可用，请检查是否已有本目录的窗口在运行')

@@ -31,6 +31,20 @@ namespace ComsolCli {
         readonly List<IPAddress> addresses=new List<IPAddress>();
         readonly string folder;
         volatile bool stopped, leaving;
+        bool updateReserved,serving;
+        // Admission, not the socket, is paused. Heartbeats and reconnection stay live.
+        public bool TryReserveUpdate(){
+            lock(gate){
+                if(stopped||updateReserved||serving||request!=null||incoming!=null||finished!=null||source!="")return false;
+                switch(stage){
+                    case "busy":case "closing":case "review":case "receive":
+                    case "invite":case "grant":case "forget":return false;
+                }
+                updateReserved=true;
+                return true;
+            }
+        }
+        public void CancelUpdate(){lock(gate)updateReserved=false;}
         int reconnects;
         string connectionId;
         readonly System.Diagnostics.Stopwatch latencyWindow=new System.Diagnostics.Stopwatch();
@@ -49,7 +63,7 @@ namespace ComsolCli {
         }
         void LogRequest(WorkspaceRequest q,double ms){
             LogLink("workspace.request",q.Accepted?"ok":"rejected",null,
-                "operation",q.Action==3?"download":q.Action==2?"upload_submit":q.Action==1?"submit":q.Action==4?"send_file":"receive_file",
+                "operation",q.Action==6?"update_hub":q.Action==3?"download":q.Action==2?"upload_submit":q.Action==1?"submit":q.Action==4?"send_file":"receive_file",
                 "agent",q.Agent,"job_id",q.Job,"duration_ms",Math.Round(ms,3));
         }
         bool personal;
@@ -133,7 +147,7 @@ namespace ComsolCli {
         // UI commands are local only. A response always belongs to one specific screen.
         public void Choose(int rev,int index) {
             lock(gate) {
-                if(stopped||rev!=revision||index<0||index>=choices.Length)return;
+                if(stopped||updateReserved||rev!=revision||index<0||index>=choices.Length)return;
                 try {
                     if(stage=="ready"){
                         if(personal && index==0)return;
@@ -253,6 +267,28 @@ namespace ComsolCli {
             byte[] a=r.ReadBytes(count);if(a.Length!=count)throw new EndOfStreamException();return a;
         }
         const int IdleTimeout=8000,TransferTimeout=240000;
+        bool OpenListener(IPEndPoint endpoint){
+            // An updating listener can still be releasing its exact port. Never
+            // change the saved endpoint or weaken the exclusive bind on retry.
+            for(int attempt=0;!stopped;attempt++){
+                lock(gate){
+                    if(stopped)return false;
+                    var candidate=new TcpListener(endpoint);
+                    candidate.ExclusiveAddressUse=true;
+                    try{
+                        candidate.Start(2);
+                        listener=candidate;
+                        return true;
+                    }catch(SocketException ex){
+                        candidate.Stop();
+                        if(endpoint.Port==0||attempt>=5||(ex.SocketErrorCode!=SocketError.AddressAlreadyInUse&&
+                           ex.SocketErrorCode!=SocketError.AccessDenied))throw;
+                    }
+                }
+                Thread.Sleep(100<<Math.Min(3,attempt));
+            }
+            return false;
+        }
         void WaitBeforeRetry(int attempt){
             int delay=Math.Min(150,10<<Math.Min(4,attempt));
             for(int i=0;i<delay&&!stopped;i++)Thread.Sleep(100);
@@ -376,6 +412,7 @@ namespace ComsolCli {
         }
         bool ConfirmFiles(Batch b,bool incoming){
             lock(gate){
+                if(updateReserved)return false;
                 answer=destination="";items=b.Names.ToArray();
                 Display(incoming?"receive":"review",Role+(incoming?"  /  收到文件":"  /  确认发送"),
                     items.Length+" 个文件  ·  "+b.Size+" B"+(b.Skipped>0?"  ·  跳过 "+b.Skipped+" 项":""),
@@ -475,11 +512,15 @@ namespace ComsolCli {
             LogLink("link.connected","ok",null,"reconnects",reconnects);
             try{online=true;Loop(stream);}
             catch(SessionEnded){if(paired)Saved("连接已断开");else Display("closed","已断开","本次会话已结束。","返回");}
-            catch(IOException ex){
+            catch(Exception ex){
+                if(!(ex is IOException||ex is SocketException))throw;
                 if(stopped)return false;
                 online=false;Latency="";
+                if(leaving){Saved("连接已断开");return false;}
                 LogLink("link.interrupted","failed",ex,"reconnects",reconnects);
-                if(leaving||++reconnects>12)throw;
+                // Count authenticated sessions for diagnostics only. Restarts of
+                // the other process must never exhaust a lifetime retry budget.
+                reconnects++;
                 Display("waiting",Role+" · 已掉线","自动重连中。未确认的作业请先查进度。","停止连接","网络线路");
                 return true;
             }

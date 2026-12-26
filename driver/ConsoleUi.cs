@@ -17,7 +17,7 @@ namespace ComsolCli
     // The connection manager owns the link. The UI receives a value snapshot only.
     public sealed class DeviceInfo
     {
-        public string Id, Name, Latency, Detail;
+        public string Id, Name, Latency, Detail, Version;
         public bool Paired, Controller, Online, Pending;
         internal bool Local { get { return Id == "local"; } }
         internal bool Selectable { get { return Local || (Paired && Online && Controller); } }
@@ -29,7 +29,7 @@ namespace ComsolCli
             return d;
         }
         internal bool Same(DeviceInfo d) {
-            return Id == d.Id && Name == d.Name && Latency == d.Latency && Detail == d.Detail &&
+            return Id == d.Id && Name == d.Name && Latency == d.Latency && Detail == d.Detail && Version == d.Version &&
                 Paired == d.Paired && Controller == d.Controller && Online == d.Online && Pending == d.Pending;
         }
     }
@@ -322,7 +322,10 @@ namespace ComsolCli
         enum View { Workspace, Progress, Archive }
         bool monitor { get { return workspace.view == View.Progress; } }
         bool inArchive { get { return workspace.view == View.Archive; } }
-        bool busy, dirty = true, blocks = true;
+        bool pendingCommand, restoringDevice, needsDeviceChoice;
+        // The window close handler must also wait while the startup target is unresolved.
+        bool busy { get { return pendingCommand || restoringDevice; } set { pendingCommand=value; } }
+        bool dirty = true, blocks = true;
         string windowHint = "";
         string notice = "", confirmation = "", prompt = "";
         UiCommand pendingConfirmation;
@@ -330,9 +333,9 @@ namespace ComsolCli
         const int Route = 3, AutoArchive = 4, Check = 5, Install = 6, SendFileSetting = 7, ReceiveFileSetting = 8;
         readonly bool[] switches = new bool[Check];
         static readonly string[] options = { "自动更新", "自动检测在线更新", "自动检测离线更新", "下载线路",
-            "自动归档已求解完成的模型", "立即检查", "安装并重启" };
+            "自动归档已求解完成的模型", "立即检查", "安装 · 短暂重启后自动重连" };
         bool settings, checking, installing, fileTransfer;
-        bool linkPage, linkActive;
+        bool linkPage;
         int linkChoice, linkRevision, linkOffset, linkY, linkTop, linkVisible, linkPct=-1;
         string linkTitle="联机", linkNote="正在准备…";
         string[] linkActions=new string[0], linkItems=new string[0];
@@ -418,23 +421,47 @@ namespace ComsolCli
                 new DeviceInfo{Id="remote",Name=controller?"远程计算":"控制端",Paired=saved,Online=online,Controller=controller,Latency=ping}});
         }
         public void SwitchDevice(bool next) { SwitchDevice(next?"remote":"local"); }
+        public void BeginDeviceRestore() {
+            lock(sync) { restoringDevice=dirty=true; }
+        }
+        public bool RestoreDevice(string id) {
+            lock(sync) {
+                restoringDevice=false;
+                DeviceInfo target=FindDevice(id);
+                if(target==null || !(target.Local || (target.Paired && target.Controller))) {
+                    needsDeviceChoice=true;
+                    Notify("原计算目标不可用，请重新选择设备");
+                    OpenDevices(activeId);
+                    return false;
+                }
+                // Keep the remote destination while reconnecting. No local rows or
+                // selections are copied. Send still requires an online, paired target.
+                ActivateDevice(target);
+                if(!target.Selectable) notice=target.Name+" 已离线，等待自动重连";
+                return true;
+            }
+        }
         public bool SwitchDevice(string id) {
             lock(sync) {
                 DeviceInfo target=FindDevice(id);
                 if(target==null || !target.Selectable) { Notify("设备不可用，已保留当前工作区"); return false; }
-                if(activeId!=id) {
-                    DeviceView next;
-                    if(!workspaces.TryGetValue(id,out next)) workspaces.Add(id,next=new DeviceView());
-                    workspace=next;
-                    activeId=id;
-                    SetFileTransfer(false);
-                }
-                CloseLink();
-                settings=deviceMenu=renaming=false;
-                pendingConfirmation=null;
-                Notify("");
+                ActivateDevice(target);
                 return true;
             }
+        }
+        void ActivateDevice(DeviceInfo target) {
+            if(activeId!=target.Id) {
+                DeviceView next;
+                if(!workspaces.TryGetValue(target.Id,out next)) workspaces.Add(target.Id,next=new DeviceView());
+                workspace=next;
+                activeId=target.Id;
+                SetFileTransfer(false);
+            }
+            needsDeviceChoice=false;
+            CloseLink();
+            settings=deviceMenu=renaming=false;
+            pendingConfirmation=null;
+            Notify("");
         }
         public void SetRemoteCpu(CpuGroup[] groups) {
             lock(sync) {
@@ -456,7 +483,7 @@ namespace ComsolCli
             CloseLink();
             if(target.Id!=activeId)
                 Send(new UiCommand{Kind="Switch",DeviceId=target.Id,Mode=target.Local?0:1});
-            else settings=false;
+            else { settings=false; needsDeviceChoice=false; }
         }
         void DeviceKey(ConsoleKey key,bool shift) {
             if(busy || installing) return;
@@ -561,11 +588,14 @@ namespace ComsolCli
                     k==ConsoleKey.R?"改名 R":k==ConsoleKey.M?"管理 M":k==ConsoleKey.F4?"线路 F4":k==ConsoleKey.F6?"权限 F6":"添加 F3");
             }
         }
+        string DeviceVersion(DeviceInfo d) {
+            return !String.IsNullOrWhiteSpace(d.Version)?d.Version:d.Local?version:"版本未知";
+        }
         string DeviceDetail {
             get {
                 var d=Focused;
                 string status=d.Pending?"待确认":!d.Paired&&!d.Local?"继续配对":d.Local?"本机工作区":!d.Online?"已离线":d.Controller?"计算端":"仅管理连接";
-                return d.Name+"   ·   "+status+(String.IsNullOrEmpty(d.Detail)?"":"   ·   "+d.Detail);
+                return "中台 "+DeviceVersion(d)+"  ·  "+status+(String.IsNullOrEmpty(d.Detail)?"":"  ·  "+d.Detail)+"  ·  "+d.Name;
             }
         }
         void DevicePanel(List<string> lines,int h) {
@@ -590,7 +620,7 @@ namespace ComsolCli
                 for(int i=deviceTop;i<deviceTop+deviceCount;i++) {
                     var d=devices[i];
                     string prefix=(deviceIndex==i?pointer:" ")+" "+(d.Id==activeId?tick:" ")+" ";
-                    string state=Fit(d.Role,8)+Fit(d.Status,7);
+                    string state=Fit(DeviceVersion(d),deviceWidth>=56?13:10)+Fit(d.Role,8)+Fit(d.Status,7);
                     if(deviceWidth>=56) state+=Fit(d.Online?d.Latency:"",10);
                     lines.Add(left+(deviceIndex==i?Cursor:d.Id==activeId?Pick:Panel)+prefix+Name(d.Name,deviceWidth-4-Width(state))+state);
                     if(deviceStep==2) lines.Add(left+Subtle+Fit("    "+d.Detail,deviceWidth));
@@ -609,7 +639,6 @@ namespace ComsolCli
         string linkStage="";
         public void SetLink(int revision,string title,string detail,string[] actions,string[] files,int percent,bool active=false,string stage="",int focus=-1) {
             lock(sync) {
-                linkActive=active;
                 if(linkStage!=stage||(stage!="policy"&&stage!="waiting"))linkChoice=linkOffset=linkTop=0;
                 if(focus>=0)linkChoice=focus;
                 if(stage=="review")linkChoice=1;
@@ -669,7 +698,7 @@ namespace ComsolCli
         string ManagedTitle {
             get {
                 var d=Managed;
-                return d==null||!d.Local&&!d.Paired?"添加设备":d.Name+"   ·   "+(d.Local?"本机权限":d.Role+"   "+d.Status);
+                return d==null||!d.Local&&!d.Paired?"添加设备":d.Name+"   ·   "+(d.Local?"本机权限":d.Role+"   "+d.Status)+"   ·   "+DeviceVersion(d);
             }
         }
         bool routeGrid;
@@ -765,9 +794,39 @@ namespace ComsolCli
                 dirty = true;
             }
         }
+        // Connected, idle devices may stay online until the updater restarts.
+        // PowerShell additionally reserves every link before starting installation.
+        string InstallBlockReason() {
+            if(installing) return "正在安装更新";
+            if(restoringDevice || needsDeviceChoice) return "请先确认计算目标";
+            if(checking) return "正在检查更新，请稍后重试";
+            if(pendingConfirmation!=null || renaming || workspace.invalidNumber ||
+                workspace.models.Numbers.Length>0 || workspace.exports.Numbers.Length>0 ||
+                workspace.recipes.Numbers.Length>0 || workspace.archived.Numbers.Length>0)
+                return "请先完成或取消当前操作";
+            if(linkPct>=0 || linkStage=="busy") return "传输中，完成后可安装";
+            if(pendingCount>0 || linkItems.Length>0 || linkStage=="review" || linkStage=="receive" || linkStage=="grant")
+                return "设备有待确认请求，请先处理";
+            if(busy || commands.Count>0) return "正在处理请求，请稍后重试";
+            return "";
+        }
+        // A background update must not discard a draft on a different device.
+        // An explicit F2 install still uses the ordinary transaction guards.
+        bool BackgroundInstallReady() {
+            if(InstallBlockReason().Length!=0) return false;
+            foreach(var view in workspaces.Values) {
+                if(view.models.HasMarks || view.exports.HasMarks || view.invalidNumber ||
+                   view.models.Numbers.Length>0 || view.exports.Numbers.Length>0 ||
+                   view.recipes.Numbers.Length>0 || view.archived.Numbers.Length>0) return false;
+            }
+            return true;
+        }
+        public bool CanInstall() {
+            lock(sync) return BackgroundInstallReady();
+        }
         public bool ReserveInstall() {
             lock (sync) {
-                if (busy || installing || pendingConfirmation != null || linkActive) return false;
+                if (!BackgroundInstallReady()) return false;
                 installing = dirty = true;
                 return true;
             }
@@ -824,13 +883,16 @@ namespace ComsolCli
             dirty = true;
         }
         void SettingAction() {
+            if(setting==Install) {
+                string reason=InstallBlockReason();
+                if(reason.Length!=0) { notice=reason; dirty=true; return; }
+            }
             if (busy || installing) return;
             if (setting >= options.Length) {
                 if (!fileTransfer) return;
                 Send(new UiCommand { Kind = setting == SendFileSetting ? "SendFile" : "ReceiveFile" });
                 return;
             }
-            if (setting==Install && linkActive) {notice="请先断开联机再安装更新";dirty=true;return;}
             if (setting < switches.Length) Send(new UiCommand { Kind = "Toggle", Mode = setting });
             else if (!checking && setting == Install && updateVersion.Length != 0) Send(new UiCommand { Kind = "Install" });
             else if (!checking) Send(new UiCommand { Kind = "Check" });
@@ -1011,6 +1073,11 @@ namespace ComsolCli
             commands.Add(cmd);
         }
         void Submit(bool stayOnCreate) {
+            if(needsDeviceChoice) {
+                OpenDevices(activeId);
+                notice="请先确认计算目标，再提交作业";
+                return;
+            }
             ExpireSample();
             Models.CommitNumbers();
             workspace.recipes.CommitNumbers();
@@ -1030,6 +1097,7 @@ namespace ComsolCli
         public void Key(ConsoleKey key, char ch, bool shift, bool ctrl) {
             lock (sync) {
                 dirty = true;
+                if(installing || restoringDevice) return;
                 if(renaming) { notice=""; RenameKey(key,ch,ctrl); return; }
                 if (pendingConfirmation != null) {
                     if (key == ConsoleKey.Y) Send(pendingConfirmation);
@@ -1664,13 +1732,14 @@ namespace ComsolCli
                 else if (inArchive) ArchivePage(lines, h);
                 else EditPage(lines, h);
                 while (lines.Count < h - 2) lines.Add("");
-                bool padBottom = h >= 17 && pendingConfirmation == null && notice.Length == 0 && (linkPct<0||linkPage);
+                string message=restoringDevice?"正在恢复计算目标…":notice;
+                bool padBottom = h >= 17 && pendingConfirmation == null && message.Length == 0 && (linkPct<0||linkPage);
                 if (pendingConfirmation != null) lines.Add((pendingConfirmation.Kind == "Kill" ? Red : Gold) + Fit(prompt, inner));
-                else if(linkPct>=0&&!linkPage&&!deviceMenu && notice.Length==0){
+                else if(linkPct>=0&&!linkPage&&!deviceMenu && message.Length==0){
                     int barSize=Math.Max(6,inner/4),fill=barSize*linkPct/100;
                     lines.Add(Accent+new String('━',fill)+Muted+new String('─',barSize-fill)+Base+Fit("  "+linkPct+"%   "+linkNote,inner-barSize));
                 }
-                else if (notice.Length != 0) lines.Add(Gold + Fit(" " + notice, inner));
+                else if (message.Length != 0) lines.Add(Gold + Fit(" " + message, inner));
                 else if (!padBottom) lines.Add("");
                 badgeY = lines.Count;
                 if (renaming) lines.Add(Hints("Enter","保存","Ctrl+A","全选","Ctrl+V","粘贴"));

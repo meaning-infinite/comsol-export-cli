@@ -37,7 +37,8 @@ namespace ComsolCli {
         int agentMask, peerMask=7;
         bool shareWindow=true;
         public bool ShareWindow {get{return shareWindow&&modelScope==""&&resultScope==""&&Allows(0,false);}}
-        public const int Inspect=1, Submit=2, Download=4, ReadResult=8;
+        public const int Inspect=1, Submit=2, Download=4, ReadResult=8, UpdateHub=16;
+        bool CanGrantUpdate { get { return paired && workspace.Length!=0; } }
         public string OutputRoot {get{return outputRoot??Path.Combine(Path.GetDirectoryName(folder),"output");}}
         public string PairRoot {get{return Path.Combine(Path.GetDirectoryName(profile),"workspaces",workspace);}}
         public string ExportRoot {get{return permittedOutput.Length==0?OutputRoot:Child(OutputRoot,permittedOutput);}}
@@ -47,6 +48,7 @@ namespace ComsolCli {
         public int RemoteMask {get{return peerMask;}}
         public bool Allows(int operation,bool agent) {
             lock(gate){
+                if(operation==6)return agent&&CanGrantUpdate&&(agentMask&UpdateHub)!=0;
                 if(operation<0||operation>5||operation==2&&modelScope!="")return false;
                 if(operation>=4&&agent)return false;
                 int access=operation==0?Inspect:operation==3||operation==5?Download:Submit;
@@ -71,7 +73,7 @@ namespace ComsolCli {
                     byte[] data=ProtectedData.Unprotect(File.ReadAllBytes(PolicyFile),Purpose,DataProtectionScope.CurrentUser);
                     using(var r=new BinaryReader(new MemoryStream(data))){
                         if(r.ReadString()!=Identity)return;
-                        agentMask=r.ReadInt32()&15;peerMask=r.ReadInt32()&7;permittedOutput=r.ReadString();
+                        agentMask=r.ReadInt32()&(CanGrantUpdate?31:15);peerMask=r.ReadInt32()&7;permittedOutput=r.ReadString();
                         if(r.BaseStream.Position<r.BaseStream.Length){modelScope=r.ReadString();resultScope=r.ReadString();}
                         if(r.BaseStream.Position<r.BaseStream.Length)shareWindow=r.ReadBoolean();
                     }
@@ -151,6 +153,7 @@ namespace ComsolCli {
             entries.Add("Agent    取回结果    "+Flag((agentMask&Download)!=0));
             if(worker)entries.Add("同步本窗口作业进度    "+Flag(ShareWindow));
             if(!worker)entries.Add("Agent    读取结果表格    "+Flag((agentMask&ReadResult)!=0));
+            if(CanGrantUpdate)entries.Add("Agent    "+(worker?"允许对方更新本机中台":"更新此计算端中台")+"    "+Flag((agentMask&UpdateHub)!=0));
             if(!worker&&!String.IsNullOrEmpty(McpEntry))entries.Add("复制 MCP 启动命令");
             entries.Add("返回");
             Display("policy",worker?"计算端权限":"Agent 权限",worker?"目录限制对控制端和 Agent 同时生效。":"仅开放已开启的操作。远程操作还需计算端授权。",entries.ToArray());
@@ -164,7 +167,10 @@ namespace ComsolCli {
                 }
                 shareWindow=!shareWindow;SavePermissions();Permissions();return;
             }
-            if(offset==0&&index==4){
+            if(CanGrantUpdate&&index==offset+4){
+                agentMask^=UpdateHub;SavePermissions();Permissions();return;
+            }
+            if(offset==0&&index==(CanGrantUpdate?5:4)){
                 Clipboard.SetText("powershell.exe -NoProfile -NonInteractive -File \""+McpEntry+"\"");
                 note="已复制。请在 Agent 的 MCP 设置中添加本地 stdio 服务。";revision++;return;
             }
@@ -287,7 +293,7 @@ namespace ComsolCli {
         }
         public void Navigate(int rev,int index,int mode){
             lock(gate){
-                if(stopped||rev!=revision&&mode<3)return;
+                if(stopped||updateReserved||rev!=revision&&mode<3)return;
                 try{
                     if(mode>=3){
                         if(stage=="busy"||stage=="closing"||stage=="review"||stage=="receive"){

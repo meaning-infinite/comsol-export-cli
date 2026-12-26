@@ -296,6 +296,7 @@ function Start-Terminal {
     if ($script:DesktopTicket) { Import-CliRuntime -Desktop }
     Initialize-CpuGroups
     $ui = [ComsolCli.Terminal]::new($script:CliVersion, [ComsolCli.CpuGroups]::Topology())
+    if ($restart) { $ui.BeginDeviceRestore() }
     $controllers = [Collections.ArrayList]::new()
     $session = New-TerminalSession
     $updates = $null
@@ -319,17 +320,26 @@ function Start-Terminal {
         $catalog = Get-TerminalCatalog $Models
         Set-TerminalCatalog $ui $catalog
         $updates = New-TerminalUpdater
+        $updates.Folder=$session.Folder
+        $updates.Agent=$agent
         Show-TerminalUpdate $updates $ui
         try {
             Restore-TerminalSession $session $restart 3>$null
             if ($session.Dirs.Count) { $ui.Submitted($session.Focus) }
         } catch { $ui.Notify($_.Exception.Message) }
         try {
-            $hub=New-DeviceHub $Models $session.Folder
+            $hub=New-DeviceHub $Models $session.Folder $session.Hub
+            $hub.Updater=$updates
+            $updates.Devices=$hub.Devices
             Sync-HubDisplay $hub $ui
         } catch {
             if ($logging) { [ComsolCli.SoftwareLog]::Failure('devices.load_failed',$_.Exception) }
             $ui.Notify('设备列表未加载，请检查配对目录和 Windows PowerShell 环境')
+        } finally {
+            if ($restart) {
+                $localCatalog=$catalog
+                Restore-HubSession $hub $ui $session.Hub
+            }
         }
         if ($script:DesktopTicket) { Confirm-TerminalDesktop $script:DesktopTicket }
         $last = $null
@@ -343,6 +353,9 @@ function Start-Terminal {
                 if ($request.Kind -eq 'Quit') { break }
                 if ($request.Kind -eq 'Error') { throw $request.JobDir }
                 try {
+                    if ($updates.Request -and $request.Kind -in 'Check','Install','Toggle') {
+                        throw '正在处理已授权的远程更新，请稍后再试。'
+                    }
                     if ($request.Kind -in 'Add','Manage','Rename','Switch','Link') {
                         if (!$hub) { throw '设备管理不可用，请检查 Windows PowerShell 和 .NET Framework 4.8' }
                         $wasRemote=$ui.Remote
@@ -455,8 +468,9 @@ function Start-Terminal {
         $saveName = if (-not $updates.Restart) { 'last' }
                     elseif ($managed) { $ticket }
                     else { [guid]::NewGuid().ToString('N') }
+        $hubState=if ($updates.Restart) { Get-HubRestartState $hub $ui }
         if ($ui.Remote) { $null=$ui.SwitchDevice('local') }
-        Save-TerminalSession $session $ui $saveName
+        Save-TerminalSession $session $ui $saveName $hubState
     } catch {
         if ($logging) { [ComsolCli.SoftwareLog]::Failure('tui.failed',$_.Exception) }
         throw
@@ -471,6 +485,7 @@ function Start-Terminal {
             $updates.Worker.Stop()
             $updates.Worker.Dispose()
         }
+        if ($updates) { Release-TerminalInstall $updates }
     }
     if ($updates.Restart) {
         # The original batch has already exited for desktop windows.

@@ -13,6 +13,7 @@ function Initialize-WorkspaceTypes {
 function New-WorkspaceLink([string]$folder,[string]$file,[bool]$resume) {
     Initialize-WorkspaceTypes
     $connection=[ComsolCli.TerminalLink]::new($folder,$file,$resume)
+    $connection.LocalVersion=[string]$script:CliVersion
     $connection.McpEntry=Join-Path $PSScriptRoot 'AgentMcp.ps1'
     if ($JobsDir) { $connection.ConfigurePaths($JobsDir) }
     $connection
@@ -89,6 +90,10 @@ function Publish-Workspace($link,$state,$ui) {
     if (!$cpu) { $cpu=[ComsolCli.CpuGroups]::Topology() }
     $groups=@(foreach ($g in $cpu) { @{Id=[int]$g.Id; Count=$g.Count; Idle=$g.Idle} })
     $view=@{Protocol=28; FileTransfer=2; CpuAgeMs=$ageMs; AllowUpload=$link.Allows(2,$false); AgentMask=$link.AgentMask; RemoteMask=$link.RemoteMask; Groups=$groups; Models=$models; Recipes=$recipes; Jobs=$rows; Tick=[datetime]::UtcNow.Ticks}
+    $view.HubVersion=$link.LocalVersion
+    $view.HubUpdate=1
+    $view.HubInstalling=[bool]$state.HubInstalling
+    if ($link.Allows(6,$true)) { $view.UpdateStatus=$link.UpdateStatus }
     $link.Publish((ConvertTo-Json -InputObject $view -Compress -Depth 5))
 }
 
@@ -192,7 +197,7 @@ function Invoke-WorkspaceRequest($q,$state,$ui,$controllers,$localModel=$null) {
     } finally { $view.Dispose() }
 }
 
-function Step-WorkspaceServer($link,$state,$session,$ui,$controllers,$name='') {
+function Step-WorkspaceServer($link,$state,$session,$ui,$controllers,$name='',$updater=$null) {
     if ($link.Workspace -notmatch '^[a-f0-9]{32}$') {return}
     $state.Name=if ($name) {$name} else {$link.Workspace.Substring(0,8)}
     if ($state.Key -ne $link.Workspace) {
@@ -216,15 +221,28 @@ function Step-WorkspaceServer($link,$state,$session,$ui,$controllers,$name='') {
                 $path=if ($job.resultDir) {$job.resultDir}else{$job.jobDir}
                 if (!$job -or !$link.VisibleJob($job.model,$path)) {throw 'scope'}
             }
-            Invoke-WorkspaceRequest $q $state $ui $controllers
+            if ($q.Action -eq 6) {
+                if (!$q.Agent) { throw 'denied' }
+                $q.Result=Request-TerminalUpdate $updater $link
+            } else {
+                Invoke-WorkspaceRequest $q $state $ui $controllers
+            }
             $q.Accepted=$true
         } catch {
             $q.Accepted=$false
+            if ($q.Action -eq 6) { $q.Result='未受理更新，请检查双方更新权限，或稍后再试。' }
             if ($q.Action -in 4,5 -and [string]::IsNullOrEmpty($q.Result)) {
                 $q.Result=if ($q.Action -eq 4) {'计算端保存文件失败：'+$_.Exception.Message} else {'计算端未发送文件：'+$_.Exception.Message}
             }
         }
         finally { $q.Completed=$true }
+        $state.Next=[datetime]::MinValue
+    }
+    # Only fixed public messages go over the link. Installer errors may contain local paths.
+    $status=if ($updater -and $link.Allows(6,$true)) { [string]$updater.PublicStatus } else { '' }
+    if ($status -cne $link.UpdateStatus -or $state.HubInstalling -ne [bool]$updater.Install) {
+        $state.HubInstalling=[bool]$updater.Install
+        $link.UpdateStatus=$status
         $state.Next=[datetime]::MinValue
     }
     if ($state.SettingsRevision -ne $link.AccessRevision -or [datetime]::UtcNow -ge $state.Next) {
@@ -306,6 +324,7 @@ function Show-Workspace($state,$catalog,$ui) {
 function Invoke-WorkspaceClient($link,$state,$cmd,$ui,$catalog) {
     if(!$ui.Remote -or !$link -or !$link.Online -or !$link.Personal -or !$state.Frame) {throw '远程连接已断开'}
     if ($state.Frame.Restricted) {throw '计算端已关闭远程访问'}
+    if ($state.Frame.HubInstalling -and $cmd.Kind -in 'Submit','SendFile','ReceiveFile','Download') {throw '计算端正在更新，重连后可继续操作。'}
     switch($cmd.Kind){
         'History' { $ui.SetHistory([ComsolCli.UiJob[]]@($state.Rows|Where-Object {$_.Status -in 'done','failed','killed'}));return }
         'ListArchive' { $ui.SetArchive(@());$ui.Notify('远程模型保留在工作区');return }
@@ -369,7 +388,15 @@ function Step-WorkspaceClient($link,$state,$ui,$catalog,[bool]$active=$true) {
                 $ui.SetJobs([ComsolCli.UiJob[]]$state.Rows)
             } else { $state.Submission=$done }
         }else{
-            if($done.Accepted -and $done.Action -eq 3){$state.Results[$done.Job]=$done.LocalFolder}
+            if ($done.Action -eq 3) {
+                if ($done.Accepted) {
+                    $state.Results[$done.Job]=$done.LocalFolder
+                    $state.Awaiting.Remove($done.Job)
+                } elseif ($state.Receiving -and $link.Online -and !$state.Frame.HubInstalling) {
+                    # Do not retry a permanent refusal on every progress snapshot.
+                    $state.Awaiting.Remove($done.Job)
+                }
+            }
             if (!$visible) { $state.Message=$done.Result }
             elseif ($state.Receiving) { $ui.ReportTransfer($done.Result) }
             else { $ui.Notify($done.Result) }
@@ -388,14 +415,14 @@ function Step-WorkspaceClient($link,$state,$ui,$catalog,[bool]$active=$true) {
             $state.Message=$null; $state.Submission=$null
         }
         if ($visible) { Show-Workspace $state $catalog $ui }
-        if ($data.Restricted -or !$state.Awaiting.Count) {return}
+        if ($data.Restricted -or $data.HubInstalling -or !$state.Awaiting.Count) {return}
         foreach($job in $data.Jobs){
             if($job.MonitorOnly -or !$state.Awaiting.ContainsKey($job.Dir)){continue}
             if($job.Status -in 'failed','killed'){$state.Awaiting.Remove($job.Dir);continue}
             if($job.Status -ne 'done'){continue}
             $q=[ComsolCli.WorkspaceRequest]::new()
             $q.Action=3;$q.Job=$job.Dir;$q.LocalFolder=Get-WorkspaceDownloadRoot $link $false
-            if($link.Queue($q)){$state.Receiving=$true;$state.Awaiting.Remove($job.Dir)}
+            if($link.Queue($q)){$state.Receiving=$true}
             break
         }
     }

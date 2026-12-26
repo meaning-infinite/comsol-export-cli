@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/API.md#7-变更记录"><img alt="版本 v3.1.0" src="https://img.shields.io/badge/version-v3.1.0-70DCC5?style=flat-square"></a>
+  <a href="docs/API.md#7-变更记录"><img alt="版本 v3.2.0" src="https://img.shields.io/badge/version-v3.2.0-70DCC5?style=flat-square"></a>
   <img alt="Windows PowerShell 5.1" src="https://img.shields.io/badge/Windows-PowerShell%205.1-87B7FA?style=flat-square">
   <img alt="COMSOL 6.1–6.4" src="https://img.shields.io/badge/COMSOL-6.1%E2%80%936.4-F2BE70?style=flat-square">
 </p>
@@ -20,7 +20,7 @@
 
 ![设备列表。光子实验室 01 是计算目标，光标停在 02。](assets/terminal-devices.png)
 
-<p align="center"><sub>绿色勾选标记当前提交目标，蓝色箭头标记光标位置。图中设备、延迟和进度均为模拟示例。</sub></p>
+<p align="center"><sub>绿色勾选标记当前提交目标，蓝色箭头标记光标位置。图中设备、版本、延迟和进度均为模拟示例。</sub></p>
 
 ## 第一次运行
 
@@ -37,9 +37,11 @@
 
 1. **添加设备**　在提交作业的电脑按 `F3`，选「本机作为控制端」，选择网卡，复制邀请。在运行 COMSOL 的电脑按 `F3`，选「本机作为计算端」并授权。每新增一条连接，两端重复一次。旧配对会自动加载。
 2. **选择目标**　按 `Ctrl+D` 或点击右上角设备名。选本机或在线计算端，按 `Enter` 切换。回到工作区核对右上角名称，再按 `Enter` 提交。其他连接继续同步进度并自动取回结果。
-3. **管理设备**　在列表中用方向键选中一行。按 `R` 改名，`M` 管理，`F4` 选线路，`F6` 管权限。控制端也有自己的条目，可单独授权和断开。
+3. **管理设备**　列表显示各端当前运行的中台版本。用方向键选中一行。按 `R` 改名，`M` 管理，`F4` 选线路，`F6` 管权限。控制端也有自己的条目，可单独授权和断开。
 
-本机 Agent 可通过 MCP 一次比较已授权计算端的 CPU 占用、空闲逻辑核和排队情况，再按设备 ID 选择目标。
+本机 Agent 可通过 MCP 比较已授权计算端的 CPU 占用、空闲逻辑核和排队情况。双方升级到 v3.2.0 或更高版本后，可在两端分别按 `F6` 授予对应设备更新权限，让 Agent 按设备 ID 更新计算端中台。
+
+按 `F2` 可在联机时安装本机更新。后台作业继续运行，窗口短暂重启后自动重连并恢复原计算目标。
 
 进度页按 `D` 下载、`O` 打开结果。选定在线计算端后，按 `F2` 手动收发文件。[远程目录和权限](docs/API.md#连接和进度) · [Agent 接入](docs/API.md#agent)
 

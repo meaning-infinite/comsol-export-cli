@@ -106,11 +106,36 @@ function Get-AgentRemoteMask($link,$frame) {
     $link.AgentMask -band $frame.AgentMask -band $frame.RemoteMask
 }
 
+function Get-AgentUpdateMessage($value) {
+    if ($value -is [string] -and $value.Length -le 160 -and $value -notmatch '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]') { $value }
+}
+
+# Updating the hub is independent of model inspection, submission and download.
+# Restricted peers can advertise this capability without exposing their workspace.
+function Get-AgentHubStatus($link,$frame) {
+    $info=@{version=$null; update_supported=$false; can_update=$false; update_status=$null}
+    if (!$link.Online -or !$link.Paired -or !$link.Personal) {return $info}
+    $version=$link.PeerVersion
+    # TerminalLink validates the version when parsing the peer's capability announcement.
+    if (!$version) {return $info}
+    $info.version=$version
+    if (($frame.HubUpdate -isnot [int] -and $frame.HubUpdate -isnot [long]) -or $frame.HubUpdate -ne 1 -or
+        ($frame.HubVersion -and $frame.HubVersion -cne $version)) {return $info}
+    $info.update_supported=$true
+    if ($link.Allows(6,$true) -and ($frame.AgentMask -is [int] -or $frame.AgentMask -is [long]) -and
+        ($frame.AgentMask -band 16)) {
+        $info.can_update=!$frame.HubInstalling
+        $info.update_status=Get-AgentUpdateMessage $frame.UpdateStatus
+    }
+    $info
+}
+
 function Get-AgentDeviceSummary($device) {
     $link=$device.Link
     $state=$device.State
     $frame=$state.Frame
-    $info=@{device=$link.Workspace; name=$device.Name; online=$link.Online; status='offline'}
+    $info=Get-AgentHubStatus $link $frame
+    $info.device=$link.Workspace; $info.name=$device.Name; $info.online=$link.Online; $info.status='offline'
     if (!$info.online) {return $info}
     $info.status='syncing'
     if (!$frame -or !$state.ReceivedAt) {return $info}
@@ -136,7 +161,7 @@ function Get-AgentDeviceSummary($device) {
 function Invoke-AgentCommand($call,$agent,$devices,$session,$ui,$controllers) {
     $tool=$call.tool
     $p=$call.params
-    $rules=@{get_workspace=1;get_jobs=1;submit_job=2;download_results=4;read_result=8}
+    $rules=@{get_workspace=1;get_jobs=1;submit_job=2;download_results=4;read_result=8;update_hub=16}
     if ($tool -isnot [string] -or $p -isnot [pscustomobject]) {throw 'request'}
     # Never resolve a target from the foreground panel, position, name or online status.
     $peers=@(foreach ($d in $devices.Values) {
@@ -150,6 +175,7 @@ function Invoke-AgentCommand($call,$agent,$devices,$session,$ui,$controllers) {
     }
     if ($tool -cnotin $rules.Keys -or $p.target -isnot [string] -or $p.target -cnotin 'local','remote') {throw 'request'}
     $remote=$p.target -eq 'remote'
+    if ($tool -eq 'update_hub' -and (!$remote -or !$p.PSObject.Properties['device'])) {throw 'device'}
     $fields=@('target')
     $scope='local'
     if ($remote) {
@@ -184,7 +210,13 @@ function Invoke-AgentCommand($call,$agent,$devices,$session,$ui,$controllers) {
     $frame=$null
     if ($remote) {
         $frame=$state.Frame
-        if (!((Get-AgentRemoteMask $link $frame) -band $perm)) {throw 'remote disabled'}
+        if ($tool -eq 'get_jobs' -and (!$link.Online -or !$state.ReceivedAt) -and $link.Read(-1).Active) {
+            return @{error='设备正在重新连接，尚未收到进度。';reconnecting=$true}
+        }
+        if ($tool -eq 'update_hub') {
+            $update=Get-AgentHubStatus $link $frame
+            if (!$update.can_update) {throw 'update denied'}
+        } elseif (!((Get-AgentRemoteMask $link $frame) -band $perm)) {throw 'remote disabled'}
     }
     if ($tool -in 'get_workspace','submit_job') {
         $modelsList=@(Get-AgentModels $frame $scope)
@@ -198,7 +230,8 @@ function Invoke-AgentCommand($call,$agent,$devices,$session,$ui,$controllers) {
                 $sample=$ui.ReadLocalSample([ref]$ageMs)
                 $cpu=Get-AgentCpuSummary $sample $ageMs
             }
-            return @{device=$scope;models=$list;recipes=$recipes;groups=@($groups|ForEach-Object {$_.Id});cpu=$cpu}
+            $version=if ($remote) {(Get-AgentHubStatus $link $frame).version} else {$script:CliVersion}
+            return @{device=$scope;version=$version;models=$list;recipes=$recipes;groups=@($groups|ForEach-Object {$_.Id});cpu=$cpu}
         }
     }
     $local=New-WorkspaceState
@@ -231,7 +264,9 @@ function Invoke-AgentCommand($call,$agent,$devices,$session,$ui,$controllers) {
     }
     $q=[ComsolCli.WorkspaceRequest]::new()
     $q.Agent=$true
-    if ($tool -eq 'download_results') {
+    if ($tool -eq 'update_hub') {
+        $q.Action=6
+    } elseif ($tool -eq 'download_results') {
         $q.Action=3;$q.Job=$p.job;$q.LocalFolder=Get-WorkspaceDownloadRoot $link $true
     } elseif ($tool -eq 'submit_job') {
         $matchesById=@($modelsList|Where-Object {$_.id -eq $p.model})
@@ -256,6 +291,7 @@ function Invoke-AgentCommand($call,$agent,$devices,$session,$ui,$controllers) {
     } else {throw 'tool'}
     if (!$link.Queue($q)) {throw 'busy'}
     $agent.Waiting=@{Request=$q;Link=$link;State=$state;Id=$device.Id;Workspace=$scope;Permission=$perm}
+    if ($q.Action -eq 6) { $agent.Waiting.Version=$update.version }
 }
 
 function Send-LocalJobSignal($agent,$link) {
@@ -337,7 +373,17 @@ function Step-Agent($agent,$devices,$session,$ui,$controllers) {
         } elseif (![object]::ReferenceEquals($owner.State.AgentDone,$q)) { return }
         else {
             $owner.State.AgentDone=$null
-            if (!$q.Accepted) {$result=@{error=$q.Result}}
+            if ($q.Action -eq 6) {
+                $message=Get-AgentUpdateMessage $q.Result
+                if (!$q.Accepted) {
+                    if (!$message) {$message='更新请求未获确认，请用 list_devices 核对设备状态。'}
+                    $result=@{error=$message}
+                } else {
+                    # This acknowledgement never proves that installation or restart succeeded.
+                    $result=@{device=$pending.Workspace;accepted=$true;version=$pending.Version;update_status=$message}
+                }
+            }
+            elseif (!$q.Accepted) {$result=@{error=$q.Result}}
             elseif ($q.Action -eq 3) {
                 $owner.State.AgentFiles[$q.Job]=$q.LocalFolder
                 $result=@{job=$q.Job;collected=$true}
@@ -354,6 +400,7 @@ function Step-Agent($agent,$devices,$session,$ui,$controllers) {
             if ($agent.Waiting) {return}
         } catch {
             $message=if ($_.Exception.Message -eq 'device') {'请用 list_devices 查询并传入唯一的远程 device。'}
+                     elseif ($requestJson.tool -eq 'update_hub') {'未确认更新请求。请用 list_devices 核对版本、在线状态和两端 F6 更新权限。'}
                      else {'操作未完成。请核对两端的 Agent 权限、连接状态及所选模型或作业，重试前先查进度。'}
             $result=@{error=$message}
         }
